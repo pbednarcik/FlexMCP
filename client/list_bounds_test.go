@@ -52,7 +52,8 @@ func drain[T any](seq iter.Seq2[T, error]) error {
 // page would otherwise make the client request pages, and keep every item,
 // until memory or the caller's deadline runs out. Each walk, the List calls
 // and the iterators alike, requests maxListPages pages and then fails with
-// ErrTooManyListPages.
+// ErrTooManyListPages. A walk from a caller's cursor counts the pages it
+// requests too, the first included: the caller's cursor is not one of them.
 func TestListWalksStopAtThePageBound(t *testing.T) {
 	const (
 		tools     = `{"tools":[{"name":"t%d","inputSchema":{"type":"object"}}],"nextCursor":"c%d"}`
@@ -63,66 +64,90 @@ func TestListWalksStopAtThePageBound(t *testing.T) {
 	)
 	walks := []struct {
 		name, method, page string
-		walk               func(context.Context, *Client) error
+		walk               func(context.Context, *Client, *mcp.Cursor) error
 	}{
-		{"ListTools", "tools/list", tools, func(ctx context.Context, c *Client) error {
-			_, err := c.ListTools(ctx, mcp.ListToolsRequest{})
+		{"ListTools", "tools/list", tools, func(ctx context.Context, c *Client, from *mcp.Cursor) error {
+			request := mcp.ListToolsRequest{}
+			request.Params.Cursor = from
+			_, err := c.ListTools(ctx, request)
 			return err
 		}},
-		{"ListResources", "resources/list", resources, func(ctx context.Context, c *Client) error {
-			_, err := c.ListResources(ctx, mcp.ListResourcesRequest{})
+		{"ListResources", "resources/list", resources, func(ctx context.Context, c *Client, from *mcp.Cursor) error {
+			request := mcp.ListResourcesRequest{}
+			request.Params.Cursor = from
+			_, err := c.ListResources(ctx, request)
 			return err
 		}},
-		{"ListPrompts", "prompts/list", prompts, func(ctx context.Context, c *Client) error {
-			_, err := c.ListPrompts(ctx, mcp.ListPromptsRequest{})
+		{"ListPrompts", "prompts/list", prompts, func(ctx context.Context, c *Client, from *mcp.Cursor) error {
+			request := mcp.ListPromptsRequest{}
+			request.Params.Cursor = from
+			_, err := c.ListPrompts(ctx, request)
 			return err
 		}},
-		{"ListResourceTemplates", "resources/templates/list", templates, func(ctx context.Context, c *Client) error {
-			_, err := c.ListResourceTemplates(ctx, mcp.ListResourceTemplatesRequest{})
+		{"ListResourceTemplates", "resources/templates/list", templates, func(ctx context.Context, c *Client, from *mcp.Cursor) error {
+			request := mcp.ListResourceTemplatesRequest{}
+			request.Params.Cursor = from
+			_, err := c.ListResourceTemplates(ctx, request)
 			return err
 		}},
-		{"IterTools", "tools/list", tools, func(ctx context.Context, c *Client) error {
-			return drain(c.IterTools(ctx, mcp.ListToolsRequest{}))
+		{"IterTools", "tools/list", tools, func(ctx context.Context, c *Client, from *mcp.Cursor) error {
+			request := mcp.ListToolsRequest{}
+			request.Params.Cursor = from
+			return drain(c.IterTools(ctx, request))
 		}},
-		{"IterResources", "resources/list", resources, func(ctx context.Context, c *Client) error {
-			return drain(c.IterResources(ctx, mcp.ListResourcesRequest{}))
+		{"IterResources", "resources/list", resources, func(ctx context.Context, c *Client, from *mcp.Cursor) error {
+			request := mcp.ListResourcesRequest{}
+			request.Params.Cursor = from
+			return drain(c.IterResources(ctx, request))
 		}},
-		{"IterPrompts", "prompts/list", prompts, func(ctx context.Context, c *Client) error {
-			return drain(c.IterPrompts(ctx, mcp.ListPromptsRequest{}))
+		{"IterPrompts", "prompts/list", prompts, func(ctx context.Context, c *Client, from *mcp.Cursor) error {
+			request := mcp.ListPromptsRequest{}
+			request.Params.Cursor = from
+			return drain(c.IterPrompts(ctx, request))
 		}},
-		{"IterResourceTemplates", "resources/templates/list", templates, func(ctx context.Context, c *Client) error {
-			return drain(c.IterResourceTemplates(ctx, mcp.ListResourceTemplatesRequest{}))
+		{"IterResourceTemplates", "resources/templates/list", templates, func(ctx context.Context, c *Client, from *mcp.Cursor) error {
+			request := mcp.ListResourceTemplatesRequest{}
+			request.Params.Cursor = from
+			return drain(c.IterResourceTemplates(ctx, request))
 		}},
 	}
-	for _, w := range walks {
-		t.Run(w.name, func(t *testing.T) {
-			// Given a server that never stops paging.
+	callers := mcp.Cursor("the caller's cursor")
+	for _, start := range []struct {
+		name string
+		from *mcp.Cursor
+	}{{"from the first page", nil}, {"from a cursor", &callers}} {
+		for _, w := range walks {
+			t.Run(w.name+" "+start.name, func(t *testing.T) {
+				// Given a server that never stops paging.
+				var pages atomic.Int32
+				c := connectScripted(t, &scriptedTransport{respond: endlessPages(w.method, w.page, &pages)})
+
+				// When the client walks the list.
+				err := w.walk(t.Context(), c, start.from)
+
+				// Then the walk stopped itself at the bound.
+				if !errors.Is(err, ErrTooManyListPages) || pages.Load() != maxListPages {
+					t.Fatalf("%s requested %d pages and ended with %v; want %d pages and ErrTooManyListPages",
+						w.name, pages.Load(), err, maxListPages)
+				}
+			})
+		}
+
+		// The 2025-11-25 task list, on a connection of that era, too.
+		t.Run("ListTasks "+start.name, func(t *testing.T) {
 			var pages atomic.Int32
-			c := connectScripted(t, &scriptedTransport{respond: endlessPages(w.method, w.page, &pages)})
+			c := NewClient(&scriptedTransport{respond: endlessPages(string(mcp.MethodTasksList), tasks, &pages)}, WithSession())
+			request := mcp.ListTasksRequest{}
+			request.Params.Cursor = start.from
 
-			// When the client walks the list.
-			err := w.walk(t.Context(), c)
+			_, err := c.ListTasks(t.Context(), request)
 
-			// Then the walk stopped itself at the bound.
 			if !errors.Is(err, ErrTooManyListPages) || pages.Load() != maxListPages {
-				t.Fatalf("%s requested %d pages and ended with %v; want %d pages and ErrTooManyListPages",
-					w.name, pages.Load(), err, maxListPages)
+				t.Fatalf("ListTasks requested %d pages and ended with %v; want %d pages and ErrTooManyListPages",
+					pages.Load(), err, maxListPages)
 			}
 		})
 	}
-
-	// The 2025-11-25 task list, on a connection of that era, too.
-	t.Run("ListTasks", func(t *testing.T) {
-		var pages atomic.Int32
-		c := NewClient(&scriptedTransport{respond: endlessPages(string(mcp.MethodTasksList), tasks, &pages)}, WithSession())
-
-		_, err := c.ListTasks(t.Context(), mcp.ListTasksRequest{})
-
-		if !errors.Is(err, ErrTooManyListPages) || pages.Load() != maxListPages {
-			t.Fatalf("ListTasks requested %d pages and ended with %v; want %d pages and ErrTooManyListPages",
-				pages.Load(), err, maxListPages)
-		}
-	})
 }
 
 // A walk keeps the cursors it followed, to refuse a repeated one, and a
