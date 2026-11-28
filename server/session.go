@@ -296,26 +296,43 @@ func (s *MCPServer) deliverBroadcast(session ClientSession, notification mcp.JSO
 	case session.NotificationChannel() <- notification:
 		// Successfully sent notification
 	default:
-		// Channel is blocked, if there's an error hook, use it
-		if s.hooks != nil && len(s.hooks.OnError) > 0 {
-			err := ErrNotificationChannelBlocked
-			// Copy hooks pointer to local variable to avoid race condition
-			hooks := s.hooks
-			go func(sessionID string, hooks *Hooks) {
-				defer func() {
-					if r := recover(); r != nil {
-						log.Printf("flexmcp: panic in OnError hook (notification blocked, session %s): %v", sessionID, r)
-					}
-				}()
-				ctx := context.Background()
-				// Use the error hook to report the blocked channel
-				hooks.onError(ctx, nil, "notification", map[string]any{
-					"method":    notification.Method,
-					"sessionID": sessionID,
-				}, fmt.Errorf("notification channel blocked for session %s: %w", sessionID, err))
-			}(session.SessionID(), hooks)
-		}
+		s.reportBlocked(context.Background(), session.SessionID(), notification.Method)
 	}
+}
+
+// maxBlockedReports bounds the error hook calls running at once that report
+// a notification a session's channel could not take.
+const maxBlockedReports = 16
+
+// reportBlocked tells the error hooks, on a goroutine of their own so that a
+// slow hook does not hold the sender, that a notification of method could not
+// be queued for the session. At most maxBlockedReports run at once: a burst
+// of notifications to clients that stopped reading would otherwise start a
+// goroutine for every copy. A report past the bound is dropped, as the
+// notification it reports was.
+func (s *MCPServer) reportBlocked(ctx context.Context, sessionID, method string) {
+	if s.hooks == nil || len(s.hooks.OnError) == 0 {
+		return
+	}
+	select {
+	case s.blockedReports <- struct{}{}:
+	default:
+		return
+	}
+	// Copy hooks pointer to local variable to avoid race condition
+	hooks := s.hooks
+	go func() {
+		defer func() { <-s.blockedReports }()
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("flexmcp: panic in OnError hook (notification blocked, session %s): %v", sessionID, r)
+			}
+		}()
+		hooks.onError(ctx, nil, "notification", map[string]any{
+			"method":    method,
+			"sessionID": sessionID,
+		}, fmt.Errorf("notification channel blocked for session %s: %w", sessionID, ErrNotificationChannelBlocked))
+	}()
 }
 
 func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, notification mcp.JSONRPCNotification) error {
@@ -327,25 +344,7 @@ func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, noti
 	case session.NotificationChannel() <- notification:
 		return nil
 	default:
-		// Channel is blocked, if there's an error hook, use it
-		if s.hooks != nil && len(s.hooks.OnError) > 0 {
-			err := ErrNotificationChannelBlocked
-			ctx := context.Background()
-			// Copy hooks pointer to local variable to avoid race condition
-			hooks := s.hooks
-			go func(sID string, hooks *Hooks) {
-				defer func() {
-					if r := recover(); r != nil {
-						log.Printf("flexmcp: panic in OnError hook (notification blocked, session %s): %v", sID, r)
-					}
-				}()
-				// Use the error hook to report the blocked channel
-				hooks.onError(ctx, nil, "notification", map[string]any{
-					"method":    notification.Method,
-					"sessionID": sID,
-				}, fmt.Errorf("notification channel blocked for session %s: %w", sID, err))
-			}(session.SessionID(), hooks)
-		}
+		s.reportBlocked(context.Background(), session.SessionID(), notification.Method)
 		return ErrNotificationChannelBlocked
 	}
 }
@@ -421,25 +420,7 @@ func (s *MCPServer) sendNotificationCore(
 	case session.NotificationChannel() <- notification:
 		return nil
 	default:
-		// Channel is blocked, if there's an error hook, use it
-		if s.hooks != nil && len(s.hooks.OnError) > 0 {
-			method := notification.Method
-			err := ErrNotificationChannelBlocked
-			// Copy hooks pointer to local variable to avoid race condition
-			hooks := s.hooks
-			go func(sessionID string, hooks *Hooks) {
-				defer func() {
-					if r := recover(); r != nil {
-						log.Printf("flexmcp: panic in OnError hook (notification blocked, session %s): %v", sessionID, r)
-					}
-				}()
-				// Use the error hook to report the blocked channel
-				hooks.onError(ctx, nil, "notification", map[string]any{
-					"method":    method,
-					"sessionID": sessionID,
-				}, fmt.Errorf("notification channel blocked for session %s: %w", sessionID, err))
-			}(session.SessionID(), hooks)
-		}
+		s.reportBlocked(ctx, session.SessionID(), notification.Method)
 		return ErrNotificationChannelBlocked
 	}
 }

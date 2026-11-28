@@ -245,6 +245,7 @@ type MCPServer struct {
 	discoverExtensions       map[string]any               // The extensions server/discover advertises, the tasks entry included; nil to advertise capabilities.extensions as is
 	activeTasks              int                          // Tasks whose handler may still be running
 	inflightCancels          sync.Map                     // inflightID -> *inflightRequest, the requests in flight
+	blockedReports           chan struct{}                // A slot for each blocked-notification report running; see reportBlocked
 	inputValidator           *inputSchemaValidator
 	maxValidatedValues       int
 	inputValidationHandler   InputValidationHandler // Answers input validation failures; nil for the default refusal
@@ -364,6 +365,7 @@ func NewMCPServer(
 			completions: nil,
 		},
 		tracer:             tracing.NoopTracer(),
+		blockedReports:     make(chan struct{}, maxBlockedReports),
 		propagator:         tracing.NoopPropagator(),
 		maxValidatedValues: DefaultMaxValidatedValues,
 	}
