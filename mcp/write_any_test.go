@@ -114,14 +114,19 @@ func writeAnyShapes() []struct {
 }
 
 // writeAny writes what json.Marshal writes for every shape, or fails where
-// it fails: alone, and as a member value inside an object.
+// it fails: alone, and as a member value inside an object. A cycle fails as
+// one, as json.Marshal reports it, not as a tree too deep to write.
 func TestWriteAnyWritesWhatMarshalWrites(t *testing.T) {
 	for _, shape := range writeAnyShapes() {
 		t.Run(shape.name, func(t *testing.T) {
+			cyclic := strings.HasPrefix(shape.name, "cyclic")
 			want, wantErr := json.Marshal(shape.v)
 			got, gotErr := json.Marshal(writeAnyValue{shape.v})
 			if (wantErr == nil) != (gotErr == nil) {
 				t.Fatalf("error %v, json.Marshal's %v", gotErr, wantErr)
+			}
+			if cyclic && (!isCycleError(wantErr) || !isCycleError(gotErr)) {
+				t.Fatalf("error %v, json.Marshal's %v: not a cycle", gotErr, wantErr)
 			}
 			if !bytes.Equal(got, want) {
 				t.Fatalf("\n got %s\nwant %s", got, want)
@@ -131,6 +136,16 @@ func TestWriteAnyWritesWhatMarshalWrites(t *testing.T) {
 			if (wantErr == nil) != (gotErr == nil) || !bytes.Equal(got, want) {
 				t.Fatalf("as a member:\n got %s %v\nwant %s %v", got, gotErr, want, wantErr)
 			}
+			if cyclic && (!isCycleError(wantErr) || !isCycleError(gotErr)) {
+				t.Fatalf("as a member: error %v, json.Marshal's %v: not a cycle", gotErr, wantErr)
+			}
 		})
 	}
+}
+
+// isCycleError reports whether err says a cycle was found. The type the text
+// names after it is where the encoder was when it found the cycle, which
+// writeAny's hand-over at writeAnyDepth can move.
+func isCycleError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "encountered a cycle")
 }

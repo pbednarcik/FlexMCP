@@ -242,8 +242,9 @@ func listOfTools(n int, built bool) *ListToolsResult {
 // A tools/list result is written straight into the encoder: no map per tool
 // or per schema, and no copy of either's bytes. 1,011 allocations for 50 raw
 // schemas and 1,761 for 50 built ones through MarshalJSON's maps; none for
-// either written straight, a built schema's property maps written as tokens
-// (writeAny) rather than by MarshalEncode, which copies each key and value.
+// either written straight, a built schema's maps written as tokens (writeAny)
+// rather than by MarshalEncode, which copies each key and value: its
+// properties, and each other site that holds a map, set alone.
 func TestToolsListMarshalAllocations(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")
@@ -251,13 +252,31 @@ func TestToolsListMarshalAllocations(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		built bool
+		set   func(*ToolInputSchema)
 		max   float64
 	}{
-		{"50 raw schemas", false, 0},
-		{"50 built schemas", true, 0},
+		{"50 raw schemas", false, nil, 0},
+		{"50 built schemas", true, nil, 0},
+		{"50 built schemas with a kept keyword", true, func(s *ToolInputSchema) {
+			s.AdditionalFields = map[string]any{"x-k": map[string]any{"a": 1, "b": "two"}}
+		}, 0},
+		{"50 built schemas with $defs", true, func(s *ToolInputSchema) {
+			s.Defs = map[string]any{"d": map[string]any{"type": "string", "minLength": 1}}
+		}, 0},
+		{"50 built schemas with additionalProperties", true, func(s *ToolInputSchema) {
+			s.AdditionalProperties = map[string]any{"type": "string", "enum": []any{"a", "b"}}
+		}, 0},
+		{"50 built schemas in PropertyOrder", true, func(s *ToolInputSchema) {
+			s.PropertyOrder = []string{"region", "n"}
+		}, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result := listOfTools(50, tc.built)
+			if tc.set != nil {
+				for i := range result.Tools {
+					tc.set(&result.Tools[i].InputSchema)
+				}
+			}
 			var out bytes.Buffer
 			enc := json.NewEncoder(&out)
 			allocs := testing.AllocsPerRun(100, func() {
