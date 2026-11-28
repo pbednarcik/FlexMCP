@@ -30,12 +30,15 @@ const (
 // WithLogger installs a structured logger on the server. The server emits:
 //
 //   - One mcp.request line per dispatched JSON-RPC method, at level INFO,
-//     with attributes mcp.method, mcp.session.id (when set),
-//     mcp.protocol.version (from the Mcp-Protocol-Version header),
-//     duration_s, outcome (ok|error), and error (when set).
+//     with attributes mcp.method (_OTHER for a method the server does not
+//     serve), mcp.session.id (when set), mcp.protocol.version (from the
+//     Mcp-Protocol-Version header), duration_s, outcome (ok|error), and
+//     error (when set).
 //   - One mcp.tool line per tool handler invocation, at level INFO, with
 //     attributes mcp.tool.name, duration_s, outcome
 //     (ok|error|error_result), and error (when set).
+//
+// The protocol version and an error are cut to 256 bytes.
 //
 // A nil logger is treated as a no-op (no lines are emitted).
 //
@@ -69,14 +72,14 @@ func (s *MCPServer) startMessageLog(
 	}
 	start := time.Now()
 
-	attrs := []slog.Attr{slog.String(logKeyMethod, method)}
+	attrs := []slog.Attr{slog.String(logKeyMethod, telemetryMethod(method))}
 	if session := ClientSessionFromContext(ctx); session != nil {
 		if id := session.SessionID(); id != "" {
 			attrs = append(attrs, slog.String(logKeySessionID, id))
 		}
 	}
 	if v := headers.Get(HeaderKeyProtocolVersion); v != "" {
-		attrs = append(attrs, slog.String(logKeyProtocolVersion, v))
+		attrs = append(attrs, slog.String(logKeyProtocolVersion, boundedText(v)))
 	}
 
 	return func(resp mcp.JSONRPCMessage) {
@@ -86,7 +89,7 @@ func (s *MCPServer) startMessageLog(
 		if e, ok := resp.(mcp.JSONRPCError); ok {
 			final = append(final,
 				slog.String(logKeyOutcome, logOutcomeError),
-				slog.String(logKeyError, e.Error.Message),
+				slog.String(logKeyError, boundedText(e.Error.Message)),
 			)
 		} else {
 			final = append(final, slog.String(logKeyOutcome, logOutcomeOK))
@@ -108,7 +111,7 @@ func toolLoggingMiddleware(logger *slog.Logger) ToolHandlerMiddleware {
 			case err != nil:
 				attrs = append(attrs,
 					slog.String(logKeyOutcome, logOutcomeError),
-					slog.String(logKeyError, err.Error()),
+					slog.String(logKeyError, boundedText(err.Error())),
 				)
 			case result != nil && result.IsError:
 				attrs = append(attrs, slog.String(logKeyOutcome, logOutcomeErrorResult))

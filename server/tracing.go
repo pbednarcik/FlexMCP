@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/pbednarcik/flexmcp/mcp"
 	"github.com/pbednarcik/flexmcp/tracing"
@@ -13,15 +14,74 @@ const (
 	attrToolName        = "mcp.tool.name"
 	attrSessionID       = "mcp.session.id"
 	attrProtocolVersion = "mcp.protocol.version"
+
+	// otherMethod names a method the server does not serve, in spans and log
+	// lines alike: the client chooses the method, and a name per method it
+	// invents would let one client make as many span names, and as many
+	// series of the metrics derived from them, as it sends requests.
+	otherMethod = "_OTHER"
+	// maxTelemetryText bounds the text a span or a log line repeats that the
+	// server did not fix itself: the client's, or a handler's error, which may
+	// repeat the client's. A tracing SDK bounds attribute values at most,
+	// never a span's name or status.
+	maxTelemetryText = 256
 )
+
+// telemetryMethod is method as spans and log lines name it: itself when
+// dispatchRequest has a case for it, otherMethod otherwise.
+func telemetryMethod(method string) string {
+	if dispatchedMethod(mcp.MCPMethod(method)) {
+		return method
+	}
+	return otherMethod
+}
+
+// boundedText is s cut to at most maxTelemetryText bytes, at a rune's start.
+func boundedText(s string) string {
+	if len(s) <= maxTelemetryText {
+		return s
+	}
+	cut := maxTelemetryText
+	for back := 0; back < utf8.UTFMax-1 && !utf8.RuneStart(s[cut]); back++ {
+		cut--
+	}
+	return s[:cut]
+}
+
+// truncatedError is an error whose text is cut to maxTelemetryText; it
+// unwraps to the error it cuts.
+type truncatedError struct {
+	text string
+	err  error
+}
+
+func (e *truncatedError) Error() string { return e.text }
+
+func (e *truncatedError) Unwrap() error { return e.err }
+
+// recordBoundedError marks span failed with err, in its status and an
+// exception event, err's text cut to maxTelemetryText.
+func recordBoundedError(span tracing.Span, err error) {
+	text := err.Error()
+	if len(text) > maxTelemetryText {
+		text = boundedText(text)
+		err = &truncatedError{text: text, err: err}
+	}
+	span.SetStatus(tracing.StatusError, text)
+	span.RecordError(err)
+}
 
 // WithTracer installs a tracer on the server. Spans:
 //
-//   - mcp.<method> (server) around every dispatched JSON-RPC method
+//   - mcp.<method> (server) around every dispatched JSON-RPC method;
+//     mcp._OTHER for a method the server does not serve
 //   - tool.<name> (internal) around every tool handler invocation
 //
-// Span attributes: mcp.method, mcp.tool.name (tools/call), mcp.session.id
-// (when set), mcp.protocol.version (from the Mcp-Protocol-Version header).
+// Span attributes: mcp.method (_OTHER for a method the server does not
+// serve), mcp.tool.name (tools/call), mcp.session.id (when set),
+// mcp.protocol.version (from the Mcp-Protocol-Version header). The
+// protocol version, a status description and an exception's message are
+// cut to 256 bytes.
 //
 // For end-to-end propagation install a Propagator with WithPropagator as
 // well. Tool-handler panics surface in span status only when paired with
@@ -104,6 +164,7 @@ func (s *MCPServer) startTracedMessageSpan(
 	headers http.Header,
 	method string,
 ) (context.Context, func(mcp.JSONRPCMessage)) {
+	method = telemetryMethod(method)
 	attrs := []tracing.Attribute{tracing.String(attrMethod, method)}
 	if session := ClientSessionFromContext(ctx); session != nil {
 		if id := session.SessionID(); id != "" {
@@ -111,14 +172,14 @@ func (s *MCPServer) startTracedMessageSpan(
 		}
 	}
 	if v := headers.Get(HeaderKeyProtocolVersion); v != "" {
-		attrs = append(attrs, tracing.String(attrProtocolVersion, v))
+		attrs = append(attrs, tracing.String(attrProtocolVersion, boundedText(v)))
 	}
 
 	ctx, span := s.tracer.Start(ctx, "mcp."+method, tracing.SpanKindServer, attrs...)
 
 	return ctx, func(resp mcp.JSONRPCMessage) {
 		if e, ok := resp.(mcp.JSONRPCError); ok {
-			span.SetStatus(tracing.StatusError, e.Error.Message)
+			span.SetStatus(tracing.StatusError, boundedText(e.Error.Message))
 		}
 		span.End()
 	}
@@ -139,8 +200,7 @@ func toolTracingMiddleware(tracer tracing.Tracer) ToolHandlerMiddleware {
 			result, err := next(ctx, request)
 			switch {
 			case err != nil:
-				span.SetStatus(tracing.StatusError, err.Error())
-				span.RecordError(err)
+				recordBoundedError(span, err)
 			case result != nil && result.IsError:
 				const msg = "tool returned error result"
 				span.SetStatus(tracing.StatusError, msg)

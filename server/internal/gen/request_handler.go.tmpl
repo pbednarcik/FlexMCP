@@ -122,3 +122,16 @@ func (s *MCPServer) dispatchRequest(
 		)
 	}
 }
+
+// dispatchedMethod reports whether dispatchRequest has a case for method,
+// whether or not a gate there refuses it.
+func dispatchedMethod(method mcp.MCPMethod) bool {
+	switch method {
+	case
+	{{- range $i, $entry := .}}{{if $i}},{{end}}
+		mcp.{{$entry.MethodName}}
+	{{- end}}:
+		return true
+	}
+	return false
+}

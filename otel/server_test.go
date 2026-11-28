@@ -202,6 +202,6 @@ func TestServerTracing_UnknownMethodMarksParentErrored(t *testing.T) {
 
 	spans := since()
 	require.Len(t, spans, 1)
-	assert.Equal(t, "mcp.does/not/exist", spans[0].Name())
+	assert.Equal(t, "mcp._OTHER", spans[0].Name())
 	assert.Equal(t, codes.Error, spans[0].Status().Code)
 }

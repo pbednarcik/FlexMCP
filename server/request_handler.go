@@ -621,3 +621,31 @@ func (s *MCPServer) dispatchRequest(
 		)
 	}
 }
+
+// dispatchedMethod reports whether dispatchRequest has a case for method,
+// whether or not a gate there refuses it.
+func dispatchedMethod(method mcp.MCPMethod) bool {
+	switch method {
+	case
+		mcp.MethodInitialize,
+		mcp.MethodPing,
+		mcp.MethodServerDiscover,
+		mcp.MethodSubscriptionsListen,
+		mcp.MethodSetLogLevel,
+		mcp.MethodResourcesList,
+		mcp.MethodResourcesTemplatesList,
+		mcp.MethodResourcesRead,
+		mcp.MethodPromptsList,
+		mcp.MethodPromptsGet,
+		mcp.MethodToolsList,
+		mcp.MethodToolsCall,
+		mcp.MethodTasksGet,
+		mcp.MethodTasksList,
+		mcp.MethodTasksResult,
+		mcp.MethodTasksCancel,
+		mcp.MethodTasksUpdate,
+		mcp.MethodCompletionComplete:
+		return true
+	}
+	return false
+}
