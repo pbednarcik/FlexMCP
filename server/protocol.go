@@ -118,10 +118,10 @@ func extractRequestProtocolInfo(message json.RawMessage) (*RequestProtocolInfo, 
 	var wrapper struct {
 		Params struct {
 			Meta struct {
-				ProtocolVersion    json.RawMessage `json:"io.modelcontextprotocol/protocolVersion"`
-				ClientInfo         json.RawMessage `json:"io.modelcontextprotocol/clientInfo"`
-				ClientCapabilities json.RawMessage `json:"io.modelcontextprotocol/clientCapabilities"`
-				LogLevel           json.RawMessage `json:"io.modelcontextprotocol/logLevel"`
+				ProtocolVersion    json.RawMessage `json:"io.modelcontextprotocol/protocolVersion,case:strict"`
+				ClientInfo         json.RawMessage `json:"io.modelcontextprotocol/clientInfo,case:strict"`
+				ClientCapabilities json.RawMessage `json:"io.modelcontextprotocol/clientCapabilities,case:strict"`
+				LogLevel           json.RawMessage `json:"io.modelcontextprotocol/logLevel,case:strict"`
 			} `json:"_meta"`
 		} `json:"params"`
 	}
@@ -153,14 +153,17 @@ func extractRequestProtocolInfo(message json.RawMessage) (*RequestProtocolInfo, 
 // read from, typed, for a request read once: a value of the wrong type fails
 // that read, and [extractRequestProtocolInfo] then reads each key on its own.
 // The tags spell mcp.MetaKeyProtocolVersion, MetaKeyClientInfo,
-// MetaKeyClientCapabilities and MetaKeyLogLevel.
+// MetaKeyClientCapabilities and MetaKeyLogLevel, matched exactly here and in
+// every other read of them: encoding/json matches a field under case and
+// Unicode folding, so a request whose _meta lacks a key, or spells it twice,
+// would read as carrying the folded one.
 type requestMeta struct {
-	ProtocolVersion    string                  `json:"io.modelcontextprotocol/protocolVersion"`
-	ClientInfo         metaClientInfo          `json:"io.modelcontextprotocol/clientInfo"`
-	ClientCapabilities *mcp.ClientCapabilities `json:"io.modelcontextprotocol/clientCapabilities"`
+	ProtocolVersion    string                  `json:"io.modelcontextprotocol/protocolVersion,case:strict"`
+	ClientInfo         metaClientInfo          `json:"io.modelcontextprotocol/clientInfo,case:strict"`
+	ClientCapabilities *mcp.ClientCapabilities `json:"io.modelcontextprotocol/clientCapabilities,case:strict"`
 	// Raw: few requests carry it, and null is a log level that is not one
 	// of the eight.
-	LogLevel json.RawMessage `json:"io.modelcontextprotocol/logLevel"`
+	LogLevel json.RawMessage `json:"io.modelcontextprotocol/logLevel,case:strict"`
 }
 
 // metaClientInfo is a client identity, set once it was sent, so that a null

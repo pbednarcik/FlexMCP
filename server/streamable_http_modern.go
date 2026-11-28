@@ -79,7 +79,7 @@ func detectRequestEra(header http.Header, body []byte) requestEra {
 	var wrapper struct {
 		Params struct {
 			Meta struct {
-				ProtocolVersion string `json:"io.modelcontextprotocol/protocolVersion"`
+				ProtocolVersion string `json:"io.modelcontextprotocol/protocolVersion,case:strict"`
 			} `json:"_meta"`
 		} `json:"params"`
 	}
