@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,7 +88,23 @@ func (s *MCPServer) checkToolDefinition(tool *mcp.Tool) (toolSchemas, error) {
 	if _, err := json.Marshal(tool); err != nil {
 		return toolSchemas{}, fmt.Errorf("tool %q cannot be encoded: %w", tool.Name, err)
 	}
+	// A raw schema, given or from a schema cache, that is one JSON value but
+	// no JSON Schema, an object or a boolean, would be listed as the tool's
+	// schema, and an input schema is never null (Tools.md row 6).
+	if tool.RawInputSchema != nil && !isSchemaValue(tool.RawInputSchema) {
+		return toolSchemas{}, fmt.Errorf("tool %q input schema is not a JSON object or boolean", tool.Name)
+	}
+	if tool.RawOutputSchema != nil && !isSchemaValue(tool.RawOutputSchema) {
+		return toolSchemas{}, fmt.Errorf("tool %q output schema is not a JSON object or boolean", tool.Name)
+	}
 	return toolSchemas{input: input, output: output}, nil
+}
+
+// isSchemaValue reports whether raw, one JSON value, is a JSON Schema: an
+// object or a boolean (JSON Schema 2020-12, section 4.3).
+func isSchemaValue(raw json.RawMessage) bool {
+	raw = bytes.Trim(raw, " \t\r\n")
+	return len(raw) > 0 && raw[0] == '{' || string(raw) == "true" || string(raw) == "false"
 }
 
 // toolSchemas are a tool's schemas as registration compiled them: nil for a

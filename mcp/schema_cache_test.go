@@ -181,6 +181,54 @@ func TestSchemaCache_UnmarshalRefusesNull(t *testing.T) {
 	}
 }
 
+// The cache holds JSON Schemas only, a JSON object or a boolean (JSON Schema
+// 2020-12, section 4.3), by one rule wherever an entry enters: a loaded entry
+// that is any other JSON value refuses the load, and WarmRaw with one removes
+// the entry, as a nil schema does, so no tool built from the cache lists it.
+func TestSchemaCache_HoldsOnlySchemas(t *testing.T) {
+	type T struct{ A string }
+	for _, bad := range []string{`null`, ` null `, `5`, `[]`, `[{"type":"object"}]`, `"s"`} {
+		t.Run(bad, func(t *testing.T) {
+			c := NewSchemaCache()
+			c.WarmRaw("k", json.RawMessage(`{"type":"object"}`))
+			c.WarmRaw("Kept", json.RawMessage(`{"type":"object"}`))
+			assert.Error(t, c.UnmarshalJSON([]byte(`{"Fresh":{"type":"string"},"k":`+bad+`}`)), "loading it")
+			assert.True(t, c.Has("Kept"), "a refused load kept what the cache held")
+			assert.False(t, c.Has("Fresh"))
+
+			c.WarmRaw("k", json.RawMessage(bad))
+			assert.False(t, c.Has("k"), "warming it left an entry")
+			tool := NewTool("t", WithCachedInputSchemaKey[T](c, "k"))
+			assert.Equal(t, byte('{'), tool.RawInputSchema[0], "the schema a tool lists, %s", tool.RawInputSchema)
+		})
+	}
+	for _, good := range []string{`{}`, `{"type":"object"}`, `true`, `false`, ` true `} {
+		t.Run(good, func(t *testing.T) {
+			c := NewSchemaCache()
+			require.NoError(t, c.UnmarshalJSON([]byte(`{"k":`+good+`}`)))
+			assert.True(t, c.Has("k"), "loading it")
+			c = NewSchemaCache()
+			c.WarmRaw("k", json.RawMessage(good))
+			raw, ok := c.GetRaw("k")
+			assert.True(t, ok, "warming it")
+			assert.Equal(t, good, string(raw))
+		})
+	}
+}
+
+// What the cache saves it loads: a schema warmed as null is no entry, so it
+// is not written to make the file unloadable.
+func TestSchemaCache_SavesWhatItLoads(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "schemas.json")
+	c := NewSchemaCache()
+	c.WarmRaw("Object", json.RawMessage(`{"type":"object"}`))
+	c.WarmRaw("Null", json.RawMessage(`null`))
+	require.NoError(t, c.Save(path))
+	loaded, err := LoadSchemaCache(path)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"Object"}, loaded.Keys())
+}
+
 func TestSchemaCache_SaveLoad(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nested", "schemas.json")

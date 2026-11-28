@@ -191,3 +191,45 @@ func TestRegistrationRefusesAToolItCannotEncode(t *testing.T) {
 		assert.Contains(t, handled(t, srv, call), "got number, want string")
 	})
 }
+
+// A raw input or output schema that is one JSON value but no JSON Schema, an
+// object or a boolean, is refused at registration on every path, with input
+// validation off or on: tools/list would carry it as the tool's schema, and an
+// input schema is a JSON Schema, never null (Tools.md row 6). A schema cache
+// entry reaches a tool as a raw schema, so this is where it would enter.
+func TestRegistrationRefusesARawSchemaThatIsNoSchema(t *testing.T) {
+	for _, bad := range []string{`null`, `5`, `[]`, `"s"`} {
+		for kind, tool := range map[string]func() mcp.Tool{
+			"input": func() mcp.Tool { return mcp.NewToolWithRawSchema("bad", "", json.RawMessage(bad)) },
+			"output": func() mcp.Tool {
+				tool := mcp.NewTool("bad")
+				tool.RawOutputSchema = json.RawMessage(bad)
+				return tool
+			},
+		} {
+			for _, validate := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s %s validate=%v", kind, bad, validate), func(t *testing.T) {
+					opts := []ServerOption{WithToolCapabilities(false)}
+					if validate {
+						opts = append(opts, WithInputSchemaValidation(), WithOutputSchemaValidation())
+					}
+					for _, path := range registrationPaths {
+						srv := NewMCPServer("t", "1.0.0", opts...)
+						msg := panicMessage(func() { path.register(srv, tool()) })
+						assert.NotEmpty(t, msg, "%s: registered", path.name)
+						assert.Empty(t, srv.ListTools(), "%s: a refused tool was registered", path.name)
+					}
+				})
+			}
+		}
+	}
+	for _, good := range []string{`{}`, `true`, `false`} {
+		t.Run(good, func(t *testing.T) {
+			srv := NewMCPServer("t", "1.0.0", WithToolCapabilities(false))
+			tool := mcp.NewToolWithRawSchema("good", "", json.RawMessage(good))
+			tool.RawOutputSchema = json.RawMessage(good)
+			assert.Empty(t, panicMessage(func() { srv.AddTool(tool, okHandler) }))
+			assert.Len(t, srv.ListTools(), 1)
+		})
+	}
+}

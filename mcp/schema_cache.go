@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -59,7 +60,10 @@ func (c *SchemaCache) Warm(typeName string, schema map[string]any) {
 // WarmRaw stores a pre-marshaled JSON schema under the given type name.
 // This avoids an unmarshal/marshal round-trip when callers already hold the
 // schema as raw JSON. Passing a nil or empty schema removes any existing
-// entry for typeName.
+// entry for typeName, and so does passing a JSON value that is no schema,
+// null among them: a schema is a JSON object or a boolean, and a cached
+// schema is listed as a tool's. Text that is not one JSON value is stored as
+// given, and [SchemaCache.Save] refuses it.
 func (c *SchemaCache) WarmRaw(typeName string, schema json.RawMessage) {
 	if c == nil {
 		return
@@ -69,7 +73,7 @@ func (c *SchemaCache) WarmRaw(typeName string, schema json.RawMessage) {
 	if c.schemas == nil {
 		c.schemas = make(map[string]json.RawMessage)
 	}
-	if len(schema) == 0 {
+	if len(schema) == 0 || json.Valid(schema) && !isSchemaValue(schema) {
 		delete(c.schemas, typeName)
 		return
 	}
@@ -188,7 +192,8 @@ func (c *SchemaCache) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON loads a previously serialised cache, replacing any existing
 // contents. The input must be a JSON object whose values are themselves JSON
-// schemas; values are stored verbatim as raw JSON.
+// schemas, each a JSON object or a boolean; values are stored verbatim as raw
+// JSON. Any other input is refused, and the cache keeps what it held.
 func (c *SchemaCache) UnmarshalJSON(data []byte) error {
 	if c == nil {
 		return errors.New("mcp: SchemaCache.UnmarshalJSON on nil receiver")
@@ -197,15 +202,15 @@ func (c *SchemaCache) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("decode schema cache: %w", err)
 	}
-	// json.Unmarshal reads a null document as no map and a null entry as the
-	// text null: neither is a schema, and a null entry would be listed as a
-	// tool's null inputSchema.
+	// json.Unmarshal reads a null document as no map, and keeps an entry
+	// that is no schema, null or 5, as its text: a tool would list it as its
+	// input schema.
 	if raw == nil {
 		return errors.New("decode schema cache: not a JSON object")
 	}
 	for k, v := range raw {
-		if string(v) == "null" {
-			return fmt.Errorf("decode schema cache: schema %q is null", k)
+		if !isSchemaValue(v) {
+			return fmt.Errorf("decode schema cache: schema %q is not a JSON object or boolean", k)
 		}
 	}
 	c.mu.Lock()
@@ -217,6 +222,13 @@ func (c *SchemaCache) UnmarshalJSON(data []byte) error {
 		c.schemas[k] = clone
 	}
 	return nil
+}
+
+// isSchemaValue reports whether raw, one JSON value, is a JSON Schema: an
+// object or a boolean (JSON Schema 2020-12, section 4.3).
+func isSchemaValue(raw json.RawMessage) bool {
+	raw = bytes.Trim(raw, " \t\r\n")
+	return len(raw) > 0 && raw[0] == '{' || string(raw) == "true" || string(raw) == "false"
 }
 
 // Save writes the cache to a file as JSON. Parent directories are created if
