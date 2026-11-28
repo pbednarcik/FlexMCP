@@ -158,6 +158,10 @@ func setInputProperty(t *Tool, name string, schema map[string]any) {
 		t.InputSchema.Required = slices.DeleteFunc(slices.Clone(t.InputSchema.Required),
 			func(required string) bool { return required == name })
 	}
+	// An option that installs a raw schema leaves no typed one, map included.
+	if t.InputSchema.Properties == nil {
+		t.InputSchema.Properties = make(map[string]any)
+	}
 	t.InputSchema.Properties[name] = schema
 }
 

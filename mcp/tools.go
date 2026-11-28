@@ -478,7 +478,7 @@ func (t Tool) MarshalJSON() ([]byte, error) {
 
 	// Determine which input schema to use
 	if t.RawInputSchema != nil {
-		if t.InputSchema.Type != "" || t.InputSchema.Types != nil || len(t.InputSchema.AdditionalFields) > 0 {
+		if t.InputSchema.hasKeywords() {
 			return nil, fmt.Errorf("tool %s has both InputSchema and RawInputSchema set: %w", t.Name, errToolSchemaConflict)
 		}
 		m["inputSchema"] = t.RawInputSchema
@@ -534,7 +534,7 @@ func (t *Tool) MarshalJSONTo(enc *jsontext.Encoder) error {
 		}
 		return enc.WriteValue(encoded)
 	}
-	if t.RawInputSchema != nil && (t.InputSchema.Type != "" || t.InputSchema.Types != nil || len(t.InputSchema.AdditionalFields) > 0) {
+	if t.RawInputSchema != nil && t.InputSchema.hasKeywords() {
 		return fmt.Errorf("tool %s has both InputSchema and RawInputSchema set: %w", t.Name, errToolSchemaConflict)
 	}
 	if t.RawOutputSchema != nil && !t.OutputSchema.IsZero() {
@@ -712,9 +712,7 @@ func WithInputSchema[T any]() ToolOption {
 			return
 		}
 
-		t.InputSchema.Type = ""
-		t.InputSchema.Types = nil
-		t.InputSchema.AdditionalFields = nil
+		t.InputSchema = ToolInputSchema{}
 		t.RawInputSchema = json.RawMessage(mcpSchema)
 	}
 }
@@ -750,9 +748,7 @@ func WithRawInputSchema(schema json.RawMessage) ToolOption {
 		// WithInputSchema does; both set would refuse the tool (upstream
 		// #1082).
 		if schema != nil {
-			t.InputSchema.Type = ""
-			t.InputSchema.Types = nil
-			t.InputSchema.AdditionalFields = nil
+			t.InputSchema = ToolInputSchema{}
 		}
 		t.RawInputSchema = schema
 	}

@@ -579,9 +579,7 @@ func WithCachedInputSchemaKey[T any](cache *SchemaCache, key string) ToolOption 
 				cache.WarmRaw(key, fresh)
 			}
 		}
-		t.InputSchema.Type = ""
-		t.InputSchema.Types = nil
-		t.InputSchema.AdditionalFields = nil
+		t.InputSchema = ToolInputSchema{}
 		t.RawInputSchema = raw
 	}
 }

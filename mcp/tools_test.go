@@ -36,6 +36,49 @@ func TestToolWithBothSchemasError(t *testing.T) {
 	assert.ErrorIs(t, err, errToolSchemaConflict)
 }
 
+// Beside a raw input schema, a typed one setting any keyword would be left out
+// of the listing, so the tool is refused, by every encoder, whichever keyword
+// it sets. An option that installs a raw schema replaces the typed one built
+// before it; a typed keyword added after it is refused.
+func TestToolWithARawSchemaRefusesEveryTypedKeyword(t *testing.T) {
+	raw := json.RawMessage(`{"type":"object","properties":{"q":{"type":"string"}}}`)
+	for name, schema := range map[string]ToolInputSchema{
+		"type":                 {Type: "object"},
+		"properties":           {Properties: map[string]any{"a": map[string]any{"type": "string"}}},
+		"required":             {Required: []string{"a"}},
+		"$defs":                {Defs: map[string]any{"d": map[string]any{}}},
+		"additionalProperties": {AdditionalProperties: false},
+		"another keyword":      {AdditionalFields: map[string]any{"title": "t"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tool := Tool{Name: "t", RawInputSchema: raw, InputSchema: schema}
+			data, err := json.Marshal(tool)
+			require.ErrorIs(t, err, errToolSchemaConflict, "marshalled as %s", data)
+			for _, encoder := range toolEncoders {
+				_, err := encodeIn(encoder, &tool)
+				assert.ErrorIs(t, err, errToolSchemaConflict, "inside %s", encoder)
+			}
+		})
+	}
+
+	type input struct {
+		Q string `json:"q"`
+	}
+	for name, tool := range map[string]Tool{
+		"a raw schema after typed keywords":    NewTool("t", WithString("a", Required()), WithRawInputSchema(raw)),
+		"a schema of a type after keywords":    NewTool("t", WithString("a", Required()), WithInputSchema[input]()),
+		"a cached schema after typed keywords": NewTool("t", WithString("a", Required()), WithCachedInputSchema[input](NewSchemaCache())),
+	} {
+		t.Run(name, func(t *testing.T) {
+			data, err := json.Marshal(tool)
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), `"a"`, "the typed keywords were written: %s", data)
+		})
+	}
+	_, err := json.Marshal(NewTool("t", WithRawInputSchema(raw), WithString("a")))
+	assert.ErrorIs(t, err, errToolSchemaConflict, "a typed property added after a raw schema")
+}
+
 func TestToolWithRawSchema(t *testing.T) {
 	// Create a complex raw schema
 	rawSchema := json.RawMessage(`{

@@ -52,6 +52,14 @@ type ToolInputSchema ToolArgumentsSchema
 // IsZero. Encoded on its own, it is written as ToolArgumentsSchema is.
 type ToolOutputSchema ToolArgumentsSchema
 
+// hasKeywords reports whether the schema sets any keyword: beside a raw
+// input schema it would be left out of the tool's listing, so such a tool is
+// refused instead.
+func (tis *ToolInputSchema) hasKeywords() bool {
+	return tis.Type != "" || tis.Types != nil || len(tis.Properties) > 0 || len(tis.Required) > 0 ||
+		len(tis.Defs) > 0 || tis.AdditionalProperties != nil || len(tis.AdditionalFields) > 0
+}
+
 // MarshalJSON implements the json.Marshaler interface for ToolInputSchema.
 func (tis ToolInputSchema) MarshalJSON() ([]byte, error) {
 	return ToolArgumentsSchema(tis).MarshalJSON()
