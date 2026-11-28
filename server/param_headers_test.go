@@ -199,6 +199,48 @@ func TestParamHeaders_HeaderWithoutArgumentsIsRejected(t *testing.T) {
 	}
 }
 
+// A property whose schema is a boolean, at any depth, leaves the annotations
+// beside it bound: the tool registers, and a header that disagrees with the
+// body or is missing is refused.
+func TestParamHeaders_BooleanSubschemaKeepsTheBinding(t *testing.T) {
+	meta, err := json.Marshal(modernMeta())
+	require.NoError(t, err)
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query",` +
+		`"arguments":{"region":"us-east-1"},"_meta":` + string(meta) + `}}`)
+	region := `"region":{"type":"string","x-mcp-header":"Region"}`
+	for name, schema := range map[string]string{
+		"a true property":           `{"type":"object","properties":{` + region + `,"extra":true}}`,
+		"a false property":          `{"type":"object","properties":{"never":false,` + region + `}}`,
+		"a nested boolean property": `{"type":"object","properties":{` + region + `,"o":{"type":"object","properties":{"b":true}}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := NewMCPServer("header-test", "1.0.0", WithToolCapabilities(true))
+			require.NotPanics(t, func() {
+				srv.AddTool(mcp.NewToolWithRawSchema("query", "runs a query", json.RawMessage(schema)),
+					func(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+						return mcp.NewToolResultText("ran in " + request.GetString("region", "")), nil
+					})
+			}, "registration")
+			httpServer := httptest.NewServer(NewStreamableHTTPServer(srv))
+			t.Cleanup(httpServer.Close)
+
+			for what, headers := range map[string]map[string]string{
+				"a mismatching header": {mcp.HeaderParamPrefix + "Region": "eu-west-1"},
+				"a missing header":     nil,
+			} {
+				response := postRawWithHeaders(t, httpServer.URL, body, headers)
+				assert.Equal(t, http.StatusBadRequest, response.StatusCode, what)
+				message := decodeJSONRPC(t, response)
+				require.Contains(t, message, "error", "%s served: %v", what, message)
+				assert.Equal(t, float64(mcp.HEADER_MISMATCH), message["error"].(map[string]any)["code"], what)
+			}
+			response := postRawWithHeaders(t, httpServer.URL, body, map[string]string{mcp.HeaderParamPrefix + "Region": "us-east-1"})
+			require.Equal(t, http.StatusOK, response.StatusCode, "the mirrored header")
+			assert.Contains(t, decodeJSONRPC(t, response), "result")
+		})
+	}
+}
+
 // postRawWithHeaders posts body, a modern tools/call of the tool query, with
 // caller-controlled headers.
 func postRawWithHeaders(t *testing.T, url string, body []byte, headers map[string]string) *http.Response {

@@ -665,6 +665,50 @@ func TestParamHeaderAnnotationsReadOrToleratedWhateverTheShape(t *testing.T) {
 	})
 }
 
+// A boolean schema is a schema with no keywords (JSON Schema 2020-12, which
+// input schemas may use whole), so a property that is one, at any depth, hides
+// none of the annotations beside it: they bind, a client mirrors them, and a
+// header that disagrees with the body or is missing is a mismatch.
+func TestParamHeaderBindingsSurviveABooleanSubschema(t *testing.T) {
+	region := `"region":{"type":"string","x-mcp-header":"Region"}`
+	for name, raw := range map[string]string{
+		"a true property":                 `{"type":"object","properties":{` + region + `,"extra":true}}`,
+		"a false property":                `{"type":"object","properties":{"never":false,` + region + `}}`,
+		"a boolean property nested":       `{"type":"object","properties":{` + region + `,"o":{"type":"object","properties":{"b":true}}}}`,
+		"a boolean beside a nested one":   `{"type":"object","properties":{"o":{"type":"object","properties":{"b":true,` + region + `}}}}`,
+		"a boolean under another keyword": `{"type":"object","properties":{` + region + `,"list":{"type":"array","items":false}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tool := &Tool{Name: "t", RawInputSchema: json.RawMessage(raw)}
+			require.NoError(t, ValidateParamHeaderAnnotations(tool))
+			bindings := ExtractParamHeaderBindings(tool)
+			require.Len(t, bindings, 1, "the bindings read from %s", raw)
+			assert.Equal(t, "Region", bindings[0].Header)
+
+			params := json.RawMessage(`{"name":"t","arguments":{"region":"us-east-1","o":{"region":"us-east-1"}}}`)
+			assert.Equal(t, map[string]string{"Mcp-Param-Region": "us-east-1"}, GenerateParamHeaders(tool, params))
+			for header, value := range map[string]http.Header{
+				"a mismatching header": {HeaderParamPrefix + "Region": {"eu-west-1"}},
+				"a missing header":     {},
+			} {
+				err := ValidateParamHeaders(value.Get, tool, params)
+				require.Error(t, err, header)
+				assert.True(t, IsHeaderMismatch(err), header)
+			}
+		})
+	}
+}
+
+// A schema holding a boolean subschema keeps the tolerance it had when it
+// could not be read: an annotation on a property a header cannot carry is not
+// refused and binds nothing, while the annotations beside it bind.
+func TestParamHeaderAnnotationBesideABooleanSubschemaIsToleratedAlone(t *testing.T) {
+	tool := &Tool{Name: "t", RawInputSchema: json.RawMessage(`{"type":"object","properties":{` +
+		`"b":true,"a":{"type":"array","x-mcp-header":"A"},"region":{"type":"string","x-mcp-header":"Region"}}}`)}
+	require.NoError(t, ValidateParamHeaderAnnotations(tool))
+	assert.Equal(t, []ParamHeaderBinding{{Path: []string{"region"}, Header: "Region"}}, ExtractParamHeaderBindings(tool))
+}
+
 // A raw schema without the key is not decoded to look for annotations, at
 // registration or on a client's call: both checks allocate nothing.
 func TestParamHeaderAnnotationsNotLookedForInASchemaWithoutTheKey(t *testing.T) {
