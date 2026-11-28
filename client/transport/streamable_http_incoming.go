@@ -100,6 +100,10 @@ var (
 	retryInterval = 1 * time.Second // a variable is convenient for testing
 )
 
+// maxServerRequestsInFlight bounds the server requests a transport serves at
+// once, before protocol version 2026-07-28; one past it is refused.
+const maxServerRequestsInFlight = 8
+
 // createGETConnectionToServer opens the GET stream and reads it until it
 // ends. opened reports whether the server accepted the stream.
 func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opened bool, err error) {
@@ -163,8 +167,26 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 		return
 	}
 
-	// Handle the request in a goroutine to avoid blocking the SSE reader
+	// A server may write requests as fast as it likes, and each holds a
+	// handler and an answering POST for up to 30 seconds, so only
+	// maxServerRequestsInFlight are served at once. One past them is refused
+	// at once, never waited for: the stream's reader must not wait for a
+	// handler, since the answer a handler waits for may come on a stream
+	// read the same way, behind a server request of its own.
+	if c.serverRequests.Add(1) > maxServerRequestsInFlight {
+		c.serverRequests.Add(-1)
+		c.logger.Error("too many server requests in flight, refusing one", "method", request.Method)
+		refuseCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		c.sendResponseToServer(refuseCtx, NewJSONRPCErrorResponse(request.ID, mcp.INTERNAL_ERROR,
+			"client busy: too many server requests in flight, retry later", nil))
+		return
+	}
+
+	// The request is served beside the stream's reader, which reads on.
 	go func() {
+		// The slot is held until the answer is sent.
+		defer c.serverRequests.Add(-1)
 		defer func() {
 			if r := recover(); r != nil {
 				c.logger.Error("panic handling server request", "method", request.Method, "panic", r)

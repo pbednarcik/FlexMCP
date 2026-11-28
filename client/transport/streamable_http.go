@@ -197,6 +197,9 @@ type StreamableHTTP struct {
 	// Request handler for incoming server-to-client requests (like sampling)
 	requestHandler RequestHandler
 	requestMu      sync.RWMutex
+	// serverRequests counts the server requests being served, up to
+	// maxServerRequestsInFlight.
+	serverRequests atomic.Int32
 
 	// closing ends when Close runs, and closed is its Done channel; a
 	// request's context watches closing through context.AfterFunc.
