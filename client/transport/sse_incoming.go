@@ -51,9 +51,12 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 			continue
 		}
 
-		if after, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+		// A line without a colon names a field whose value is empty.
+		field, after, _ := bytes.Cut(line, []byte(":"))
+		switch string(field) {
+		case "event":
 			event = append(event[:0], bytes.TrimSpace(after)...)
-		} else if after, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+		case "data":
 			if !sseDataFits(data, after, c.maxMessageBytes) {
 				c.settleStreamEnd(ErrMessageTooLarge, attempt)
 				return

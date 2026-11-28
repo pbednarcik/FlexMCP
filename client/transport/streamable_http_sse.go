@@ -321,11 +321,14 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 			continue
 		}
 
-		if after, ok := bytes.CutPrefix(line, []byte("event:")); ok {
+		// A line without a colon names a field whose value is empty.
+		field, after, _ := bytes.Cut(line, []byte(":"))
+		switch string(field) {
+		case "event":
 			// sseEventName makes no string for "message", the name an event
 			// is handled by when it names none.
 			event = sseEventName(bytes.TrimSpace(after))
-		} else if after, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+		case "data":
 			if !sseDataFits(data, after, c.maxMessageBytes) {
 				return c.brokeOff(cursor, ErrMessageTooLarge)
 			}
@@ -339,12 +342,15 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 			} else {
 				data = appendSSEDataBytes(data, after)
 			}
-		} else if after, ok := bytes.CutPrefix(line, []byte("id:")); ok {
+		case "id":
 			// The SSE spec ignores an id that contains a NUL character.
 			if value := bytes.TrimPrefix(after, []byte(" ")); bytes.IndexByte(value, 0) < 0 {
 				id, hasID = string(value), true
 			}
-		} else if after, ok := bytes.CutPrefix(line, []byte("retry:")); ok && cursor != nil {
+		case "retry":
+			if cursor == nil {
+				break
+			}
 			// Only ASCII digits are a valid retry value.
 			value := bytes.TrimPrefix(after, []byte(" "))
 			if ms, err := strconv.ParseUint(string(value), 10, 31); err == nil && len(value) > 0 && len(bytes.Trim(value, "0123456789")) == 0 {
