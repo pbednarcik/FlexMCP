@@ -47,16 +47,22 @@ func storedToken(t *testing.T, base string) OAuthConfig {
 // token, Streamable HTTP or the SSE transport, and returns its error.
 func sendWithToken(t *testing.T, kind, base string, client *http.Client) error {
 	t.Helper()
+	return sendWithOAuth(t, kind, base, client, storedToken(t, base))
+}
+
+// sendWithOAuth is sendWithToken with the OAuth configuration cfg.
+func sendWithOAuth(t *testing.T, kind, base string, client *http.Client, cfg OAuthConfig) error {
+	t.Helper()
 	switch kind {
 	case "Streamable HTTP":
-		tr, err := NewStreamableHTTP(base, WithHTTPBasicClient(client), WithHTTPOAuth(storedToken(t, base)))
+		tr, err := NewStreamableHTTP(base, WithHTTPBasicClient(client), WithHTTPOAuth(cfg))
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer tr.Close()
 		return tr.SendNotification(t.Context(), mcp.JSONRPCNotification{JSONRPC: "2.0", Method: "notifications/initialized"})
 	default:
-		tr, err := NewSSE(base, WithHTTPClient(client), WithOAuth(storedToken(t, base)))
+		tr, err := NewSSE(base, WithHTTPClient(client), WithOAuth(cfg))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -131,6 +137,44 @@ func TestAnOAuthTokenStillGoesToALoopbackHTTPServer(t *testing.T) {
 					}
 				default:
 					t.Fatalf("no request reached the loopback server: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// A request refused for plain http spends no refresh: the refusal comes
+// before the token is read, so an expired token's refresh token, which an
+// authorization server may rotate on use, is not redeemed for a request that
+// is then refused anyway. The loopback row shows that the same configuration
+// does refresh where the token may travel.
+func TestAnExpiredOAuthTokenIsNotRefreshedForARefusedRequest(t *testing.T) {
+	for _, kind := range []string{"Streamable HTTP", "SSE"} {
+		for _, tt := range []struct {
+			base      string
+			refreshes int32
+		}{
+			{base: "http://mcp.corp.example/mcp"},
+			{base: "http://127.0.0.1/mcp", refreshes: 1},
+		} {
+			t.Run(kind+" "+tt.base, func(t *testing.T) {
+				server := newRefreshServer(t, singleUseTokens(0))
+				store := NewMemoryTokenStore()
+				err := store.SaveToken(t.Context(), &Token{AccessToken: "old-access", TokenType: "Bearer", RefreshToken: "single-use",
+					Resource: tt.base, Issuer: server.URL, ExpiresAt: time.Now().Add(-time.Minute)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg := OAuthConfig{ClientID: "client", TokenStore: store, AuthServerMetadataURL: server.URL + "/.well-known/oauth-authorization-server"}
+				_, client := authorizationRecorder(t)
+
+				err = sendWithOAuth(t, kind, tt.base, client, cfg)
+
+				if tt.refreshes == 0 && !errors.Is(err, ErrInsecureResource) {
+					t.Fatalf("the send ended with %v; want ErrInsecureResource", err)
+				}
+				if got := server.refreshes.Load(); got != tt.refreshes {
+					t.Fatalf("the token endpoint got %d refresh requests (error %v); want %d", got, err, tt.refreshes)
 				}
 			})
 		}
