@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/base64"
+	"slices"
 	"sort"
 	"strings"
 
@@ -68,6 +69,26 @@ func listByPagination[T mcp.Named](
 		return nil
 	}()
 	return elementsToReturn, nextCursor, nil
+}
+
+// sortedForPages returns elements in the order listByPagination needs them,
+// by name and then by pageTieBreak: elements itself when they are in that
+// order, else a sorted copy, so that a slice a filter returned, which it may
+// hand to every request, is never reordered in place.
+func sortedForPages[T mcp.Named](elements []T) []T {
+	less := func(elements []T, i, j int) bool {
+		return comparePageKey(&elements[i], elements[j].GetName(), pageTieBreak(&elements[j])) < 0
+	}
+	sorted := true
+	for i := 1; i < len(elements) && sorted; i++ {
+		sorted = !less(elements, i, i-1)
+	}
+	if sorted {
+		return elements
+	}
+	elements = slices.Clone(elements)
+	sort.SliceStable(elements, func(i, j int) bool { return less(elements, i, j) })
+	return elements
 }
 
 // pageTieBreak orders list elements that share a name. Tool, prompt and task

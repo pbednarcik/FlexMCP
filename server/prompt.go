@@ -110,9 +110,14 @@ func (s *MCPServer) filteredPrompts(ctx context.Context) []mcp.Prompt {
 	})
 
 	// Apply prompt filters if any are defined, outside the lock (see
-	// toolFilterSnapshot).
-	for _, filter := range s.promptFilterSnapshot() {
+	// toolFilterSnapshot). A filter may hand the list back in another order,
+	// and the pages are cut from a list in name order.
+	filters := s.promptFilterSnapshot()
+	for _, filter := range filters {
 		prompts = filter(ctx, prompts)
+	}
+	if len(filters) > 0 {
+		prompts = sortedForPages(prompts)
 	}
 
 	return prompts

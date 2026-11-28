@@ -462,9 +462,14 @@ func (s *MCPServer) filteredTools(ctx context.Context) []mcp.Tool {
 	s.toolsMu.RUnlock()
 
 	// Apply tool filters if any are defined, outside the lock (see
-	// toolFilterSnapshot).
-	for _, filter := range s.toolFilterSnapshot() {
+	// toolFilterSnapshot). A filter may hand the list back in another order,
+	// and the pages are cut from a list in name order.
+	filters := s.toolFilterSnapshot()
+	for _, filter := range filters {
 		tools = filter(ctx, tools)
+	}
+	if len(filters) > 0 {
+		tools = sortedForPages(tools)
 	}
 
 	return tools
