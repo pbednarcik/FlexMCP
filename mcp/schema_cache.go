@@ -197,6 +197,17 @@ func (c *SchemaCache) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("decode schema cache: %w", err)
 	}
+	// json.Unmarshal reads a null document as no map and a null entry as the
+	// text null: neither is a schema, and a null entry would be listed as a
+	// tool's null inputSchema.
+	if raw == nil {
+		return errors.New("decode schema cache: not a JSON object")
+	}
+	for k, v := range raw {
+		if string(v) == "null" {
+			return fmt.Errorf("decode schema cache: schema %q is null", k)
+		}
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.schemas = make(map[string]json.RawMessage, len(raw))

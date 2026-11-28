@@ -162,6 +162,25 @@ func TestSchemaCache_UnmarshalInvalid(t *testing.T) {
 	require.Error(t, c.UnmarshalJSON([]byte("not json")))
 }
 
+// A cache document is an object of schemas: null, as a document or as a
+// schema in it, is refused, and the cache keeps what it held. A null schema
+// would be listed as a tool's null inputSchema.
+func TestSchemaCache_UnmarshalRefusesNull(t *testing.T) {
+	for name, document := range map[string]string{
+		"a null document": `null`,
+		"a null schema":   `{"Fresh":{"type":"string"},"Null":null}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := NewSchemaCache()
+			c.WarmRaw("Kept", json.RawMessage(`{"type":"object"}`))
+			assert.Error(t, c.UnmarshalJSON([]byte(document)))
+			assert.Error(t, json.Unmarshal([]byte(document), c), "through json.Unmarshal")
+			assert.True(t, c.Has("Kept"), "the cache lost what it held")
+			assert.False(t, c.Has("Fresh"))
+		})
+	}
+}
+
 func TestSchemaCache_SaveLoad(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "nested", "schemas.json")
