@@ -34,6 +34,9 @@ type jsonrpcEnvelope struct {
 type requestEnvelope struct {
 	jsonrpcEnvelope
 	Params paramsPeek `json:"params"`
+	// namesChecked says the transport that read the message found its member
+	// names as checkMemberNames wants them, so the core need not walk it again.
+	namesChecked bool
 }
 
 // paramsPeek is what the checks before dispatch read from params: the

@@ -45,12 +45,31 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	}
 	if readErr != nil {
 		if json.Valid(rawData) {
-			id, _ := requestIDValue(jsonMessage.ID)
+			// The id spelled as defined, as every refusal here repeats it.
+			id, _ := requestIDValue(checkMemberNames(rawData, jsonMessage.Method).id)
 			s.writeJSONRPCError(w, id, mcp.INVALID_REQUEST, "request body is not a JSON-RPC message")
 			return
 		}
 		s.writeJSONRPCError(w, nil, mcp.PARSE_ERROR, "request body is not valid json")
 		return
+	}
+	// encoding/json read "Id" or "Method" as id or method above, and kept the
+	// last of a member named twice. The core refuses such a request, repeating
+	// only an id spelled as defined; it is refused here as there, before this
+	// transport's own checks, so that no refusal repeats an id the client did
+	// not send under that name (JSON-RPC 2.0 section 5.1). Such a notification
+	// or response, never answered, goes on under the id spelled as defined, and
+	// the core drops it. A message that passes is not checked again.
+	names := checkMemberNames(rawData, jsonMessage.Method)
+	if err := names.err(); err != nil {
+		if !names.unanswered() {
+			id, _ := requestIDValue(names.id)
+			s.writeJSONRPCError(w, id, mcp.INVALID_REQUEST, "Invalid request: "+err.Error())
+			return
+		}
+		jsonMessage.ID = names.id
+	} else if envelope != nil {
+		envelope.namesChecked = true
 	}
 
 	method := jsonrpc.MethodOf(string(jsonMessage.Method), rawData)
@@ -141,8 +160,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		// the notifications the server broadcasts, such as
 		// notifications/tools/list_changed. A message whose member names the
 		// core refuses is none: it is answered with -32600, opening nothing.
-		listening = jsonMessage.Method == mcp.MethodSubscriptionsListen && requestID != nil &&
-			checkMemberNames(rawData, mcp.MethodSubscriptionsListen).err() == nil
+		listening = jsonMessage.Method == mcp.MethodSubscriptionsListen && requestID != nil && names.err() == nil
 		// A writer that cannot stream would hold the listen open with nothing
 		// ever written: refuse it now, with 500, since the fault is the
 		// deployment's (httpStatusForJSONRPCError would give 200).

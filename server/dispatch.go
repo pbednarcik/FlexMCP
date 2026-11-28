@@ -48,9 +48,10 @@ func (s *MCPServer) handleMessageRead(
 	if readErr != nil {
 		// JSON that is not a request object is an invalid request; only
 		// text that is not JSON is a parse error (JSON-RPC 2.0, 5.1).
-		// The error repeats the id when it could still be read.
+		// The error repeats the id when it could still be read, spelled as
+		// defined: encoding/json read "ID" as id too.
 		if json.Valid(message) {
-			id, _ := requestIDValue(baseMessage.RawID)
+			id, _ := requestIDValue(checkMemberNames(message, baseMessage.Method).id)
 			return createErrorResponse(id, mcp.INVALID_REQUEST, "Invalid request")
 		}
 		return createErrorResponse(
@@ -62,13 +63,16 @@ func (s *MCPServer) handleMessageRead(
 	// encoding/json read "Method" or "paramſ" as method or params above, and
 	// kept the last of a member named twice: such a request is refused before
 	// anything acts on that read, and such a notification or response, never
-	// answered, is dropped. The error repeats the id spelled as defined.
-	if check := checkMemberNames(message, baseMessage.Method); check.err() != nil {
-		if check.unanswered() {
-			return nil
+	// answered, is dropped. The error repeats the id spelled as defined. A
+	// transport that checked the names already says so.
+	if !envelope.namesChecked {
+		if check := checkMemberNames(message, baseMessage.Method); check.err() != nil {
+			if check.unanswered() {
+				return nil
+			}
+			id, _ := requestIDValue(check.id)
+			return createErrorResponse(id, mcp.INVALID_REQUEST, "Invalid request: "+check.err().Error())
 		}
-		id, _ := requestIDValue(check.id)
-		return createErrorResponse(id, mcp.INVALID_REQUEST, "Invalid request: "+check.err().Error())
 	}
 	// A response, success or error, to a request the server sent, such as a
 	// keep-alive ping: nothing waits for it, and a response is never answered,
