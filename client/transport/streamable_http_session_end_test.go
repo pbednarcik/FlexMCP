@@ -356,6 +356,21 @@ func TestStreamableHTTP_ListenerResumesOnANewSession(t *testing.T) {
 	assert.Equal(t, 1, waits, "logged: %v", logs.logged())
 }
 
+// A session adopted with WithSession is not initialized again, and no
+// initialize is sent: the GET stream still opens on it once Start runs.
+func TestStreamableHTTP_ListenerOpensOnAnAdoptedSession(t *testing.T) {
+	server := newForgetfulServer()
+	server.acceptUnknownGET = true
+	httpServer := httptest.NewServer(server)
+	t.Cleanup(httpServer.Close)
+	trans, err := NewStreamableHTTP(httpServer.URL, WithSession("adopted"), WithContinuousListening())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = trans.Close() })
+	require.NoError(t, trans.Start(t.Context()))
+
+	assert.Equal(t, "adopted", server.waitForStream(t))
+}
+
 // A server may accept a GET for a session it doesn't know, as mcp-go's does,
 // so after a restart the stream reconnects on the forgotten session. When
 // the caller re-initializes, the stream moves to the new session.
