@@ -54,6 +54,11 @@ var (
 	// or endpoint that is not https: authorization server endpoints are
 	// served over HTTPS only (MCP authorization, Communication Security).
 	ErrInsecureAuthorizationServer = errors.New("authorization server endpoints must use https")
+	// ErrInsecureResource is returned when an access token would go to an MCP
+	// server over plain http on a host that is not loopback, where anyone on
+	// the path reads it (MCP authorization, Communication Security, which
+	// follows OAuth 2.1 section 1.5).
+	ErrInsecureResource = errors.New("an access token is sent only over https, or over http to a loopback host")
 
 	// ErrRedirectLeavesOrigin is returned when a Streamable HTTP or SSE
 	// request is redirected off its origin, its scheme, host and port, on the

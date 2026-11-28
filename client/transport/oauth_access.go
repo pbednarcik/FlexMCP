@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -53,8 +54,13 @@ func (h *OAuthHandler) GetAuthorizationHeader(ctx context.Context) (string, erro
 }
 
 // authorizationHeader is GetAuthorizationHeader for a request to recipient,
-// the base URL the transport sends it to (see tokenIsFor).
+// the base URL the transport sends it to (see tokenIsFor). A recipient over
+// plain http that is not loopback gets no token, and none is refreshed for
+// it: anyone on the path would read it (ErrInsecureResource).
 func (h *OAuthHandler) authorizationHeader(ctx context.Context, recipient string) (string, error) {
+	if recipient != "" && !tokenMayTravelTo(recipient) {
+		return "", fmt.Errorf("%w: %s", ErrInsecureResource, recipient)
+	}
 	token, err := h.getValidToken(ctx, recipient)
 	if err != nil {
 		return "", err

@@ -71,13 +71,32 @@ func ValidateRedirectURI(redirectURI string) error {
 	case "https":
 		return nil
 	case "http":
-		if equalFoldASCII(hostname, "localhost") {
-			return nil
-		}
-		if ip := net.ParseIP(hostname); ip != nil && ip.IsLoopback() {
+		if isLoopbackHost(hostname) {
 			return nil
 		}
 		return errors.New("HTTP redirect URI must use a loopback host")
 	}
 	return errors.New("redirect URI must use either HTTP on a loopback host or HTTPS")
+}
+
+// isLoopbackHost reports whether hostname, a URL's host without its port,
+// is localhost or a loopback address: the one place OAuth 2.1 section 1.5
+// lets http stand in for https.
+func isLoopbackHost(hostname string) bool {
+	if equalFoldASCII(hostname, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(hostname)
+	return ip != nil && ip.IsLoopback()
+}
+
+// tokenMayTravelTo reports whether an access token may be sent to rawURL:
+// over https, or over http to a loopback host.
+func tokenMayTravelTo(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	// url.Parse lowers the scheme.
+	return u.Scheme == "https" || (u.Scheme == "http" && isLoopbackHost(u.Hostname()))
 }
