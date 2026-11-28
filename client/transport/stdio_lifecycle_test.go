@@ -42,6 +42,35 @@ func TestStdio_CloseStopsTheHandlersOfServerRequests(t *testing.T) {
 	}
 }
 
+// The end of the server's output ends the transport as Close does, and the
+// handlers still serving requests the server sent with it: nothing is left to
+// read the answers they would send. No Close is called here.
+func TestStdio_TheEndOfTheServersOutputStopsTheHandlersOfServerRequests(t *testing.T) {
+	serverOut, toClient := io.Pipe()
+	stdio := NewIO(serverOut, nopWriteCloser{Writer: io.Discard}, nil)
+	entered, stopped := make(chan struct{}), make(chan struct{})
+	stdio.SetRequestHandler(func(ctx context.Context, _ JSONRPCRequest) (*JSONRPCResponse, error) {
+		close(entered)
+		<-ctx.Done()
+		close(stopped)
+		return nil, ctx.Err()
+	})
+	require.NoError(t, stdio.Start(t.Context()))
+	t.Cleanup(func() { _ = stdio.Close() })
+
+	go func() {
+		_, _ = fmt.Fprintln(toClient, `{"jsonrpc":"2.0","id":1,"method":"roots/list"}`)
+	}()
+	<-entered
+	require.NoError(t, toClient.Close())
+
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the handler was still running after the server's output ended")
+	}
+}
+
 // A send that finds stdin busy, behind a write the child stops reading, waits
 // no longer than its context allows: the client's cancellation notification
 // and later requests are not held past their deadlines. The write already in

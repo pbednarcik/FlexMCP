@@ -295,9 +295,18 @@ func (c *Stdio) spawnCommand(ctx context.Context) error {
 }
 
 // closeDone safely closes the done channel exactly once, unblocking all
-// in-flight SendRequest calls. Safe to call from multiple goroutines.
+// in-flight SendRequest calls, and ends the handlers still serving requests
+// the server sent: whether Close or the end of the server's output ended the
+// transport, their answers have nowhere to go. done is closed first, so a
+// handler that ends with it finds the transport over and sends nothing. Safe
+// to call from multiple goroutines.
 func (c *Stdio) closeDone() {
 	c.closeOnce.Do(func() { close(c.done) })
+	c.ctxMu.RLock()
+	if c.stopHandlers != nil {
+		c.stopHandlers()
+	}
+	c.ctxMu.RUnlock()
 }
 
 // Close shuts down the stdio client, closing the stdin pipe and waiting for the subprocess to exit.
@@ -309,13 +318,6 @@ func (c *Stdio) Close() error {
 	c.lifecycleMu.Lock()
 	c.closeDone()
 	c.lifecycleMu.Unlock()
-	// End the handlers still serving requests the server sent: their
-	// answers have nowhere to go.
-	c.ctxMu.RLock()
-	if c.stopHandlers != nil {
-		c.stopHandlers()
-	}
-	c.ctxMu.RUnlock()
 
 	// Clean up exactly once, even when readResponses already called
 	// closeDone (the server died): stdin and stderr are closed and the child
