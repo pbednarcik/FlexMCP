@@ -69,18 +69,43 @@ func (s *MCPServer) decorateResponse(
 // what makes the pointer-receiver decoration interfaces reachable for the
 // results the generated dispatcher stores by value.
 func (s *MCPServer) decorateResult(result any, method mcp.MCPMethod) (any, bool) {
-	if r, ok := result.(*mcp.CallToolResult); ok {
-		if r == nil {
-			return nil, false
-		}
-		// A tool's result, the one most calls answer with, is copied with
-		// no reflection, and with the _meta its copy gets in the same
-		// allocation.
-		own := &decoratedToolResult{result: *r}
-		s.decorateCopy(&own.result, &own.meta, method)
-		return &own.result, true
+	// The results most calls answer with are copied with no reflection, and
+	// with the _meta their copy gets in the same allocation.
+	switch r := result.(type) {
+	case *mcp.CallToolResult:
+		return decorateTyped(s, r, method)
+	case *mcp.ListToolsResult:
+		return decorateTyped(s, r, method)
+	case *mcp.ReadResourceResult:
+		return decorateTyped(s, r, method)
+	case *mcp.GetPromptResult:
+		return decorateTyped(s, r, method)
+	case *mcp.ListResourcesResult:
+		return decorateTyped(s, r, method)
+	case *mcp.ListResourceTemplatesResult:
+		return decorateTyped(s, r, method)
+	case *mcp.ListPromptsResult:
+		return decorateTyped(s, r, method)
+	// The generated dispatcher stores these by value.
+	case mcp.ListToolsResult:
+		return decorateValue(s, r, method)
+	case mcp.ReadResourceResult:
+		return decorateValue(s, r, method)
+	case mcp.GetPromptResult:
+		return decorateValue(s, r, method)
+	case mcp.ListResourcesResult:
+		return decorateValue(s, r, method)
+	case mcp.ListResourceTemplatesResult:
+		return decorateValue(s, r, method)
+	case mcp.ListPromptsResult:
+		return decorateValue(s, r, method)
 	}
+	return s.decorateByReflection(result, method)
+}
 
+// decorateByReflection is decorateResult for a result of any type: the copy
+// made by reflection, the _meta it gets apart from it.
+func (s *MCPServer) decorateByReflection(result any, method mcp.MCPMethod) (any, bool) {
 	value := reflect.ValueOf(result)
 	if !value.IsValid() {
 		return nil, false
@@ -108,11 +133,36 @@ func (s *MCPServer) decorateResult(result any, method mcp.MCPMethod) (any, bool)
 	return pointer.Interface(), true
 }
 
-// decoratedToolResult is a tool result's private copy and the _meta
-// decoration gives it, made together.
-type decoratedToolResult struct {
-	result mcp.CallToolResult
+// decoratedResult is a result's private copy and the _meta decoration gives
+// it, made together.
+type decoratedResult[T any] struct {
+	result T
 	meta   mcp.Meta
+}
+
+// decorateTyped is decorateResult for a result of a known type, held by
+// pointer: r copied with no reflection, decorated, and answered by pointer.
+func decorateTyped[T any, P interface {
+	*T
+	mcp.ResultMetadata
+}](s *MCPServer, r P, method mcp.MCPMethod) (any, bool) {
+	if r == nil {
+		return nil, false
+	}
+	own := &decoratedResult[T]{result: *r}
+	s.decorateCopy(P(&own.result), &own.meta, method)
+	return P(&own.result), true
+}
+
+// decorateValue is decorateTyped for a result held by value: the decorated
+// copy is answered by value too, as the reflection path answers it.
+func decorateValue[T any, P interface {
+	*T
+	mcp.ResultMetadata
+}](s *MCPServer, r T, method mcp.MCPMethod) (any, bool) {
+	own := &decoratedResult[T]{result: r}
+	s.decorateCopy(P(&own.result), &own.meta, method)
+	return own.result, true
 }
 
 // decorateCopy stamps the modern result metadata onto metadata, a private
