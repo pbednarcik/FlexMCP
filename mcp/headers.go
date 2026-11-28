@@ -292,8 +292,9 @@ var errUnreadableSchema = errors.New("a schema or its properties is not an objec
 
 // errBooleanSubschema reports a schema read whole that holds a boolean
 // subschema among its properties. A boolean schema has no keywords, so it
-// hides none of the annotations beside it; such a schema keeps the tolerance
-// it had before it could be read (see ValidateParamHeaderAnnotations).
+// hides none of the annotations beside it. Such a schema's annotations are
+// tolerated, not refused (see ValidateParamHeaderAnnotations), and only the
+// valid ones bind (see collectParamHeaderBindings).
 var errBooleanSubschema = errors.New("a schema holds a boolean subschema")
 
 // headerPropertyOf reads schema, as genericSchema decoded it, into the
@@ -443,6 +444,9 @@ func ExtractParamHeaderBindings(tool *Tool) []ParamHeaderBinding {
 		return nil
 	}
 	bindings := collectParamHeaderBindings(props, nil, nil, tolerated)
+	if tolerated {
+		bindings = withoutSharedHeaderNames(bindings)
+	}
 	if len(bindings) == 0 {
 		return nil
 	}
@@ -450,8 +454,10 @@ func ExtractParamHeaderBindings(tool *Tool) []ParamHeaderBinding {
 }
 
 // collectParamHeaderBindings appends the bindings of props to out. Of a
-// schema whose annotations ValidateParamHeaderAnnotations tolerates, an
-// annotation on a property a header cannot carry binds nothing.
+// schema whose annotations ValidateParamHeaderAnnotations tolerates, only an
+// annotation the validator would accept binds: one on a property a header can
+// carry, whose value is a header-name token (Tools.md row 10). Uniqueness is
+// left to withoutSharedHeaderNames.
 func collectParamHeaderBindings(props map[string]headerSchemaProperty, prefix []string, out []ParamHeaderBinding, tolerated bool) []ParamHeaderBinding {
 	for name, prop := range props {
 		path := make([]string, len(prefix)+1)
@@ -459,7 +465,8 @@ func collectParamHeaderBindings(props map[string]headerSchemaProperty, prefix []
 		path[len(prefix)] = name
 
 		var header string
-		if json.Unmarshal(prop.XMCPHeader, &header) == nil && header != "" && (!tolerated || prop.isHeaderPrimitive()) {
+		if json.Unmarshal(prop.XMCPHeader, &header) == nil && header != "" &&
+			(!tolerated || prop.isHeaderPrimitive() && validateHeaderToken(header) == nil) {
 			out = append(out, ParamHeaderBinding{Path: path, Header: header})
 		}
 		if len(prop.Properties) > 0 {
@@ -467,6 +474,24 @@ func collectParamHeaderBindings(props map[string]headerSchemaProperty, prefix []
 		}
 	}
 	return out
+}
+
+// withoutSharedHeaderNames drops every binding whose header name another
+// binding shares, compared case-insensitively as header names are: of two
+// such bindings neither header could be checked against its own value, and
+// keeping one of them would depend on the order the schema's properties were
+// walked in.
+func withoutSharedHeaderNames(bindings []ParamHeaderBinding) []ParamHeaderBinding {
+	if len(bindings) < 2 {
+		return bindings
+	}
+	count := make(map[string]int, len(bindings))
+	for _, binding := range bindings {
+		count[strings.ToLower(binding.Header)]++
+	}
+	return slices.DeleteFunc(bindings, func(binding ParamHeaderBinding) bool {
+		return count[strings.ToLower(binding.Header)] > 1
+	})
 }
 
 // ValidateParamHeaderAnnotations checks that every x-mcp-header annotation in
@@ -492,9 +517,9 @@ func ValidateParamHeaderAnnotations(tool *Tool) error {
 		// compile. It is not a way to smuggle bad annotations past this check:
 		// the same decode failure leaves ExtractParamHeaderBindings empty, so
 		// no Mcp-Param-* header is ever generated from it. A schema holding a
-		// boolean subschema, unreadable before boolean schemas were read, is
-		// tolerated as it was; its annotations on properties a header can
-		// carry bind, so no header beside it goes unchecked.
+		// boolean subschema is tolerated too, but read: of its annotations
+		// only those this check would accept bind, so no header beside it goes
+		// unchecked and none is generated that a client could not send.
 		return nil
 	}
 	var dialect schemaDialect

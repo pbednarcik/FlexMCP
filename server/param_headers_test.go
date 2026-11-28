@@ -241,6 +241,40 @@ func TestParamHeaders_BooleanSubschemaKeepsTheBinding(t *testing.T) {
 	}
 }
 
+// Beside a boolean subschema, two annotations alike in case or one that is
+// no header name bind nothing: the tool registers, and a call carrying the
+// headers a client generates for it, none, is served however often it is
+// sent, the walk's map order whatever it is.
+func TestParamHeaders_InvalidAnnotationBesideABooleanBindsNothing(t *testing.T) {
+	meta, err := json.Marshal(modernMeta())
+	require.NoError(t, err)
+	for name, schema := range map[string]string{
+		"two names alike in case": `{"type":"object","properties":{"extra":true,` +
+			`"a":{"type":"string","x-mcp-header":"Region"},"b":{"type":"string","x-mcp-header":"region"}}}`,
+		"a name with a space": `{"type":"object","properties":{"extra":true,"a":{"type":"string","x-mcp-header":"Re gion"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := NewMCPServer("header-test", "1.0.0", WithToolCapabilities(true))
+			tool := mcp.NewToolWithRawSchema("query", "runs a query", json.RawMessage(schema))
+			srv.AddTool(tool, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("ran"), nil
+			})
+			httpServer := httptest.NewServer(NewStreamableHTTPServer(srv))
+			t.Cleanup(httpServer.Close)
+
+			params := `{"name":"query","arguments":{"a":"x","b":"y"},"_meta":` + string(meta) + `}`
+			headers := mcp.GenerateParamHeaders(&tool, json.RawMessage(params))
+			require.Empty(t, headers, "the headers a client generates")
+			body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":` + params + `}`)
+			for range 20 {
+				response := postRawWithHeaders(t, httpServer.URL, body, headers)
+				require.Equal(t, http.StatusOK, response.StatusCode)
+				require.Contains(t, decodeJSONRPC(t, response), "result")
+			}
+		})
+	}
+}
+
 // postRawWithHeaders posts body, a modern tools/call of the tool query, with
 // caller-controlled headers.
 func postRawWithHeaders(t *testing.T, url string, body []byte, headers map[string]string) *http.Response {

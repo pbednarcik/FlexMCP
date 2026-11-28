@@ -709,6 +709,40 @@ func TestParamHeaderAnnotationBesideABooleanSubschemaIsToleratedAlone(t *testing
 	assert.Equal(t, []ParamHeaderBinding{{Path: []string{"region"}, Header: "Region"}}, ExtractParamHeaderBindings(tool))
 }
 
+// Beside a boolean subschema the annotations are tolerated, not refused, so
+// only those row 10 of the tools rules allows bind: a header-name token, unique
+// case-insensitively among the schema's bindings. One that breaks it binds
+// nothing, and two names alike in case bind neither: a client mirrors no header
+// it cannot send (row 11 would drop the whole tool), and a call that sends what
+// a client generates is never refused against a binding it could not satisfy.
+func TestParamHeaderBindingsBesideABooleanSubschemaAreValidOnly(t *testing.T) {
+	zone := `"zone":{"type":"string","x-mcp-header":"Zone"}`
+	for name, raw := range map[string]string{
+		"two names alike in case": `{"type":"object","properties":{"extra":true,` + zone +
+			`,"a":{"type":"string","x-mcp-header":"Region"},"b":{"type":"string","x-mcp-header":"region"}}}`,
+		"two names alike, one nested": `{"type":"object","properties":{"extra":true,` + zone +
+			`,"a":{"type":"string","x-mcp-header":"Region"},"o":{"type":"object","properties":{"b":{"type":"string","x-mcp-header":"REGION"}}}}}`,
+		"a name with a space":            `{"type":"object","properties":{"extra":true,` + zone + `,"a":{"type":"string","x-mcp-header":"Re gion"}}}`,
+		"a name with a non-ASCII letter": `{"type":"object","properties":{"extra":true,` + zone + `,"a":{"type":"string","x-mcp-header":"Régión"}}}`,
+		"a name with a colon":            `{"type":"object","properties":{"extra":true,` + zone + `,"a":{"type":"string","x-mcp-header":"Re:gion"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tool := &Tool{Name: "t", RawInputSchema: json.RawMessage(raw)}
+			require.NoError(t, ValidateParamHeaderAnnotations(tool))
+			assert.Equal(t, []ParamHeaderBinding{{Path: []string{"zone"}, Header: "Zone"}}, ExtractParamHeaderBindings(tool))
+
+			params := json.RawMessage(`{"name":"t","arguments":{"zone":"z","a":"x","b":"y","o":{"b":"y"}}}`)
+			generated := GenerateParamHeaders(tool, params)
+			assert.Equal(t, map[string]string{"Mcp-Param-Zone": "z"}, generated)
+			sent := http.Header{}
+			for header, value := range generated {
+				sent.Set(header, value)
+			}
+			assert.NoError(t, ValidateParamHeaders(sent.Get, tool, params), "the headers a client generates")
+		})
+	}
+}
+
 // A raw schema without the key is not decoded to look for annotations, at
 // registration or on a client's call: both checks allocate nothing.
 func TestParamHeaderAnnotationsNotLookedForInASchemaWithoutTheKey(t *testing.T) {
