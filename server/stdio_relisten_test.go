@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -117,6 +118,63 @@ func TestStdioServer_AWriterLeftByACancelledListenWritesNoLaterResponse(t *testi
 			t.Fatalf("timed out: the second Listen answered %d of %d", answered, n)
 		}
 	}
+}
+
+// One Listen serves a stdio server at a time, as its state serves one client:
+// a second Listen made while one runs returns an error at once, reading and
+// writing nothing, and the first goes on serving its client. Once the first
+// has returned, a Listen runs again.
+func TestStdioServer_ASecondListenWhileOneRunsIsRefused(t *testing.T) {
+	s := NewStdioServer(NewMCPServer("test", "1.0.0"))
+	s.SetErrorLogger(log.New(io.Discard, "", 0))
+	ping := func(stdin io.Writer, id int) {
+		_, _ = stdin.Write([]byte(`{"jsonrpc":"2.0","id":` + strconv.Itoa(id) + `,"method":"ping"}` + "\n"))
+	}
+	answered := func(messages <-chan stdioLine, id string) {
+		t.Helper()
+		select {
+		case line := <-messages:
+			if string(line.ID) != id || line.Result == nil {
+				t.Fatalf("answered %s, want the result of ping %s", line.raw, id)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("ping %s was not answered", id)
+		}
+	}
+
+	firstIn, firstOut, firstDone := listenAgain(t, t.Context(), s)
+	go ping(firstIn, 1)
+	answered(firstOut, "1")
+
+	secondIn, secondOut, secondDone := listenAgain(t, t.Context(), s)
+	select {
+	case err := <-secondDone:
+		if err == nil || !strings.Contains(err.Error(), "already listening") {
+			t.Fatalf("the second Listen returned %v, want it refused", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the second Listen did not return while the first ran")
+	}
+	go ping(secondIn, 2)
+
+	go ping(firstIn, 3)
+	answered(firstOut, "3")
+	select {
+	case line := <-secondOut:
+		t.Fatalf("the refused Listen wrote %s", line.raw)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	_ = firstIn.(io.Closer).Close()
+	select {
+	case <-firstDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first Listen did not return at the end of its input")
+	}
+
+	thirdIn, thirdOut, _ := listenAgain(t, t.Context(), s)
+	go ping(thirdIn, 4)
+	answered(thirdOut, "4")
 }
 
 // failingHeldWriter holds the first write until release is closed, then

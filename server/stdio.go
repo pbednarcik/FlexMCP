@@ -64,7 +64,15 @@ type StdioServer struct {
 	// cancelled remembers which in-flight requests the client cancelled by
 	// notification, so that nothing more is sent for them.
 	cancelled cancelledRequests
+
+	// listening is set while a Listen runs: the state above serves one Listen
+	// at a time, so a second one beside it is refused.
+	listening atomic.Bool
 }
+
+// errStdioListening refuses a Listen made while another runs on the same
+// server.
+var errStdioListening = errors.New("stdio server is already listening")
 
 // cancelledRequests tracks the requests in flight on a stdio server and which
 // of them the client cancelled with notifications/cancelled. After a cancel
@@ -553,12 +561,19 @@ func (s *StdioServer) answer(id any, token uint64, response mcp.JSONRPCMessage) 
 // A cancelled Listen returns without waiting for a write to an output
 // nobody reads; nothing more is written after that write returns. A later
 // Listen on the same server starts once that write has returned, or
-// returns the context's error if its own context ends first.
+// returns the context's error if its own context ends first. A Listen made
+// while another runs on the same server returns an error at once, reading
+// and writing nothing.
 func (s *StdioServer) Listen(
 	ctx context.Context,
 	stdin io.Reader,
 	stdout io.Writer,
 ) error {
+	if !s.listening.CompareAndSwap(false, true) {
+		return errStdioListening
+	}
+	defer s.listening.Store(false)
+
 	// The last Listen's writer, when that Listen's cancel left it in a
 	// write, ends once the write returns: this Listen starts after it, so
 	// that the two never share the server's state, or wait for its own
