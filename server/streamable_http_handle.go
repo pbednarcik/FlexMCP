@@ -210,8 +210,9 @@ func writeHTTPError(w HTTPResponseWriter, msg string, code int) {
 //
 // This is the framework-agnostic entry point intended for callers integrating
 // MCP into HTTP frameworks other than net/http (e.g. fasthttp/fiber). For
-// net/http callers, ServeHTTP is the conventional and equivalent entry
-// point; in fact, ServeHTTP is implemented as a thin wrapper around Handle.
+// net/http callers, ServeHTTP is the conventional entry point: it makes the
+// checks listed below before it serves a request the way Handle does, so a
+// net/http handler that calls Handle instead serves without them.
 //
 // Behavioral notes for callers integrating via Handle:
 //
@@ -225,6 +226,9 @@ func writeHTTPError(w HTTPResponseWriter, msg string, code int) {
 //     loopback connection, or on any connection once hosts are listed, and
 //     a present Origin on a loopback, private, shared or link-local
 //     connection.
+//   - WithMaxRequestBodyBytes and WithRequestBodyTimeout are NOT applied:
+//     Body arrives read, so the adapter bounds its size and how long it
+//     waits for it.
 //   - WithProtectedResourceMetadata is NOT applied. The caller should mount
 //     the metadata route separately if needed (see
 //     NewProtectedResourceMetadataHandler).

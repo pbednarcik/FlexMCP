@@ -83,6 +83,14 @@ func recordBoundedError(span tracing.Span, err error) {
 // protocol version, a status description and an exception's message are
 // cut to 256 bytes.
 //
+// A span's status carries error text: the mcp.<method> span's, the message
+// the client is sent for a failed request; the tool.<name> span's, the tool
+// handler's own error, also recorded as an exception event. A handler's
+// error text may name hosts, paths or credentials, and it reaches the
+// client only when the handler marks it with NewHandlerError, but it
+// reaches every span exporter: a deployment that exports spans to another
+// party sends it there, cut to 256 bytes.
+//
 // For end-to-end propagation install a Propagator with WithPropagator as
 // well. Tool-handler panics surface in span status only when paired with
 // WithRecovery. A nil tracer is treated as a no-op.
