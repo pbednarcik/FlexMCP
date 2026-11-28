@@ -224,7 +224,7 @@ func writeToolSchemaKeyword(enc *jsontext.Encoder, tis *ToolArgumentsSchema, key
 		if err := writeMetaName(enc, key); err != nil {
 			return err
 		}
-		return jsonv2.MarshalEncode(enc, tis.AdditionalFields[key])
+		return writeAny(enc, tis.AdditionalFields[key])
 	}
 	if err := enc.WriteToken(jsontext.String(key)); err != nil {
 		return err
@@ -236,14 +236,14 @@ func writeToolSchemaKeyword(enc *jsontext.Encoder, tis *ToolArgumentsSchema, key
 		}
 		return enc.WriteToken(jsontext.String(tis.Type))
 	case "$defs":
-		return jsonv2.MarshalEncode(enc, tis.Defs)
+		return writeObjectAny(enc, tis.Defs)
 	case "properties":
 		// Written as '{}' rather than null when there are none.
 		switch {
 		case tis.PropertyOrder != nil:
 			return writeOrderedProperties(enc, tis.Properties, tis.PropertyOrder)
 		case tis.Properties != nil:
-			return jsonv2.MarshalEncode(enc, tis.Properties)
+			return writeObjectAny(enc, tis.Properties)
 		}
 		if err := enc.WriteToken(jsontext.BeginObject); err != nil {
 			return err
@@ -259,7 +259,7 @@ func writeToolSchemaKeyword(enc *jsontext.Encoder, tis *ToolArgumentsSchema, key
 		}
 		return enc.WriteToken(jsontext.EndArray)
 	}
-	return jsonv2.MarshalEncode(enc, tis.AdditionalProperties)
+	return writeAny(enc, tis.AdditionalProperties)
 }
 
 // orderedPropertiesSeen is the most names writeOrderedProperties looks
@@ -321,7 +321,7 @@ func writeProperty(enc *jsontext.Encoder, name string, value any) error {
 	if err := writeMetaName(enc, name); err != nil {
 		return err
 	}
-	return jsonv2.MarshalEncode(enc, value)
+	return writeAny(enc, value)
 }
 
 // marshalOrderedProperties encodes properties as a JSON object. Keys listed in

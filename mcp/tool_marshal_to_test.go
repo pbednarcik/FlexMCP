@@ -241,8 +241,9 @@ func listOfTools(n int, built bool) *ListToolsResult {
 
 // A tools/list result is written straight into the encoder: no map per tool
 // or per schema, and no copy of either's bytes. 1,011 allocations for 50 raw
-// schemas and 1,761 for 50 built ones through MarshalJSON's maps; none and
-// 350, what encoding a built schema's property maps costs, written straight.
+// schemas and 1,761 for 50 built ones through MarshalJSON's maps; none for
+// either written straight, a built schema's property maps written as tokens
+// (writeAny) rather than by MarshalEncode, which copies each key and value.
 func TestToolsListMarshalAllocations(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")
@@ -253,7 +254,7 @@ func TestToolsListMarshalAllocations(t *testing.T) {
 		max   float64
 	}{
 		{"50 raw schemas", false, 0},
-		{"50 built schemas", true, 350},
+		{"50 built schemas", true, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			result := listOfTools(50, tc.built)
