@@ -174,7 +174,7 @@ func (c *Client) handleElicitationRequestTransport(ctx context.Context, request 
 
 	// As for a multi round-trip input request: valid, and in a mode this
 	// client declared.
-	if err := c.checkElicitation(params); err != nil {
+	if err := c.checkElicitation(&params); err != nil {
 		return nil, requestFailed(mcp.ErrInvalidParams, "%w", err)
 	}
 

@@ -171,12 +171,13 @@ func (c *Client) fulfillInputRequest(
 		if request.Elicitation == nil {
 			return mcp.InputResponse{}, errors.New("elicitation input request has no params")
 		}
-		if err := c.checkElicitation(*request.Elicitation); err != nil {
+		params := *request.Elicitation
+		if err := c.checkElicitation(&params); err != nil {
 			return mcp.InputResponse{}, err
 		}
 		result, err := c.elicitationHandler.Elicit(ctx, mcp.ElicitationRequest{
 			Method: string(mcp.MethodElicitationCreate),
-			Params: *request.Elicitation,
+			Params: params,
 		})
 		if err != nil {
 			// The handler could not get an answer: the user did not give one,
@@ -242,24 +243,29 @@ func (c *Client) fulfillInputRequest(
 // mode this client did not declare (ClientFeatures.md rows 1-2, 4, 7): the
 // handler sees only what the client said it can answer. Form mode, which an
 // elicitation without a mode is in, is declared by a form sub-object or by
-// an elicitation object with neither sub-object.
-func (c *Client) checkElicitation(params mcp.ElicitationParams) error {
+// an elicitation object with neither sub-object. The mode is checked before
+// the url, so a client that did not declare URL mode is told so whatever the
+// url. A url belongs to URL mode alone: one in a form-mode elicitation is no
+// field of it, and is cleared from params so that no handler takes it for a
+// link to open.
+func (c *Client) checkElicitation(params *mcp.ElicitationParams) error {
 	if err := params.Validate(); err != nil {
 		return fmt.Errorf("invalid elicitation params: %w", err)
-	}
-	if params.Mode == mcp.ElicitationModeURL && !isWebAddress(params.URL) {
-		return errors.New("invalid elicitation params: url is not an http or https URL with a host")
 	}
 	declared := c.effectiveCapabilities(c.currentEra()).Elicitation
 	if params.Mode == mcp.ElicitationModeURL {
 		if declared == nil || declared.URL == nil {
 			return errors.New("elicitation in url mode was not declared by this client")
 		}
+		if !isWebAddress(params.URL) {
+			return errors.New("invalid elicitation params: url is not an http or https URL with a host")
+		}
 		return nil
 	}
 	if declared == nil || (declared.Form == nil && declared.URL != nil) {
 		return errors.New("elicitation in form mode was not declared by this client")
 	}
+	params.URL = ""
 	return nil
 }
 
