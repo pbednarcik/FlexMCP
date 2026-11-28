@@ -543,10 +543,16 @@ func isJSONMediaType(contentType string) bool {
 // stream carries, including the one that asks proxies not to buffer events
 // (Transports.md row 23), then the 200 that sends them.
 func startSSEResponse(w HTTPResponseWriter) {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
+	// The four values share one allocation, each a slice capped at its own
+	// value: a value middleware appends to one header goes into an
+	// allocation of its own, never over the next header's. The keys are
+	// canonical, as Set makes them.
+	values := [...]string{"text/event-stream", "no-cache", "keep-alive", "no"}
+	h := w.Header()
+	h["Content-Type"] = values[0:1:1]
+	h["Cache-Control"] = values[1:2:2]
+	h["Connection"] = values[2:3:3]
+	h["X-Accel-Buffering"] = values[3:4:4]
 	w.WriteHeader(http.StatusOK)
 }
 
