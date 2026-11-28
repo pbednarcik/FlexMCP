@@ -100,8 +100,12 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	}
 
 	// The header is only required after initialize, which negotiates the
-	// version itself. Responses posted by the client are checked as well.
-	if !era.modern && !isInitializeRequest && s.rejectUnsupportedProtocolVersion(w, era.headerVersion, requestID) {
+	// version itself, so the header of an initialize is judged only as a
+	// version: one that is no calendar date names none, and is refused as on
+	// any other request (an invalid or unsupported version gets 400, -32022).
+	// Responses posted by the client are checked as well.
+	if !era.modern && (!isInitializeRequest || !isCalendarDate(era.headerVersion)) &&
+		s.rejectUnsupportedProtocolVersion(w, era.headerVersion, requestID) {
 		return
 	}
 

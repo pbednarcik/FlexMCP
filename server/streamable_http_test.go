@@ -1097,6 +1097,99 @@ func TestStreamableHTTP_MalformedProtocolVersionIsUnsupported(t *testing.T) {
 	}
 }
 
+// An initialize negotiates its version in the body, so its header is not
+// judged against the versions this server serves ("initialize is not
+// checked"); but a header that is no calendar date names no version at all,
+// which the version header rules refuse on any request ("an invalid or
+// unsupported MCP-Protocol-Version": 400, -32022 since 2026-07-28;
+// Transports.md row 28). So it is refused as on any other POST, whether it
+// sorts after the modern revision or before it.
+func TestStreamableHTTP_InitializeWithANonDateVersionHeaderIsUnsupported(t *testing.T) {
+	srv := NewMCPServer("test-server", "1.0.0", WithToolCapabilities(true))
+	httpServer := httptest.NewServer(NewStreamableHTTPServer(srv))
+	defer httpServer.Close()
+	initialize := `{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"` + mcp.LATEST_LEGACY_PROTOCOL_VERSION +
+		`","clientInfo":{"name":"c","version":"1"},"capabilities":{}}}`
+
+	post := func(t *testing.T, version string) (int, map[string]any, []byte) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, httpServer.URL, strings.NewReader(initialize))
+		require.NoError(t, err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set(mcp.HeaderProtocolVersion, version)
+		resp, err := httpServer.Client().Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		payload, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		var message map[string]any
+		require.NoError(t, json.Unmarshal(payload, &message), "%s", payload)
+		return resp.StatusCode, message, payload
+	}
+
+	for _, version := range []string{"invalid", "zzz", "9999", "2026-99-99", "2026-07-28x", "2027-02-29", "2026-7-28", "1.0", "٢٠٢٥-٠٦-١٨"} {
+		t.Run(version, func(t *testing.T) {
+			status, message, payload := post(t, version)
+			assert.Equal(t, http.StatusBadRequest, status, "%s", payload)
+			errDetails, _ := message["error"].(map[string]any)
+			require.Equal(t, float64(mcp.UNSUPPORTED_PROTOCOL_VERSION), errDetails["code"], "%s", payload)
+			data, _ := errDetails["data"].(map[string]any)
+			assert.Equal(t, version, data["requested"])
+			assert.NotEmpty(t, data["supported"])
+			assert.Equal(t, float64(3), message["id"])
+		})
+	}
+	// A date, served or not, is negotiated as before.
+	for _, version := range []string{"2025-01-01", mcp.ProtocolVersion20250618, mcp.LATEST_LEGACY_PROTOCOL_VERSION} {
+		t.Run(version, func(t *testing.T) {
+			status, message, payload := post(t, version)
+			assert.Equal(t, http.StatusOK, status, "%s", payload)
+			assert.Contains(t, message, "result", "%s", payload)
+		})
+	}
+}
+
+// A POST with no Mcp-Protocol-Version header whose _meta names a version
+// that is no date is a modern request by its _meta, which sorts after the
+// modern revision: it is refused 400 for the header it lacks, never served
+// with 200 as a legacy request would be. The _meta classifier is the
+// transport's only reading of such a request.
+func TestStreamableHTTP_MalformedMetaVersionWithoutAHeaderIsRefused(t *testing.T) {
+	var calls atomic.Int64
+	srv := NewMCPServer("test-server", "1.0.0", WithToolCapabilities(true))
+	srv.AddTool(mcp.NewTool("echo"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		calls.Add(1)
+		return mcp.NewToolResultText("ran"), nil
+	})
+	httpServer := httptest.NewServer(NewStreamableHTTPServer(srv))
+	defer httpServer.Close()
+	for _, version := range []string{"zzz", "9999", "2026-99-99", "2026-07-28x"} {
+		for method, params := range map[string]string{"tools/list": `{`, "tools/call": `{"name":"echo",`} {
+			t.Run(version+"/"+method, func(t *testing.T) {
+				body := `{"jsonrpc":"2.0","id":2,"method":"` + method + `","params":` + params + `"_meta":{"io.modelcontextprotocol/protocolVersion":"` + version +
+					`","io.modelcontextprotocol/clientInfo":{"name":"c","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}`
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, httpServer.URL, strings.NewReader(body))
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				calls.Store(0)
+				resp, err := httpServer.Client().Do(req)
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				payload, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "%s", payload)
+				assert.Zero(t, calls.Load(), "the tool ran")
+				var message map[string]any
+				require.NoError(t, json.Unmarshal(payload, &message), "%s", payload)
+				errDetails, _ := message["error"].(map[string]any)
+				assert.Equal(t, float64(mcp.HEADER_MISMATCH), errDetails["code"], "%s", payload)
+			})
+		}
+	}
+}
+
 // A request whose _meta names a protocol version that is not a date is read
 // as a modern request, which names a version no revision has, and refused
 // with -32022 on every transport, never served as a legacy request.

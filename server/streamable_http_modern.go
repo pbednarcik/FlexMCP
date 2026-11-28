@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/pbednarcik/flexmcp/mcp"
 )
@@ -224,4 +225,14 @@ func (s *StreamableHTTPServer) rejectUnsupportedProtocolVersion(w HTTPResponseWr
 	response.ID = mcp.NewRequestId(id)
 	s.writeJSONRPCMessage(w, response, http.StatusBadRequest)
 	return true
+}
+
+// isCalendarDate reports whether version is spelled as a protocol version
+// is, an ISO-8601 calendar date (YYYY-MM-DD) that exists.
+func isCalendarDate(version string) bool {
+	if len(version) != len(time.DateOnly) {
+		return false
+	}
+	_, err := time.Parse(time.DateOnly, version)
+	return err == nil
 }
