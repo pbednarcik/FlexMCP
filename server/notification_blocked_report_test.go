@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,4 +70,98 @@ func TestBlockedNotificationReportsAreBounded(t *testing.T) {
 	assert.LessOrEqual(t, peak-open, stalled,
 		"given %d stalled listen streams and a 50ms error hook, after %d broadcasts: want at most %d goroutines more than with the streams open (%d), got %d more",
 		stalled, broadcasts, stalled, open, peak-open)
+}
+
+// blockedReportServer is a server whose error hook holds every report until
+// release is called, with a session "a" whose channel is full, so that every
+// notification sent to it is reported blocked.
+func blockedReportServer(t *testing.T) (s *MCPServer, release func(), reports chan blockedReport) {
+	t.Helper()
+	hold := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(hold) }) }
+	t.Cleanup(release)
+	reports = make(chan blockedReport, 1000)
+	hooks := &Hooks{}
+	hooks.AddOnError(func(_ context.Context, _ any, _ mcp.MCPMethod, message any, err error) {
+		params, _ := message.(map[string]any)
+		reports <- blockedReport{params: params, err: err}
+		<-hold
+	})
+	s = NewMCPServer("test", "1.0.0", WithHooks(hooks))
+	session := fakeSession{sessionID: "a", notificationChannel: make(chan mcp.JSONRPCNotification, 1), initialized: true}
+	session.notificationChannel <- mcp.JSONRPCNotification{}
+	require.NoError(t, s.RegisterSession(t.Context(), session))
+	return s, release, reports
+}
+
+// blockedReport is one call of the error hook about a blocked notification.
+type blockedReport struct {
+	params map[string]any
+	err    error
+}
+
+// waitForReports waits until n reports arrived on reports, then for a little
+// longer, and returns every report that arrived.
+func waitForReports(t *testing.T, reports chan blockedReport, n int) []blockedReport {
+	t.Helper()
+	var got []blockedReport
+	deadline := time.After(10 * time.Second)
+	for len(got) < n {
+		select {
+		case report := <-reports:
+			got = append(got, report)
+		case <-deadline:
+			t.Fatalf("waited for %d reports of blocked notifications, %d arrived", n, len(got))
+		}
+	}
+	settle := time.After(100 * time.Millisecond)
+	for {
+		select {
+		case report := <-reports:
+			got = append(got, report)
+		case <-settle:
+			return got
+		}
+	}
+}
+
+// Given an error hook that does not return, when notification after
+// notification finds a session's channel full, then 16 reports run at once,
+// not one more: the bound is pinned by its value.
+func TestBlockedNotificationReportsRunSixteenAtOnce(t *testing.T) {
+	s, _, reports := blockedReportServer(t)
+	for range 100 {
+		assert.ErrorIs(t, s.SendNotificationToSpecificClient("a", "notifications/message", nil), ErrNotificationChannelBlocked)
+	}
+	assert.Len(t, waitForReports(t, reports, 16), 16, "error hook calls running at once")
+}
+
+// A report past the bound is dropped, but not without a trace: the next
+// report admitted counts the reports dropped before it, in its params under
+// "droppedReports" and in its error text, so a broadcast whose copies were
+// lost past the bound still says how many.
+func TestBlockedNotificationReportsDroppedAreCounted(t *testing.T) {
+	s, release, reports := blockedReportServer(t)
+	for range 100 {
+		_ = s.SendNotificationToSpecificClient("a", "notifications/message", nil)
+	}
+	for _, report := range waitForReports(t, reports, 16) {
+		assert.NotContains(t, report.params, "droppedReports", "a report admitted before any was dropped")
+	}
+	release()
+	require.Eventually(t, func() bool { return len(s.blockedReports) == 0 }, 10*time.Second, time.Millisecond,
+		"the held reports returned their slots")
+
+	s.SendNotificationToAllClients("notifications/message", nil)
+	next := waitForReports(t, reports, 1)
+	require.Len(t, next, 1)
+	assert.Equal(t, int64(84), next[0].params["droppedReports"], "the reports dropped before this one")
+	assert.ErrorIs(t, next[0].err, ErrNotificationChannelBlocked)
+	assert.ErrorContains(t, next[0].err, "84 earlier reports dropped")
+
+	_ = s.SendNotificationToSpecificClient("a", "notifications/message", nil)
+	after := waitForReports(t, reports, 1)
+	require.Len(t, after, 1)
+	assert.NotContains(t, after[0].params, "droppedReports", "the count was carried once")
 }

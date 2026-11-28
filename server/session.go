@@ -309,7 +309,9 @@ const maxBlockedReports = 16
 // be queued for the session. At most maxBlockedReports run at once: a burst
 // of notifications to clients that stopped reading would otherwise start a
 // goroutine for every copy. A report past the bound is dropped, as the
-// notification it reports was.
+// notification it reports was, and counted: the next report admitted carries
+// the count of those dropped before it, under "droppedReports" in its params
+// and in its error text, so no drop goes unseen.
 func (s *MCPServer) reportBlocked(ctx context.Context, sessionID, method string) {
 	if s.hooks == nil || len(s.hooks.OnError) == 0 {
 		return
@@ -317,7 +319,18 @@ func (s *MCPServer) reportBlocked(ctx context.Context, sessionID, method string)
 	select {
 	case s.blockedReports <- struct{}{}:
 	default:
+		s.droppedBlockedReports.Add(1)
 		return
+	}
+	params := map[string]any{
+		"method":    method,
+		"sessionID": sessionID,
+	}
+	err := fmt.Errorf("notification channel blocked for session %s: %w", sessionID, ErrNotificationChannelBlocked)
+	if dropped := s.droppedBlockedReports.Swap(0); dropped > 0 {
+		params["droppedReports"] = dropped
+		err = fmt.Errorf("notification channel blocked for session %s (%d earlier reports dropped): %w",
+			sessionID, dropped, ErrNotificationChannelBlocked)
 	}
 	// Copy hooks pointer to local variable to avoid race condition
 	hooks := s.hooks
@@ -328,10 +341,7 @@ func (s *MCPServer) reportBlocked(ctx context.Context, sessionID, method string)
 				log.Printf("flexmcp: panic in OnError hook (notification blocked, session %s): %v", sessionID, r)
 			}
 		}()
-		hooks.onError(ctx, nil, "notification", map[string]any{
-			"method":    method,
-			"sessionID": sessionID,
-		}, fmt.Errorf("notification channel blocked for session %s: %w", sessionID, ErrNotificationChannelBlocked))
+		hooks.onError(ctx, nil, "notification", params, err)
 	}()
 }
 

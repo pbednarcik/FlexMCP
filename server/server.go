@@ -148,7 +148,7 @@ func ServerFromContext(ctx context.Context) *MCPServer {
 type NotificationHandlerFunc func(ctx context.Context, notification mcp.JSONRPCNotification)
 
 // MCPServer implements a Model Context Protocol server that can handle various types of requests
-// including resources, prompts, and tools.
+// including resources, prompts, and tools. Build one with [NewMCPServer]: the zero value is not usable.
 type MCPServer struct {
 	// Separate mutexes for different resource types
 	resourcesMu            sync.RWMutex
@@ -246,6 +246,7 @@ type MCPServer struct {
 	activeTasks              int                          // Tasks whose handler may still be running
 	inflightCancels          sync.Map                     // inflightID -> *inflightRequest, the requests in flight
 	blockedReports           chan struct{}                // A slot for each blocked-notification report running; see reportBlocked
+	droppedBlockedReports    atomic.Int64                 // Blocked-notification reports dropped since the last one admitted
 	inputValidator           *inputSchemaValidator
 	maxValidatedValues       int
 	inputValidationHandler   InputValidationHandler // Answers input validation failures; nil for the default refusal
