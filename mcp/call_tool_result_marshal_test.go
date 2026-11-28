@@ -96,6 +96,12 @@ func TestCallToolResultIsWrittenAsMarshalJSONWroteIt(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) { assertWrittenAsMarshalJSONWrote(t, tc.result) })
 	}
+	// Structured content is written by writeAny: every shape it is tried on.
+	for _, shape := range writeAnyShapes() {
+		t.Run("structured "+shape.name, func(t *testing.T) {
+			assertWrittenAsMarshalJSONWrote(t, &CallToolResult{StructuredContent: shape.v})
+		})
+	}
 }
 
 // Any text and any structured content are written as MarshalJSON wrote them.
@@ -123,6 +129,23 @@ func TestCallToolResultMarshalAllocations(t *testing.T) {
 	response := JSONRPCResponse{JSONRPC: JSONRPC_VERSION, ID: NewRequestId(int64(1)), Result: NewToolResultText("ok")}
 	allocs := testing.AllocsPerRun(1000, func() { _ = enc.Encode(response) })
 	assert.LessOrEqual(t, allocs, 5.0, "allocations per tools/call response written")
+}
+
+// Structured content held as a map tree is written as tokens, with no copy
+// of each of its values; the result as structured content alone.
+func TestCallToolResultStructuredMarshalAllocations(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector allocates")
+	}
+	items := make([]any, 10)
+	for i := range items {
+		items[i] = map[string]any{"id": "item", "ok": i%2 == 0, "count": float64(i * 7), "tags": []any{"a", "b"}}
+	}
+	result := NewToolResultStructuredOnly(map[string]any{"items": items, "total": 10})
+	enc := json.NewEncoder(io.Discard)
+	response := JSONRPCResponse{JSONRPC: JSONRPC_VERSION, ID: NewRequestId(int64(1)), Result: result}
+	allocs := testing.AllocsPerRun(1000, func() { _ = enc.Encode(response) })
+	assert.LessOrEqual(t, allocs, 5.0, "allocations per structured tools/call response written")
 }
 
 // flaggingContent sets its result's error flag while it is encoded.

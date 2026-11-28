@@ -267,7 +267,10 @@ func (r *CallToolResult) MarshalJSONTo(enc *jsontext.Encoder) error {
 		}
 	}
 	if structured != nil {
-		if err := writeMember(enc, "structuredContent", structured); err != nil {
+		if err := enc.WriteToken(jsontext.String("structuredContent")); err != nil {
+			return err
+		}
+		if err := writeAny(enc, structured); err != nil {
 			return err
 		}
 	}
