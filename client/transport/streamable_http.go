@@ -200,6 +200,9 @@ type StreamableHTTP struct {
 	// serverRequests counts the server requests being served, up to
 	// maxServerRequestsInFlight.
 	serverRequests atomic.Int32
+	// answerTimeout bounds the POST of an answer to a server message:
+	// serverAnswerTimeout, shorter in tests.
+	answerTimeout time.Duration
 
 	// closing ends when Close runs, and closed is its Done channel; a
 	// request's context watches closing through context.AfterFunc.
@@ -232,6 +235,7 @@ func NewStreamableHTTP(serverURL string, options ...StreamableHTTPCOption) (*Str
 		initialized: make(chan struct{}),
 
 		retryInterval:   retryInterval,
+		answerTimeout:   serverAnswerTimeout,
 		maxMessageBytes: DefaultMaxMessageBytes,
 	}
 	smc.closing, smc.closeTransport = context.WithCancel(context.Background())

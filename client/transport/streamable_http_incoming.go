@@ -104,6 +104,11 @@ var (
 // once, before protocol version 2026-07-28; one past it is refused.
 const maxServerRequestsInFlight = 8
 
+// serverAnswerTimeout bounds the POST of an answer to a server message as a
+// handler is bounded: a server that never reads the answer holds the request's
+// slot, or the stream's reader, no longer.
+const serverAnswerTimeout = 30 * time.Second
+
 // createGETConnectionToServer opens the GET stream and reads it until it
 // ends. opened reports whether the server accepted the stream.
 func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opened bool, err error) {
@@ -163,12 +168,12 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 			fmt.Sprintf("no handler configured for method: %s", request.Method),
 			nil,
 		)
-		c.sendResponseToServer(ctx, errorResponse)
+		c.answerServer(ctx, errorResponse)
 		return
 	}
 
 	// A server may write requests as fast as it likes, and each holds a
-	// handler and an answering POST for up to 30 seconds, so only
+	// handler for up to 30 seconds and an answering POST for as long, so only
 	// maxServerRequestsInFlight are served at once. One past them is refused
 	// at once, never waited for: the stream's reader must not wait for a
 	// handler, since the answer a handler waits for may come on a stream
@@ -176,9 +181,7 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 	if c.serverRequests.Add(1) > maxServerRequestsInFlight {
 		c.serverRequests.Add(-1)
 		c.logger.Error("too many server requests in flight, refusing one", "method", request.Method)
-		refuseCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		defer cancel()
-		c.sendResponseToServer(refuseCtx, NewJSONRPCErrorResponse(request.ID, mcp.INTERNAL_ERROR,
+		c.answerServer(ctx, NewJSONRPCErrorResponse(request.ID, mcp.INTERNAL_ERROR,
 			"client busy: too many server requests in flight, retry later", nil))
 		return
 	}
@@ -205,7 +208,7 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 						fmt.Sprintf("internal error: panic in request handler: %v", r),
 						nil,
 					)
-					c.sendResponseToServer(ctx, errorResponse)
+					c.answerServer(ctx, errorResponse)
 				}()
 			}
 		}()
@@ -239,16 +242,25 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 				}
 			}
 
-			// Send error response
-			errorResponse := NewJSONRPCErrorResponse(request.ID, errorCode, errorMessage, nil)
-			c.sendResponseToServer(requestCtx, errorResponse)
+			c.answerServer(ctx, NewJSONRPCErrorResponse(request.ID, errorCode, errorMessage, nil))
 			return
 		}
 
 		if response != nil {
-			c.sendResponseToServer(requestCtx, response)
+			c.answerServer(ctx, response)
 		}
 	}()
+}
+
+// answerServer sends the client's answer to a server message. The answer is
+// owed even once ctx, the context of the stream that carried the message, has
+// ended, and once a handler's own time ran out: a message already read is
+// dispatched after its stream's end, and a handler may outlast it. So it goes
+// on a context of its own, bounded by answerTimeout; Close still abandons it.
+func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResponse) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.answerTimeout)
+	defer cancel()
+	c.sendResponseToServer(ctx, response)
 }
 
 // sendResponseToServer sends a response back to the server via HTTP POST
