@@ -5,17 +5,26 @@ import (
 	"maps"
 	"net/http"
 	"reflect"
+	"unicode/utf8"
 
 	"github.com/pbednarcik/flexmcp/mcp"
 	"github.com/pbednarcik/flexmcp/tracing"
 )
 
-const attrMethod = "mcp.method"
+const (
+	attrMethod = "mcp.method"
+
+	// maxTelemetryText bounds the server's text a span repeats: an error's
+	// message is the server's to choose, and a tracing SDK bounds attribute
+	// values at most, never a span's status.
+	maxTelemetryText = 256
+)
 
 // WithTracer installs a tracer on the client. The tracer starts a client-kind
-// span around every outgoing JSON-RPC method ("mcp.<method>"). For end-to-end
-// propagation install a Propagator with WithPropagator as well. A nil tracer
-// is treated as a no-op.
+// span around every outgoing JSON-RPC method ("mcp.<method>"). A failed
+// request's error is recorded in the span's status and an exception event,
+// its text cut to 256 bytes. For end-to-end propagation install a Propagator
+// with WithPropagator as well. A nil tracer is treated as a no-op.
 func WithTracer(tracer tracing.Tracer) ClientOption {
 	if tracer == nil {
 		tracer = tracing.NoopTracer()
@@ -108,10 +117,40 @@ func (c *Client) startSendSpan(
 	return ctx, header, span
 }
 
+// endSendSpan ends span, failed with err when it is not nil, err's text cut
+// to maxTelemetryText.
 func endSendSpan(span tracing.Span, err error) {
 	if err != nil {
-		span.SetStatus(tracing.StatusError, err.Error())
+		text := err.Error()
+		if len(text) > maxTelemetryText {
+			text = boundedText(text)
+			err = &truncatedError{text: text, err: err}
+		}
+		span.SetStatus(tracing.StatusError, text)
 		span.RecordError(err)
 	}
 	span.End()
 }
+
+// boundedText is s cut to at most maxTelemetryText bytes, at a rune's start.
+func boundedText(s string) string {
+	if len(s) <= maxTelemetryText {
+		return s
+	}
+	cut := maxTelemetryText
+	for back := 0; back < utf8.UTFMax-1 && !utf8.RuneStart(s[cut]); back++ {
+		cut--
+	}
+	return s[:cut]
+}
+
+// truncatedError is an error whose text is cut to maxTelemetryText; it
+// unwraps to the error it cuts.
+type truncatedError struct {
+	text string
+	err  error
+}
+
+func (e *truncatedError) Error() string { return e.text }
+
+func (e *truncatedError) Unwrap() error { return e.err }
