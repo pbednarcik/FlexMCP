@@ -266,7 +266,7 @@ drainLoop:
 			if listening {
 				nt = tagSubscription(nt, requestID)
 			}
-			x.deliver(func() error { return x.event(nt) })
+			x.deliver(func() error { return x.event(&nt) })
 		default:
 			break drainLoop
 		}
@@ -405,7 +405,9 @@ func (x *postExchange) write(nt mcp.JSONRPCNotification) {
 		// path remains the buffered JSON reply below.
 		return
 	}
-	x.deliver(func() error { return x.event(nt) })
+	// By pointer: the encoder copies a message handed over by value to the
+	// heap to address it, an allocation more than the pointer's.
+	x.deliver(func() error { return x.event(&nt) })
 }
 
 // event writes message to the response as one SSE event, and flushes it. A
