@@ -8,16 +8,17 @@ import (
 )
 
 // writeAnyDepth is the deepest an object or array is written member by
-// member by writeAny; below it MarshalEncode writes the rest, and finds a
-// cycle as it always did.
+// member by writeAny; below it MarshalEncode writes the rest and finds a
+// cycle, so a cyclic tree fails as json.Marshal fails it, on the cycle, not
+// on its depth.
 const writeAnyDepth = 64
 
 // writeAny writes v into enc, which encodes as json.Marshal does
 // (encodesAsMarshal), as MarshalEncode would write it. The map[string]any
-// and []any trees of schemas, structured content and notification params
-// are written as tokens, with their plain strings, booleans, nulls, ints and
-// finite floats: MarshalEncode copies each such value to the heap to address
-// it. Every other value is written by MarshalEncode.
+// and []any trees of schemas and structured content are written as tokens,
+// with their plain strings, booleans, nulls, ints and finite floats:
+// MarshalEncode copies each such value to the heap to address it. Every
+// other value is written by MarshalEncode.
 func writeAny(enc *jsontext.Encoder, v any) error {
 	if enc.StackDepth() >= writeAnyDepth {
 		return jsonv2.MarshalEncode(enc, v)
@@ -69,8 +70,8 @@ func writeObjectAny(enc *jsontext.Encoder, m map[string]any) error {
 	if m == nil {
 		return enc.WriteToken(jsontext.Null)
 	}
-	// Most objects a schema or a notification holds have a few members: their
-	// keys fit on the stack.
+	// Most objects a schema or structured content holds have a few members:
+	// their keys fit on the stack.
 	var fixed [8]string
 	keys := fixed[:0]
 	for key := range m {

@@ -236,10 +236,9 @@ func TestSSEEventWritesTheEventOrNothing(t *testing.T) {
 	assert.Zero(t, out.Len())
 }
 
-// An event is encoded straight into the writes: a large message is not
-// copied into bytes of its own first. 5 allocations and the message's size in
-// bytes when it was, 4 and no more than a few hundred bytes now, 3 with the
-// response handed to the encoder by pointer.
+// An event is encoded straight into the writes, a response handed to the
+// encoder by pointer: 3 allocations and no more than a few hundred bytes,
+// however large the message, which is not copied into bytes of its own first.
 func TestSSEEventAllocations(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")

@@ -88,21 +88,17 @@ func TestStreamableHTTPReadsOnceWithTheSameAnswers(t *testing.T) {
 	}
 }
 
-// A modern tools/call over HTTP is read once: the transport's read serves the
-// core, which no longer reads it again. 97 allocations in the server when
-// the transport and the core each read it, 93 read once, 82 with no span
-// started for a server without a tracer, 70 with the request's own values
-// made in one allocation, 65 with the id read on the stack and written
-// straight out, 63 with the core's context layers made in one allocation, 60
-// with the result written straight into the response, 61 once modern
-// decoration stamps a private copy of the handler's result rather than the
-// result itself (decorateResult; 59 measured), 46 with _meta read in one
-// pass, 44 with the strings a client repeats kept by the decoder, 43 with
-// Last-Event-ID looked up by its canonical key, 42 with the result's _meta
-// values encoded straight into the response, 41 with the Content-Type every
-// client sends taken without parsing it, 40 with a tool's result and its
-// _meta copied for decoration in one allocation, 39 with the response handed
-// to the encoder by pointer.
+// A modern tools/call over HTTP costs the server 39 allocations. The
+// transport's read of the request serves the core, which does not read it
+// again: _meta in one pass, the strings a client repeats kept by the decoder,
+// the id on the stack, the Content-Type every client sends taken without
+// parsing it. No span is started for a server without a tracer; the
+// request's own values and the core's context layers are made in one
+// allocation each; Last-Event-ID is looked up by its canonical key. Modern
+// decoration stamps a private copy of the handler's result, made with its
+// _meta in one allocation (decorateResult). The response is handed to the
+// encoder by pointer and written straight into the body, the id and the
+// result's _meta values with it.
 func TestStreamableHTTPModernToolCallAllocations(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")
