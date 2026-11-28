@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -255,6 +256,33 @@ func headerWalkOracle(headers http.Header, bindings []headerBinding, message []b
 	}, plain, wrapper.Params)
 }
 
+// conformingHeaders are the Mcp-Param-* headers a conforming client sends
+// with message: those mcp.GenerateParamHeadersWithBindings derives from the
+// params json.Unmarshal reads, every value Base64-wrapped when wrapped is set.
+// A message whose bound values are absent, null or primitive is accepted with
+// either.
+func conformingHeaders(bindings []headerBinding, message []byte, wrapped bool) http.Header {
+	headers := http.Header{}
+	var wrapper struct {
+		Params json.RawMessage `json:"params"`
+	}
+	if json.Unmarshal(message, &wrapper) != nil {
+		return headers
+	}
+	plain := make([]mcp.ParamHeaderBinding, len(bindings))
+	for i := range bindings {
+		plain[i] = bindings[i].ParamHeaderBinding
+	}
+	for name, value := range mcp.GenerateParamHeadersWithBindings(plain, wrapper.Params) {
+		if wrapped {
+			decoded, _ := mcp.DecodeHeaderValue(value)
+			value = "=?base64?" + base64.StdEncoding.EncodeToString([]byte(decoded)) + "?="
+		}
+		headers.Set(name, value)
+	}
+	return headers
+}
+
 // walkSettles reports whether the walk decides message itself.
 func walkSettles(headers http.Header, bindings []headerBinding, message []byte) bool {
 	w := paramHeaderWalkers.Get().(*paramHeaderWalker)
@@ -267,16 +295,23 @@ func walkSettles(headers http.Header, bindings []headerBinding, message []byte) 
 // The walk accepts and refuses exactly the requests the check it replaced
 // did, with the same error naming the same header, and settles every message
 // encoding/json reads without a case-insensitive match, a merge or a
-// replacement character.
+// replacement character. Each message is checked with the fixed header sets,
+// which mostly disagree with it, and with the headers a conforming client
+// sends for it, in both spellings, which mostly agree.
 func TestCheckParamHeadersMatchesTheDecodingCheck(t *testing.T) {
 	bindings := headerWalkBindings(t)
+	perMessage := len(headerWalkHeaderSets) + 2
 	pairs, refused := 0, 0
 	for _, tc := range headerWalkCorpus {
 		t.Run(tc.name, func(t *testing.T) {
-			pairs += len(headerWalkHeaderSets)
 			message := []byte(tc.message)
-			for i, set := range headerWalkHeaderSets {
-				headers := headerWalkHeaders(set)
+			sets := make([]http.Header, 0, perMessage)
+			for _, set := range headerWalkHeaderSets {
+				sets = append(sets, headerWalkHeaders(set))
+			}
+			sets = append(sets, conformingHeaders(bindings, message, false), conformingHeaders(bindings, message, true))
+			pairs += len(sets)
+			for i, headers := range sets {
 				want := headerWalkOracle(headers, bindings, message)
 				assert.Equal(t, want, checkParamHeaders(headers, bindings, message), "header set %d", i)
 				assert.Equal(t, tc.settles, walkSettles(headers, bindings, message), "header set %d", i)
@@ -287,9 +322,10 @@ func TestCheckParamHeadersMatchesTheDecodingCheck(t *testing.T) {
 		})
 	}
 	// Both outcomes must be common, or the comparison proves little.
-	if pairs < len(headerWalkCorpus)*len(headerWalkHeaderSets) {
+	if pairs < len(headerWalkCorpus)*perMessage {
 		return
 	}
+	t.Logf("%d refusals among %d pairs", refused, pairs)
 	assert.Greater(t, refused, pairs/4, "refusals among %d pairs", pairs)
 	assert.Less(t, refused, pairs*3/4, "refusals among %d pairs", pairs)
 }

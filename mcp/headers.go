@@ -725,10 +725,9 @@ func ValidateParamHeadersWithBindings(lookupHeader func(string) (string, bool), 
 	if len(bindings) == 0 {
 		return nil
 	}
-	args, ok := rawCallArguments(params)
-	if !ok {
-		return nil
-	}
+	// Params without an arguments object hold no bound value: a header with
+	// a value is a mismatch there as beside an object that lacks it.
+	args, _ := rawCallArguments(params)
 
 	for _, binding := range bindings {
 		name := binding.HeaderName()

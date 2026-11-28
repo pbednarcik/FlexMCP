@@ -158,6 +158,66 @@ func TestParamHeaders_AbsentParameterNeedsNoHeader(t *testing.T) {
 	assert.Contains(t, decodeJSONRPC(t, response), "result")
 }
 
+// Without an arguments object every bound parameter is absent, so a header
+// with a value is a mismatch, as it is beside an object without the parameter:
+// a gateway routing on the header would send the call where its body does not
+// (Transports.md rows 34 and 36). The walk of the message and the decoding
+// check it leaves the messages it cannot settle to are both held to it.
+func TestParamHeaders_HeaderWithoutArgumentsIsRejected(t *testing.T) {
+	srv := newHeaderToolServer(t)
+	meta, err := json.Marshal(modernMeta())
+	require.NoError(t, err)
+	tool := headerQueryTool()
+	bindings := keepHeaderBindings(&tool)
+	region := map[string]string{mcp.HeaderParamPrefix + "Region": "eu-west-1"}
+
+	for _, tc := range []struct {
+		name, params string
+		settles      bool
+	}{
+		{"arguments omitted", `{"name":"query","_meta":` + string(meta) + `}`, true},
+		{"arguments null", `{"name":"query","arguments":null,"_meta":` + string(meta) + `}`, true},
+		{"arguments a string", `{"name":"query","arguments":"eu-west-1","_meta":` + string(meta) + `}`, true},
+		// The walk leaves invalid UTF-8 to json.Unmarshal, which replaces it.
+		{"arguments omitted, invalid UTF-8 beside them", "{\"name\":\"query\",\"note\":\"\xff\",\"_meta\":" + string(meta) + "}", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":` + tc.params + `}`)
+			require.Equal(t, tc.settles, walkSettles(headerWalkHeaders(map[string][]string{"Region": {"eu-west-1"}}), bindings, body),
+				"whether the walk settles the message")
+
+			response := postRawWithHeaders(t, srv.URL, body, region)
+			assert.Equal(t, http.StatusBadRequest, response.StatusCode)
+			message := decodeJSONRPC(t, response)
+			require.Contains(t, message, "error", "served: %v", message)
+			assert.Equal(t, float64(mcp.HEADER_MISMATCH), message["error"].(map[string]any)["code"])
+
+			response = postRawWithHeaders(t, srv.URL, body, nil)
+			require.Equal(t, http.StatusOK, response.StatusCode, "without the header")
+			assert.Contains(t, decodeJSONRPC(t, response), "result")
+		})
+	}
+}
+
+// postRawWithHeaders posts body, a modern tools/call of the tool query, with
+// caller-controlled headers.
+func postRawWithHeaders(t *testing.T, url string, body []byte, headers map[string]string) *http.Response {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, bytes.NewReader(body))
+	require.NoError(t, err)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set(mcp.HeaderProtocolVersion, mcp.ProtocolVersion20260728)
+	request.Header.Set(mcp.HeaderMethod, string(mcp.MethodToolsCall))
+	request.Header.Set(mcp.HeaderName, "query")
+	for name, value := range headers {
+		request.Header.Set(name, value)
+	}
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = response.Body.Close() })
+	return response
+}
+
 func TestParamHeaders_NotCheckedForLegacyClients(t *testing.T) {
 	srv := newHeaderToolServer(t)
 

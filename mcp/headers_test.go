@@ -389,6 +389,44 @@ func TestValidateParamHeadersWithBindings(t *testing.T) {
 	assert.True(t, IsHeaderMismatch(err))
 }
 
+// Params without an arguments object hold no bound value, so a header with a
+// value is a mismatch there as it is beside an object without the parameter,
+// and an empty header or none is not (Transports.md rows 34 and 36).
+func TestValidateParamHeadersWithoutAnArgumentsObject(t *testing.T) {
+	tool := headerTool()
+	region := http.Header{HeaderParamPrefix + "Region": {"eu-west-1"}}
+	empty := http.Header{HeaderParamPrefix + "Region": {""}}
+	lookup := func(header http.Header) func(string) (string, bool) {
+		return func(name string) (string, bool) {
+			values := header.Values(name)
+			if len(values) == 0 {
+				return "", false
+			}
+			return values[0], true
+		}
+	}
+	for name, params := range map[string]string{
+		"arguments omitted":    `{"name":"query"}`,
+		"arguments null":       `{"name":"query","arguments":null}`,
+		"arguments a string":   `{"name":"query","arguments":"region"}`,
+		"arguments an array":   `{"name":"query","arguments":[{"region":"eu-west-1"}]}`,
+		"params null":          `null`,
+		"params omitted":       ``,
+		"params not an object": `"query"`,
+		"arguments elsewhere":  `{"name":"query","_meta":{"arguments":{"region":"eu-west-1"}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := ValidateParamHeadersLookup(lookup(region), tool, json.RawMessage(params))
+			require.Error(t, err, "a Region header beside %s", params)
+			assert.True(t, IsHeaderMismatch(err))
+			assert.ErrorContains(t, err, `absent or null parameter "region"`)
+
+			assert.NoError(t, ValidateParamHeadersLookup(lookup(empty), tool, json.RawMessage(params)), "an empty header")
+			assert.NoError(t, ValidateParamHeadersLookup(lookup(http.Header{}), tool, json.RawMessage(params)), "no header")
+		})
+	}
+}
+
 func TestValidateParamHeaderAnnotations(t *testing.T) {
 	tests := []struct {
 		name    string

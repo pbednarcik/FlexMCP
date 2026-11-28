@@ -144,12 +144,10 @@ func (w *paramHeaderWalker) check(headers http.Header, bindings []headerBinding,
 	}
 	w.found = w.found[:len(bindings)]
 	clear(w.found)
-	hasArgs, ok := w.message(bindings)
-	if !ok {
+	// Without an arguments object every bound value is absent, so a header
+	// with a value is a mismatch there as beside an object that lacks it.
+	if !w.message(bindings) {
 		return false, nil
-	}
-	if !hasArgs {
-		return true, nil
 	}
 	return true, w.compare(headers, bindings, message)
 }
@@ -164,69 +162,68 @@ func (w *paramHeaderWalker) finish() {
 	}
 }
 
-// message reads the whole message for its params member, reporting whether
-// params holds an arguments object; ok is false where the slow path must
-// decide.
-func (w *paramHeaderWalker) message(bindings []headerBinding) (hasArgs, ok bool) {
+// message reads the whole message for its params member, recording where
+// each bound value lies; false is where the slow path must decide.
+func (w *paramHeaderWalker) message(bindings []headerBinding) bool {
 	d := w.dec
 	if d.PeekKind() != '{' {
-		return false, false
+		return false
 	}
 	if _, err := d.ReadToken(); err != nil {
-		return false, false
+		return false
 	}
 	seen := false
 	for d.PeekKind() != '}' {
 		params, ok := w.member("params")
 		if !ok {
-			return false, false
+			return false
 		}
 		if params {
 			if seen {
 				// json.Unmarshal keeps the last of two params; the slow
 				// path decides that.
-				return false, false
+				return false
 			}
 			seen = true
 			if d.PeekKind() == '{' {
-				if hasArgs, ok = w.params(bindings); !ok {
-					return false, false
+				if !w.params(bindings) {
+					return false
 				}
 				continue
 			}
 		}
 		if d.SkipValue() != nil {
-			return false, false
+			return false
 		}
 	}
 	if _, err := d.ReadToken(); err != nil {
-		return false, false
+		return false
 	}
 	_, err := d.ReadToken()
-	return hasArgs, errors.Is(err, io.EOF)
+	return errors.Is(err, io.EOF)
 }
 
 // params reads a params object for its arguments member.
-func (w *paramHeaderWalker) params(bindings []headerBinding) (hasArgs, ok bool) {
+func (w *paramHeaderWalker) params(bindings []headerBinding) bool {
 	d := w.dec
 	if _, err := d.ReadToken(); err != nil {
-		return false, false
+		return false
 	}
 	seen := false
 	for d.PeekKind() != '}' {
 		arguments, ok := w.member("arguments")
 		if !ok {
-			return false, false
+			return false
 		}
 		if arguments && seen {
 			// json.Unmarshal merges a second arguments object into the
 			// first; the slow path decides that.
-			return false, false
+			return false
 		}
 		seen = seen || arguments
 		if !arguments || d.PeekKind() != '{' {
 			if d.SkipValue() != nil {
-				return false, false
+				return false
 			}
 			continue
 		}
@@ -237,12 +234,11 @@ func (w *paramHeaderWalker) params(bindings []headerBinding) (hasArgs, ok bool) 
 			}
 		}
 		if !w.object(bindings, 0, set) {
-			return false, false
+			return false
 		}
-		hasArgs = true
 	}
 	_, err := d.ReadToken()
-	return hasArgs, err == nil
+	return err == nil
 }
 
 // object reads an object at depth on the bound paths in set, recording where
