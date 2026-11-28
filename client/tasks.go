@@ -318,15 +318,16 @@ func (c *Client) ListTasks(
 		return nil, err
 	}
 	for result.NextCursor != nil {
-		next := *result.NextCursor
-		if _, dup := seen[next]; dup {
-			return nil, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, next)
+		if err := noteListCursor(seen, *result.NextCursor); err != nil {
+			if errors.Is(err, ErrRepeatedListCursor) {
+				return nil, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, *result.NextCursor)
+			}
+			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			seen[next] = struct{}{}
 			request.Params.Cursor = result.NextCursor
 			page, err := c.ListTasksByPage(ctx, request)
 			if err != nil {

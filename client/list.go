@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,22 +27,45 @@ func (c *Client) ListResourcesByPage(
 // that was already requested. Following it would request the same page again.
 var ErrRepeatedListCursor = errors.New("list cursor did not advance")
 
+// ErrTooManyListPages is returned when a walk of a paginated list has
+// requested a thousand pages and the server still names a next one.
+var ErrTooManyListPages = errors.New("list has too many pages")
+
+// maxListPages bounds the pages one walk of a list requests: a server that
+// mints a new cursor on every page would otherwise be followed until memory
+// or the caller's deadline runs out.
+const maxListPages = 1000
+
+// cursorSet is the cursors a walk has requested, kept by digest: a cursor is
+// the server's opaque string, as long as a message may be. followed counts
+// the cursors the walk followed, so the pages it requested are one more.
+type cursorSet struct {
+	digests  map[[sha256.Size]byte]struct{}
+	followed int
+}
+
 // noteListCursor records next before it is requested. A cursor already in
-// seen means the server did not advance.
-func noteListCursor(seen map[mcp.Cursor]struct{}, next mcp.Cursor) error {
-	if _, dup := seen[next]; dup {
+// seen means the server did not advance; a walk that has requested
+// maxListPages pages stops.
+func noteListCursor(seen *cursorSet, next mcp.Cursor) error {
+	key := sha256.Sum256([]byte(next))
+	if _, dup := seen.digests[key]; dup {
 		return fmt.Errorf("%w: %q", ErrRepeatedListCursor, next)
 	}
-	seen[next] = struct{}{}
+	if seen.followed+1 >= maxListPages {
+		return fmt.Errorf("%w: %d requested", ErrTooManyListPages, maxListPages)
+	}
+	seen.digests[key] = struct{}{}
+	seen.followed++
 	return nil
 }
 
 // seenCursors starts the set of cursors a walk has requested: the caller's
 // own, when it gave one.
-func seenCursors(start *mcp.Cursor) map[mcp.Cursor]struct{} {
-	seen := map[mcp.Cursor]struct{}{}
+func seenCursors(start *mcp.Cursor) *cursorSet {
+	seen := &cursorSet{digests: map[[sha256.Size]byte]struct{}{}}
 	if start != nil {
-		seen[*start] = struct{}{}
+		seen.digests[sha256.Sum256([]byte(*start))] = struct{}{}
 	}
 	return seen
 }
