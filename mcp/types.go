@@ -241,6 +241,11 @@ type NotificationParams struct {
 
 // MarshalJSON implements custom JSON marshaling
 func (p NotificationParams) MarshalJSON() ([]byte, error) {
+	// With no _meta to add or drop, the members are the fields as they are:
+	// a map encodes the same whichever map holds its entries.
+	if _, hasMeta := p.AdditionalFields["_meta"]; p.Meta == nil && !hasMeta && p.AdditionalFields != nil {
+		return json.Marshal(p.AdditionalFields)
+	}
 	// Create a map to hold all fields
 	m := make(map[string]any)
 

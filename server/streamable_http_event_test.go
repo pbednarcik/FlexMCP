@@ -12,8 +12,8 @@ import (
 
 // A notification goes out on a stream as one SSE event, handed to the
 // encoder by pointer: a message handed over by value is copied to be
-// addressed. A progress notification, and a list change tagged for the
-// listen stream it rides.
+// addressed. A progress notification, its params encoded from their own
+// fields, and a list change tagged for the listen stream it rides.
 func TestNotificationEventAllocations(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")
@@ -29,7 +29,7 @@ func TestNotificationEventAllocations(t *testing.T) {
 		write   func(x *postExchange)
 		ceiling float64
 	}{
-		{"progress", func(x *postExchange) { x.write(progress) }, 15},
+		{"progress", func(x *postExchange) { x.write(progress) }, 13},
 		{"tagged list change", func(x *postExchange) { x.write(tagSubscription(listChanged, int64(7))) }, 11},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
