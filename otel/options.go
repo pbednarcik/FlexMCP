@@ -19,6 +19,11 @@ import (
 // with a propagator that extracts no remote parent, such as
 // propagation.NewCompositeTextMapPropagator(), or give the tracer's
 // provider a sampler that does not follow a remote parent.
+//
+// A client's trace state (tracestate) is carried as it came, bounded only
+// by the W3C parser, on the span context of every span of the request,
+// under any of the SDK's samplers; a propagator that extracts no remote
+// parent drops it too.
 func WithServerTracing(t trace.Tracer) server.ServerOption {
 	tracer := NewTracer(t)
 	propagator := NewPropagator()

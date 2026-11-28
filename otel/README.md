@@ -33,4 +33,10 @@ Attributes (string-valued):
 | `mcp.session.id`       | server spans      |
 | `mcp.protocol.version` | server spans      |
 
+A server span for a method the server does not serve is named `mcp._OTHER`,
+with `mcp.method` = `_OTHER`: the client chooses the method, and a span name
+per method would let it make as many names as it sends requests. Text a span
+repeats that the other side may choose (the protocol version, a status
+description, an exception's message) is cut to 256 bytes.
+
 See [example/](example/) for a runnable round-trip with stderr span output.

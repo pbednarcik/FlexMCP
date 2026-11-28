@@ -10,7 +10,9 @@ import (
 
 // internalErrorMessage is what a client is told about an error the handler
 // did not mark for it: the error's own text may name hosts, paths or
-// credentials, so it stays on the server, for hooks and logs.
+// credentials, so it stays on the server: the hooks get it whole, and of a
+// tool handler's error the tool span and the mcp.tool log line keep the
+// first 256 bytes.
 const internalErrorMessage = "internal error"
 
 // JSONRPCErrorProvider is an error with a JSON-RPC form of its own: the code,
@@ -45,7 +47,9 @@ func (e *exposedHandlerError) Unwrap() error {
 // have come from another server, and its code, message and data were meant
 // for that server's client. Nor is an unmarked error's text sent: the
 // client gets a fixed internal-error message, and the error itself goes to
-// the server's hooks and logs.
+// the server's hooks whole; of a tool handler's error, the tool.<name> span
+// (WithTracer) and the mcp.tool log line (WithLogger) keep the first 256
+// bytes.
 //
 // A provider whose code has a protocol meaning is still an internal error,
 // because the client would act on it as that condition: every code from

@@ -23,8 +23,11 @@ const (
 // WithTracer installs a tracer on the client. The tracer starts a client-kind
 // span around every outgoing JSON-RPC method ("mcp.<method>"). A failed
 // request's error is recorded in the span's status and an exception event,
-// its text cut to 256 bytes. For end-to-end propagation install a Propagator
-// with WithPropagator as well. A nil tracer is treated as a no-op.
+// its text cut to 256 bytes. An error longer than that is recorded as an
+// error of its first 256 bytes that unwraps to it, so for such an error the
+// exception's type (exception.type) names that wrapper, not the error the
+// request returns. For end-to-end propagation install a Propagator with
+// WithPropagator as well. A nil tracer is treated as a no-op.
 func WithTracer(tracer tracing.Tracer) ClientOption {
 	if tracer == nil {
 		tracer = tracing.NoopTracer()

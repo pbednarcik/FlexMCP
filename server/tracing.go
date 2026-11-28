@@ -89,7 +89,10 @@ func recordBoundedError(span tracing.Span, err error) {
 // error text may name hosts, paths or credentials, and it reaches the
 // client only when the handler marks it with NewHandlerError, but it
 // reaches every span exporter: a deployment that exports spans to another
-// party sends it there, cut to 256 bytes.
+// party sends it there, cut to 256 bytes. An error longer than that is
+// recorded as an error of its first 256 bytes that unwraps to it, so for
+// such an error the exception's type (exception.type) names that wrapper,
+// not the handler's error.
 //
 // For end-to-end propagation install a Propagator with WithPropagator as
 // well. Tool-handler panics surface in span status only when paired with

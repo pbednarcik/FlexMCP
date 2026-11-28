@@ -7,8 +7,9 @@ through the `github.com/pbednarcik/flexmcp/otel` submodule.
 
 - `otel.WithServerTracing(tracer)` installs an OpenTelemetry-backed tracer on
   the server plus a W3C TraceContext propagator. The server emits
-  `mcp.<method>` server spans for every dispatched JSON-RPC method, plus a
-  `tool.<name>` child span around each tool invocation.
+  `mcp.<method>` server spans for every JSON-RPC method it serves
+  (`mcp._OTHER` for any other method), plus a `tool.<name>` child span
+  around each tool invocation.
 - `otel.WithClientTracing(tracer)` installs the same on the client. Outgoing
   spans are `mcp.<method>` client-kind, and the client injects W3C
   `traceparent` into the request headers.
@@ -41,10 +42,14 @@ See <https://opentelemetry.io/docs/languages/go/exporters/>.
 
 | Attribute              | Where             | Description                         |
 | ---------------------- | ----------------- | ----------------------------------- |
-| `mcp.method`           | every span        | JSON-RPC method name                |
+| `mcp.method`           | every span        | JSON-RPC method name, or `_OTHER`   |
 | `mcp.tool.name`        | `tools/call` only | tool being invoked                  |
 | `mcp.session.id`       | server spans      | client session ID, when available   |
 | `mcp.protocol.version` | server spans      | `Mcp-Protocol-Version` header value |
+
+`mcp.method` is `_OTHER` on a server span for a method the server does not
+serve. The protocol version, a status description and an exception's message
+are cut to 256 bytes.
 
 ## Custom propagator
 
