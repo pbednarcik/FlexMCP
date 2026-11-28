@@ -200,6 +200,11 @@ type StreamableHTTP struct {
 	// serverRequests counts the server requests being served, up to
 	// maxServerRequestsInFlight.
 	serverRequests atomic.Int32
+	// readerAnswers queues the answers the stream readers owe the server,
+	// up to maxReaderAnswersQueued, for the one goroutine that sends them
+	// in order; startReaderAnswers makes both on the first answer.
+	readerAnswers      chan func()
+	startReaderAnswers sync.Once
 	// answerTimeout bounds the POST of an answer to a server message:
 	// serverAnswerTimeout, shorter in tests.
 	answerTimeout time.Duration

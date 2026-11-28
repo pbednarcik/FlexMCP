@@ -68,7 +68,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 				if readableID {
 					answerID = id
 				}
-				c.answerServer(ctx, NewJSONRPCErrorResponse(answerID, mcp.INVALID_REQUEST, "Invalid request: method must be a string", nil))
+				c.answerBesideReader(ctx, NewJSONRPCErrorResponse(answerID, mcp.INVALID_REQUEST, "Invalid request: method must be a string", nil))
 			case envelope.Method.Present && len(envelope.ID) == 0:
 				var notification mcp.JSONRPCNotification
 				if err := json.Unmarshal(data, &notification); err != nil {
@@ -86,9 +86,9 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 			case envelope.Method.Present && !readableID:
 				// A request id is a string or an integer and never null: a
 				// server request whose id cannot be read is answered as invalid.
-				c.answerServer(ctx, NewJSONRPCErrorResponse(mcp.NewRequestId(nil), mcp.INVALID_REQUEST, "Invalid request id", nil))
+				c.answerBesideReader(ctx, NewJSONRPCErrorResponse(mcp.NewRequestId(nil), mcp.INVALID_REQUEST, "Invalid request id", nil))
 			case envelope.Method.Present && !envelope.JSONRPC.is20:
-				c.answerServer(ctx, invalidVersionResponse(id))
+				c.answerBesideReader(ctx, invalidVersionResponse(id))
 			case envelope.Method.Present:
 				var request JSONRPCRequest
 				if err := json.Unmarshal(data, &request); err != nil {

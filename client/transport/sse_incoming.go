@@ -320,8 +320,8 @@ func (c *SSE) handleSSEEvent(event string, data []byte, endpointChan chan struct
 }
 
 // answer sends the client's response to a server request. It runs on the
-// stream's reader, as the Streamable HTTP transport's answers do, bounded by
-// the time a server request may take there, and Close abandons it.
+// stream's reader, bounded by the time a server request may take there, and
+// Close abandons it.
 func (c *SSE) answer(response *JSONRPCResponse) {
 	body, err := json.Marshal(response)
 	if err != nil {

@@ -20,7 +20,7 @@ import (
 // the call. Every POST without a method is the client's answer to a server
 // request and is handed to answers. A tools/list request, which a handler
 // may send, is handed to list, which writes its stream.
-func serverRequestsServer(t *testing.T, calls []string, end <-chan struct{}, answers func(map[string]any), list func(w http.ResponseWriter, id any)) *httptest.Server {
+func serverRequestsServer(t *testing.T, calls []string, end <-chan struct{}, answers func(map[string]any), list func(w http.ResponseWriter, r *http.Request, id any)) *httptest.Server {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
@@ -39,7 +39,7 @@ func serverRequestsServer(t *testing.T, calls []string, end <-chan struct{}, ans
 		case "tools/list":
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
-			list(w, body["id"])
+			list(w, r, body["id"])
 		case "tools/call":
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
@@ -84,6 +84,17 @@ func errorCode(answer map[string]any) int {
 	code, _ := details["code"].(float64)
 	return int(code)
 }
+
+// errorMessage is the JSON-RPC error message of an answer the test server
+// received, or "" when it is a result.
+func errorMessage(answer map[string]any) string {
+	details, _ := answer["error"].(map[string]any)
+	message, _ := details["message"].(string)
+	return message
+}
+
+// busyMessage is the message a server request past the bound is refused with.
+const busyMessage = "client busy: too many server requests in flight, retry later"
 
 // A server before 2026-07-28 may write requests on a stream as fast as it
 // likes, and each would hold a handler and an answering POST for up to 30
@@ -153,9 +164,10 @@ func TestStreamableHTTP_ServerRequestsPastTheBoundAreRefused(t *testing.T) {
 			served, len(refusals), maxServerRequestsInFlight, sent-maxServerRequestsInFlight)
 	}
 	for _, answer := range refusals {
-		if code := errorCode(answer); code != mcp.INTERNAL_ERROR {
+		if code, message := errorCode(answer), errorMessage(answer); code != mcp.INTERNAL_ERROR || message != busyMessage {
 			close(release)
-			t.Fatalf("a refused server request was answered with code %d, want %d: %v", code, mcp.INTERNAL_ERROR, answer)
+			t.Fatalf("a refused server request was answered with code %d and message %q, want %d and %q: %v",
+				code, message, mcp.INTERNAL_ERROR, busyMessage, answer)
 		}
 	}
 
@@ -198,11 +210,18 @@ func TestStreamableHTTP_HandlersHoldingEverySlotStillGetTheirAnswers(t *testing.
 	allListed := make(chan struct{})
 	var pingsRefused atomic.Int32
 	sampled := make(chan struct{}, held)
-	list := func(w http.ResponseWriter, id any) {
+	list := func(w http.ResponseWriter, r *http.Request, id any) {
 		if lists.Add(1) == held {
 			close(allListed)
 		}
-		<-allListed
+		// The request's context ends when the client gives up on it, so a
+		// test that fails first does not leave this handler, and the
+		// server's Close, waiting.
+		select {
+		case <-allListed:
+		case <-r.Context().Done():
+			return
+		}
 		fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":\"ping-%v\",\"method\":\"ping\"}\n\n", id)
 		fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%q,\"result\":{\"tools\":[]}}\n\n", id)
 		w.(http.Flusher).Flush()
@@ -254,5 +273,92 @@ func TestStreamableHTTP_HandlersHoldingEverySlotStillGetTheirAnswers(t *testing.
 	close(end)
 	if err := <-callDone; err != nil {
 		t.Fatalf("the call failed: %v", err)
+	}
+}
+
+// A slot comes back when its handler ends, whether it answered or panicked,
+// so a transport serves the bound's worth of server requests at once for its
+// whole life, not only for its first requests. Two rounds on one transport:
+// in the first, every handler ends, half of them by a panic; in the second,
+// the bound's worth of handlers stay busy, and every one of them is served.
+func TestStreamableHTTP_ASlotComesBackWhenItsHandlerEnds(t *testing.T) {
+	calls := make([]string, maxServerRequestsInFlight)
+	for i := range calls {
+		calls[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"ping"}`, 1001+i)
+	}
+	end := make(chan struct{})
+	answers := make(chan map[string]any, 2*len(calls))
+	server := serverRequestsServer(t, calls, end, func(answer map[string]any) { answers <- answer }, nil)
+	client, err := NewStreamableHTTP(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var busy atomic.Bool
+	started := make(chan struct{}, len(calls))
+	release := make(chan struct{})
+	defer close(release)
+	client.SetRequestHandler(func(ctx context.Context, request JSONRPCRequest) (*JSONRPCResponse, error) {
+		if busy.Load() {
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+		} else if id, _ := request.ID.Value().(int64); id%2 == 1 {
+			panic("the handler broke")
+		}
+		return NewJSONRPCResultResponse(request.ID, json.RawMessage(`{}`)), nil
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	// Round one: every handler ends, half of them by a panic, and each
+	// request is answered.
+	first := callTool(ctx, t, client)
+	panicked := 0
+	for i := range calls {
+		select {
+		case answer := <-answers:
+			if errorMessage(answer) == busyMessage {
+				t.Fatalf("round one: request %v was refused as busy with no handler running", answer["id"])
+			}
+			if errorCode(answer) == mcp.INTERNAL_ERROR {
+				panicked++
+			}
+		case <-ctx.Done():
+			t.Fatalf("round one: %d of %d server requests answered", i, len(calls))
+		}
+	}
+	if panicked != len(calls)/2 {
+		t.Fatalf("round one: %d handlers panicked, want %d", panicked, len(calls)/2)
+	}
+	// The slot is freed just after the answer is sent, so the check waits
+	// for it; the bound is only the failure side.
+	for client.serverRequests.Load() != 0 {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("round one: %d slots still held after every handler answered", client.serverRequests.Load())
+		case <-time.After(time.Millisecond):
+		}
+	}
+
+	// Round two: the bound's worth of busy handlers, every one served.
+	busy.Store(true)
+	second := callTool(ctx, t, client)
+	for i := range calls {
+		select {
+		case <-started:
+		case answer := <-answers:
+			t.Fatalf("round two: %d handlers started, then request %v was answered %v; want every request served", i, answer["id"], answer["error"])
+		case <-ctx.Done():
+			t.Fatalf("round two: %d of %d handlers started", i, len(calls))
+		}
+	}
+	close(end)
+	for _, done := range []<-chan error{first, second} {
+		if err := <-done; err != nil {
+			t.Fatalf("a call failed: %v", err)
+		}
 	}
 }
