@@ -185,11 +185,20 @@ func protocolInfoFromMeta(meta requestMeta) (*RequestProtocolInfo, error) {
 	return info, nil
 }
 
+// readsAsModern reports whether a request whose _meta names version is read
+// as a modern one: version sorts at or after 2026-07-28. That is the order of
+// strings, not [mcp.IsModernProtocol]: a version that is no date but sorts
+// there is read as modern too, and refused as one no revision has (-32022),
+// rather than served as a legacy request.
+func readsAsModern(version string) bool {
+	return version >= mcp.ProtocolVersion20260728
+}
+
 // readProtocolInfo reads the era and protocol info of a request from its
 // _meta keys into info.
 func readProtocolInfo(meta requestMeta, info *RequestProtocolInfo) error {
 	version := meta.ProtocolVersion
-	if !mcp.IsModernProtocol(version) {
+	if !readsAsModern(version) {
 		// Either no version at all, or an older one: legacy era.
 		*info = RequestProtocolInfo{ProtocolVersion: version}
 		return nil

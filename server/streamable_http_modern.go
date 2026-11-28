@@ -90,12 +90,14 @@ func detectRequestEra(header http.Header, body []byte) requestEra {
 }
 
 // eraOf is [detectRequestEra] for versions already read: from the
-// Mcp-Protocol-Version header and from the body's _meta.
+// Mcp-Protocol-Version header and from the body's _meta. A header that is no
+// date makes no request modern: the legacy path answers it as a version this
+// server does not implement (-32022).
 func eraOf(headerVersion, metaVersion string) requestEra {
 	return requestEra{
 		headerVersion: headerVersion,
 		metaVersion:   metaVersion,
-		modern:        mcp.IsModernProtocol(metaVersion) || mcp.IsModernProtocol(headerVersion),
+		modern:        readsAsModern(metaVersion) || mcp.IsModernProtocol(headerVersion),
 	}
 }
 

@@ -30,6 +30,18 @@ func TestIsModernProtocol(t *testing.T) {
 	}
 }
 
+// A protocol version is an ISO-8601 calendar date: a string that is not one
+// names no revision, so it is not modern however it sorts, while a real date
+// after 2026-07-28 is.
+func TestIsModernProtocolNeedsACalendarDate(t *testing.T) {
+	for _, version := range []string{"invalid", "zzz", "9999", "2026-99-99", "2027-13-01", "2027-02-30", "2026-07-28x", "2026-07-28 ", " 2026-07-28", "2026-7-28", "20260728"} {
+		assert.False(t, IsModernProtocol(version), "%q is modern", version)
+	}
+	for _, version := range []string{ProtocolVersion20260728, "2026-07-29", "2027-01-01", "2028-02-29"} {
+		assert.True(t, IsModernProtocol(version), "%q is not modern", version)
+	}
+}
+
 func TestNegotiateLegacyVersion(t *testing.T) {
 	tests := []struct {
 		name      string

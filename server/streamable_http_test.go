@@ -1045,6 +1045,76 @@ func TestStreamableHTTP_ProtocolVersionHeader(t *testing.T) {
 	})
 }
 
+// A Mcp-Protocol-Version header that is not a calendar date names no version
+// this server implements, so every verb answers it 400 with -32022 and the
+// versions it serves (Transports.md row 28), never as a modern request with
+// its _meta missing. A body whose _meta names that version is answered the
+// same.
+func TestStreamableHTTP_MalformedProtocolVersionIsUnsupported(t *testing.T) {
+	srv := NewMCPServer("test-server", "1.0.0", WithToolCapabilities(true))
+	httpServer := httptest.NewServer(NewStreamableHTTPServer(srv))
+	defer httpServer.Close()
+
+	for _, version := range []string{"invalid", "9999", "2026-99-99", "2026-07-28x"} {
+		meta := `{"io.modelcontextprotocol/protocolVersion":"` + version + `","io.modelcontextprotocol/clientInfo":{"name":"c","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}`
+		for _, c := range []struct {
+			name, method, body string
+			id                 any
+		}{
+			{"a request", http.MethodPost, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`, float64(2)},
+			{"a request naming it in _meta", http.MethodPost, `{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":` + meta + `}}`, float64(2)},
+			{"a response", http.MethodPost, `{"jsonrpc":"2.0","id":1,"result":{}}`, float64(1)},
+			{"a GET", http.MethodGet, "", nil},
+			{"a DELETE", http.MethodDelete, "", nil},
+		} {
+			t.Run(version+"/"+c.name, func(t *testing.T) {
+				var body io.Reader
+				if c.body != "" {
+					body = strings.NewReader(c.body)
+				}
+				req, err := http.NewRequestWithContext(t.Context(), c.method, httpServer.URL, body)
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				req.Header.Set(mcp.HeaderProtocolVersion, version)
+				resp, err := httpServer.Client().Do(req)
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				payload, err := io.ReadAll(resp.Body)
+				require.NoError(t, err)
+
+				assert.Equal(t, http.StatusBadRequest, resp.StatusCode, "%s", payload)
+				var message map[string]any
+				require.NoError(t, json.Unmarshal(payload, &message), "%s", payload)
+				errDetails, _ := message["error"].(map[string]any)
+				require.Equal(t, float64(mcp.UNSUPPORTED_PROTOCOL_VERSION), errDetails["code"], "%s", payload)
+				data, _ := errDetails["data"].(map[string]any)
+				assert.Equal(t, version, data["requested"])
+				assert.NotEmpty(t, data["supported"])
+				assert.Equal(t, c.id, message["id"])
+			})
+		}
+	}
+}
+
+// A request whose _meta names a protocol version that is not a date is read
+// as a modern request, which names a version no revision has, and refused
+// with -32022 on every transport, never served as a legacy request.
+func TestMalformedMetaProtocolVersionIsUnsupported(t *testing.T) {
+	srv := NewMCPServer("test-server", "1.0.0", WithToolCapabilities(true))
+	for _, version := range []string{"invalid", "zzz", "9999", "2026-99-99", "2026-07-28x"} {
+		t.Run(version, func(t *testing.T) {
+			message := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{` +
+				`"io.modelcontextprotocol/protocolVersion":"` + version + `",` +
+				`"io.modelcontextprotocol/clientInfo":{"name":"c","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}`
+			response := srv.HandleMessage(t.Context(), json.RawMessage(message))
+			failure, ok := response.(mcp.JSONRPCError)
+			require.True(t, ok, "answered %#v", response)
+			assert.Equal(t, mcp.UNSUPPORTED_PROTOCOL_VERSION, failure.Error.Code)
+		})
+	}
+}
+
 // TestStreamableHTTP_AddToolDuringToolCall tests that adding a tool while a tool call
 // is in progress doesn't break the client's response.
 // This is a regression test for issue #638 where notifications sent via

@@ -1,6 +1,9 @@
 package mcp
 
-import "slices"
+import (
+	"slices"
+	"time"
+)
 
 // Protocol version constants for every MCP revision this SDK understands.
 //
@@ -57,10 +60,19 @@ const JSONRPC_VERSION = "2.0"
 // client identity, and capabilities in _meta rather than establishing a
 // session through initialize.
 //
-// Unknown future versions that sort after 2026-07-28 are treated as modern,
-// so that this SDK degrades gracefully rather than rejecting them outright.
+// A version is an ISO-8601 calendar date (YYYY-MM-DD); a string that is not
+// one names no revision and is not modern. An unknown future date after
+// 2026-07-28 is modern, so that this SDK degrades gracefully rather than
+// rejecting it outright.
 func IsModernProtocol(version string) bool {
-	return version >= ProtocolVersion20260728
+	if version == ProtocolVersion20260728 {
+		return true
+	}
+	if len(version) != len(time.DateOnly) || version < ProtocolVersion20260728 {
+		return false
+	}
+	_, err := time.Parse(time.DateOnly, version)
+	return err == nil
 }
 
 // IsValidProtocolVersion reports whether version is known to this SDK.
