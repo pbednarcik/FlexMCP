@@ -101,7 +101,8 @@ func TestStreamableHTTPReadsOnceWithTheSameAnswers(t *testing.T) {
 // Last-Event-ID looked up by its canonical key, 42 with the result's _meta
 // values encoded straight into the response, 41 with the Content-Type every
 // client sends taken without parsing it, 40 with a tool's result and its
-// _meta copied for decoration in one allocation.
+// _meta copied for decoration in one allocation, 39 with the response handed
+// to the encoder by pointer.
 func TestStreamableHTTPModernToolCallAllocations(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")
@@ -116,5 +117,5 @@ func TestStreamableHTTPModernToolCallAllocations(t *testing.T) {
 	}
 	harness := testing.AllocsPerRun(1000, func() { _, _ = request(), httptest.NewRecorder() })
 	total := testing.AllocsPerRun(1000, func() { h.ServeHTTP(httptest.NewRecorder(), request()) })
-	assert.LessOrEqual(t, total-harness, 40.0, "allocations in the server per modern tools/call over HTTP")
+	assert.LessOrEqual(t, total-harness, 39.0, "allocations in the server per modern tools/call over HTTP")
 }

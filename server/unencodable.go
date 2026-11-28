@@ -54,6 +54,21 @@ type encodeWriter struct {
 	// prefix goes out in a write of its own before the message's first
 	// bytes: an SSE event's field.
 	prefix []byte
+	// response is the response being encoded, held here so that the encoder
+	// is handed a pointer: a message handed over by value is copied to the
+	// heap to be addressed, an allocation each.
+	response mcp.JSONRPCResponse
+}
+
+// addressed is message as the encoder is best handed it: a response as a
+// pointer to the writer's own copy, let go once it is written; any other
+// message as it is.
+func (e *encodeWriter) addressed(message any) any {
+	if m, ok := message.(mcp.JSONRPCResponse); ok {
+		e.response = m
+		return &e.response
+	}
+	return message
 }
 
 // statusWriter sends an HTTP status.
@@ -65,8 +80,8 @@ type statusWriter interface{ WriteHeader(statusCode int) }
 // be encoded answers an error wrapping errNotEncoded, and writes nothing.
 func (e *encodeWriter) encode(w io.Writer, header statusWriter, status int, message any) error {
 	e.w, e.header, e.status, e.wrote, e.prefix = w, header, status, false, nil
-	defer func() { e.w, e.header = nil, nil }()
-	err := json.NewEncoder(e).Encode(message)
+	defer func() { e.w, e.header, e.response = nil, nil, mcp.JSONRPCResponse{} }()
+	err := json.NewEncoder(e).Encode(e.addressed(message))
 	if err != nil && !e.wrote {
 		return notEncoded(err)
 	}
@@ -95,8 +110,8 @@ func (e *encodeWriter) Write(p []byte) (int, error) {
 // wrapping errNotEncoded.
 func (e *encodeWriter) event(w io.Writer, message any) error {
 	e.w, e.header, e.wrote, e.prefix = w, nil, false, sseEventData
-	defer func() { e.w, e.prefix = nil, nil }()
-	err := json.NewEncoder(e).Encode(message)
+	defer func() { e.w, e.prefix, e.response = nil, nil, mcp.JSONRPCResponse{} }()
+	err := json.NewEncoder(e).Encode(e.addressed(message))
 	if err == nil {
 		_, err = w.Write(sseEventEnd[1:])
 	}

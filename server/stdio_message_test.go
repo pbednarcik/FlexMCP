@@ -143,7 +143,8 @@ func TestStdioWriteResponseIsOneLineInOneWrite(t *testing.T) {
 }
 
 // A response is encoded straight into the write: a large result is not
-// copied into a buffer of its own, nor again to add the newline.
+// copied into a buffer of its own, nor again to add the newline; and it is
+// handed to the encoder by pointer, which then makes no copy of it.
 func TestStdioWriteResponseAllocations(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")
@@ -154,7 +155,7 @@ func TestStdioWriteResponseAllocations(t *testing.T) {
 			response := createResponse(int64(1), mcp.NewToolResultText(strings.Repeat("z", size)))
 			write := func() { _ = s.writeResponse(response, io.Discard) }
 			allocs := testing.AllocsPerRun(100, write)
-			assert.LessOrEqual(t, allocs, 4.0, "allocations per response written")
+			assert.LessOrEqual(t, allocs, 3.0, "allocations per response written")
 			perWrite := bytesPerRun(50, write)
 			assert.Less(t, perWrite, uint64(4<<10), "bytes allocated per response written")
 		})
@@ -207,7 +208,8 @@ func TestSSEEventWritesTheEventOrNothing(t *testing.T) {
 
 // An event is encoded straight into the writes: a large message is not
 // copied into bytes of its own first. 5 allocations and the message's size in
-// bytes when it was, 4 and no more than a few hundred bytes now.
+// bytes when it was, 4 and no more than a few hundred bytes now, 3 with the
+// response handed to the encoder by pointer.
 func TestSSEEventAllocations(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")
@@ -217,7 +219,7 @@ func TestSSEEventAllocations(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			message := createResponse(int64(1), mcp.NewToolResultText(strings.Repeat("z", size)))
 			write := func() { _ = e.event(io.Discard, message) }
-			assert.LessOrEqual(t, testing.AllocsPerRun(1000, write), 4.0, "allocations per event written")
+			assert.LessOrEqual(t, testing.AllocsPerRun(1000, write), 3.0, "allocations per event written")
 			assert.Less(t, bytesPerRun(50, write), uint64(4<<10), "bytes allocated per event written")
 		})
 	}
