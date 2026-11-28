@@ -1,9 +1,15 @@
 package server
 
 import (
+	"context"
+	"errors"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/pbednarcik/flexmcp/mcp"
 	"github.com/stretchr/testify/assert"
@@ -44,6 +50,82 @@ func TestNotificationEventAllocations(t *testing.T) {
 			assert.LessOrEqual(t, allocs, tc.ceiling, "allocations per notification written as an event")
 		})
 	}
+}
+
+// forwarderStopper is a stream whose first flush, the flush of the
+// forwarder's first event, panics: the forwarder stops there, and every
+// notification queued after it waits for handlePost's drain.
+type forwarderStopper struct {
+	*flushableHTTPResponseWriter
+	stopped chan struct{} // closed as the forwarder stops
+	flushed bool
+}
+
+func (w *forwarderStopper) Flush() {
+	if !w.flushed {
+		w.flushed = true
+		close(w.stopped)
+		panic("the forwarder's first flush")
+	}
+}
+
+// A notification queued while no forwarder writes goes out in handlePost's
+// drain, after those already written and ahead of the response, handed to
+// the encoder by pointer as the forwarder's are. The forwarder is stopped at
+// its first event, so the same number is drained on every request.
+func TestDrainedNotificationAllocations(t *testing.T) {
+	const drained = 3
+	progress := mcp.JSONRPCNotification{
+		JSONRPC: mcp.JSONRPC_VERSION,
+		Method:  "notifications/progress",
+		Params:  mcp.NotificationParams{AdditionalFields: map[string]any{"progressToken": "p-1", "progress": 1, "total": 2}},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	var w *forwarderStopper
+	srv := NewMCPServer("test", "1.0.0", WithToolCapabilities(false))
+	srv.AddTool(mcp.NewTool("echo"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		notifications := ClientSessionFromContext(ctx).NotificationChannel()
+		notifications <- progress
+		select {
+		case <-w.stopped:
+		case <-ctx.Done():
+			return nil, errors.New("the forwarder never flushed")
+		}
+		for range drained {
+			notifications <- progress
+		}
+		return mcp.NewToolResultText("ok"), nil
+	})
+	h := NewStreamableHTTPServer(srv, WithStreamableHTTPLogger(slog.New(slog.DiscardHandler)))
+	_, header := readOnceHTTP(t)
+	hdr := header(true)
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"c","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}`)
+	request := func() (*forwarderStopper, *HTTPRequest) {
+		return &forwarderStopper{flushableHTTPResponseWriter: newFlushableHTTPResponseWriter(), stopped: make(chan struct{})},
+			&HTTPRequest{Method: http.MethodPost, URL: &url.URL{Path: "/mcp"}, Header: hdr, Body: body, Context: ctx}
+	}
+	post := func() {
+		var r *HTTPRequest
+		w, r = request()
+		h.Handle(w, r)
+	}
+
+	post()
+	events := strings.Split(string(w.body), "event: message\ndata: ")
+	require.Len(t, events, 1+1+drained+1, "the forwarder's event, the drained ones and the response")
+	for _, event := range events[1 : 1+1+drained] {
+		assert.Contains(t, event, `"method":"notifications/progress"`)
+	}
+	assert.Contains(t, events[len(events)-1], `"id":1,"result":{`)
+	assert.Contains(t, events[len(events)-1], `"text":"ok"`)
+
+	if raceEnabled {
+		t.Skip("the race detector allocates")
+	}
+	harness := testing.AllocsPerRun(1000, func() { _, _ = request() })
+	total := testing.AllocsPerRun(1000, post)
+	assert.LessOrEqual(t, total-harness, 97.0, "allocations in the server per tools/call that drains notifications")
 }
 
 // sseHeaders are the headers every stream is committed with.

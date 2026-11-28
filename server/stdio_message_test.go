@@ -162,6 +162,36 @@ func TestStdioWriteResponseAllocations(t *testing.T) {
 	}
 }
 
+// The encoder lets go of the response it held to hand over by pointer once
+// the message is written, whether it was or not: the stdio server keeps its
+// encoder as long as it runs, and a large result must not stay reachable
+// until the next response.
+func TestEncodeWriterLetsTheResponseGo(t *testing.T) {
+	responses := map[string]mcp.JSONRPCMessage{
+		"encodable":   createResponse(int64(1), mcp.NewToolResultText(strings.Repeat("z", 1<<10))),
+		"unencodable": createResponse(int64(2), map[string]any{"f": func() {}}),
+	}
+	writers := map[string]func() io.Writer{
+		"a writer":         func() io.Writer { return new(bytes.Buffer) },
+		"a failing writer": func() io.Writer { return newFailingWriter() },
+	}
+	for name, response := range responses {
+		for writerName, writer := range writers {
+			t.Run(name+" to "+writerName, func(t *testing.T) {
+				var e encodeWriter
+				_ = e.encode(writer(), nil, 0, response)
+				assert.Zero(t, e.response, "after encode")
+				_ = e.event(writer(), response)
+				assert.Zero(t, e.response, "after event")
+
+				s := NewStdioServer(NewMCPServer("t", "1"))
+				_ = s.writeResponse(response, writer())
+				assert.Zero(t, s.encoder.response, "after the stdio server wrote it")
+			})
+		}
+	}
+}
+
 // bytesPerRun returns the bytes f allocates per call, averaged over runs
 // calls after one that warms it up. Like testing.AllocsPerRun, it measures on
 // one P: a buffer f takes from a sync.Pool and puts back is kept for the P it
