@@ -59,7 +59,7 @@ func (h *OAuthHandler) GetAuthorizationHeader(ctx context.Context) (string, erro
 // it: anyone on the path would read it (ErrInsecureResource).
 func (h *OAuthHandler) authorizationHeader(ctx context.Context, recipient string) (string, error) {
 	if recipient != "" && !tokenMayTravelTo(recipient) {
-		return "", fmt.Errorf("%w: %s", ErrInsecureResource, recipient)
+		return "", fmt.Errorf("%w: %s", ErrInsecureResource, redactedURL(recipient))
 	}
 	token, err := h.getValidToken(ctx, recipient)
 	if err != nil {

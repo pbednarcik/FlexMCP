@@ -79,6 +79,12 @@ func TestAnOAuthTokenIsNotSentOverPlainHTTPToAHostThatIsNotLoopback(t *testing.T
 			"http://[fd00::1]/mcp",
 			"http://localhost.example/mcp",
 			"HTTP://mcp.corp.example/mcp",
+			"http://[::ffff:10.1.2.3]/mcp",
+			// Go's proxy exemption takes only the lower-case name, so these
+			// reach any proxy the environment names.
+			"http://LocalHost:8080/mcp",
+			"http://LOCALHOST/mcp",
+			"http://localhost./mcp",
 		} {
 			t.Run(kind+" "+base, func(t *testing.T) {
 				got, client := authorizationRecorder(t)
@@ -106,10 +112,12 @@ func TestAnOAuthTokenStillGoesToALoopbackHTTPServer(t *testing.T) {
 	for _, kind := range []string{"Streamable HTTP", "SSE"} {
 		for _, base := range []string{
 			"http://localhost/mcp",
-			"http://LocalHost:8080/mcp",
+			"http://localhost:8080/mcp",
 			"http://127.0.0.1/mcp",
 			"http://127.5.6.7/mcp",
 			"http://[::1]/mcp",
+			"http://[::ffff:127.0.0.1]/mcp",
+			"HTTP://localhost/mcp",
 		} {
 			t.Run(kind+" "+base, func(t *testing.T) {
 				got, client := authorizationRecorder(t)

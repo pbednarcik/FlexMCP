@@ -81,7 +81,9 @@ func ValidateRedirectURI(redirectURI string) error {
 
 // isLoopbackHost reports whether hostname, a URL's host without its port,
 // is localhost or a loopback address: the one place OAuth 2.1 section 1.5
-// lets http stand in for https.
+// lets http stand in for https. It takes localhost in any case, for a
+// redirect URI, which the user's browser opens and lowers the host of; a
+// request this package sends goes by tokenMayTravelTo.
 func isLoopbackHost(hostname string) bool {
 	if equalFoldASCII(hostname, "localhost") {
 		return true
@@ -91,12 +93,35 @@ func isLoopbackHost(hostname string) bool {
 }
 
 // tokenMayTravelTo reports whether an access token may be sent to rawURL:
-// over https, or over http to a loopback host.
+// over https, or over http to a host a request reaches without leaving the
+// machine. That is the host Go's proxy rule never proxies
+// (http.ProxyFromEnvironment): a loopback IP literal, or the name localhost
+// in lower case and with no final dot. LOCALHOST names the same host, but a
+// request to it goes to any http proxy the environment names, which would
+// read the token in clear.
 func tokenMayTravelTo(rawURL string) bool {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return false
 	}
 	// url.Parse lowers the scheme.
-	return u.Scheme == "https" || (u.Scheme == "http" && isLoopbackHost(u.Hostname()))
+	if u.Scheme == "https" {
+		return true
+	}
+	if u.Scheme != "http" {
+		return false
+	}
+	host := u.Hostname()
+	ip := net.ParseIP(host)
+	return host == "localhost" || (ip != nil && ip.IsLoopback())
+}
+
+// redactedURL is rawURL with its password, if any, masked, for an error to
+// print.
+func redactedURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "(an unparsable URL)"
+	}
+	return u.Redacted()
 }
