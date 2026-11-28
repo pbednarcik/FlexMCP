@@ -14,7 +14,8 @@ type ElicitationHandler interface {
 	// 1. Present the request message to the user, naming the server that asks
 	// 2. In URL mode, show the full URL and its host and get the user's
 	//    consent before opening it; never prefetch it, and open it where
-	//    neither the client nor the model can read the page
+	//    neither the client nor the model can read the page. The client
+	//    passes on only an http or https URL with a host.
 	// 3. Let the user review and edit the form answers, and validate them
 	//    against the requested schema (form mode)
 	// 4. Allow the user to accept, decline, or cancel

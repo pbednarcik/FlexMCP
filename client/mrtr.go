@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -246,6 +247,9 @@ func (c *Client) checkElicitation(params mcp.ElicitationParams) error {
 	if err := params.Validate(); err != nil {
 		return fmt.Errorf("invalid elicitation params: %w", err)
 	}
+	if params.Mode == mcp.ElicitationModeURL && !isWebAddress(params.URL) {
+		return errors.New("invalid elicitation params: url is not an http or https URL with a host")
+	}
 	declared := c.effectiveCapabilities(c.currentEra()).Elicitation
 	if params.Mode == mcp.ElicitationModeURL {
 		if declared == nil || declared.URL == nil {
@@ -257,6 +261,16 @@ func (c *Client) checkElicitation(params mcp.ElicitationParams) error {
 		return errors.New("elicitation in form mode was not declared by this client")
 	}
 	return nil
+}
+
+// isWebAddress reports whether raw is an http or https URL with a host, the
+// only url a URL-mode elicitation may carry: the user is shown its host and
+// sent there in a browser (ClientFeatures.md rows 7, 13-14), and any other
+// scheme, such as javascript:, file: or an application's own, would reach
+// the handler's opener as the server wrote it. url.Parse lowers the scheme.
+func isWebAddress(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != ""
 }
 
 // typedSamplingParams returns params with every message's content typed, as
