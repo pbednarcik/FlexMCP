@@ -6,6 +6,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/yosida95/uritemplate/v3"
 )
 
 func TestRequestIdRoundTrip(t *testing.T) {
@@ -226,4 +227,34 @@ func TestResourceTemplateURITemplateWire(t *testing.T) {
 
 	require.ErrorContains(t, json.Unmarshal([]byte(`{"uriTemplate": 5}`), &decoded), "cannot unmarshal number")
 	require.ErrorContains(t, json.Unmarshal([]byte(`{"uriTemplate": "file:///{"}`), &decoded), "incomplete expression")
+}
+
+// A URITemplate is written as its template string however it is held, by
+// value or by pointer, alone or as a field; one without a template is written
+// as null, and null is read back as one without a template.
+func TestURITemplateIsWrittenAsItsStringHoweverHeld(t *testing.T) {
+	template := URITemplate{Template: uritemplate.MustNew("file:///{x}")}
+	for name, value := range map[string]any{
+		"a value":            template,
+		"a pointer":          &template,
+		"a field by value":   struct{ T URITemplate }{template},
+		"a field by pointer": struct{ T *URITemplate }{&template},
+	} {
+		data, err := json.Marshal(value)
+		require.NoError(t, err, name)
+		assert.Contains(t, string(data), `"file:///{x}"`, name)
+	}
+
+	var data []byte
+	var err error
+	require.NotPanics(t, func() { data, err = json.Marshal(&URITemplate{}) }, "a URITemplate without a template")
+	require.NoError(t, err)
+	assert.Equal(t, "null", string(data))
+	data, err = json.Marshal(URITemplate{})
+	require.NoError(t, err)
+	assert.Equal(t, "null", string(data))
+
+	back := URITemplate{Template: uritemplate.MustNew("file:///{y}")}
+	require.NoError(t, json.Unmarshal([]byte(`null`), &back))
+	assert.Nil(t, back.Template, "null read back")
 }

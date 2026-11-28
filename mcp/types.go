@@ -172,11 +172,22 @@ type URITemplate struct {
 	*uritemplate.Template
 }
 
-func (t *URITemplate) MarshalJSON() ([]byte, error) {
+// MarshalJSON writes the template as its string, and one without a template
+// as null. Its receiver is a value, so that a URITemplate held by value is
+// written as its string too, not as an empty object.
+func (t URITemplate) MarshalJSON() ([]byte, error) {
+	if t.Template == nil {
+		return []byte("null"), nil
+	}
 	return json.Marshal(t.Raw())
 }
 
+// UnmarshalJSON reads a template string, and null as no template.
 func (t *URITemplate) UnmarshalJSON(data []byte) error {
+	if string(data) == "null" {
+		t.Template = nil
+		return nil
+	}
 	var raw string
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
