@@ -32,6 +32,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 	// end is why the stream ended without the response; one variable, so
 	// that the reader's closure keeps one.
 	var end sseStreamEnd
+	opened := c.openStream()
 
 	// Start a goroutine to process the SSE stream
 	go func() {
@@ -45,6 +46,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 
 		var cursor sseCursor
 		delivered := false
+		stream := opened
 		handle := func(event string, data []byte) {
 			// data is the reader's buffer, valid until handle returns: every
 			// decode below reads it, and none keeps it.
@@ -68,7 +70,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 				if readableID {
 					answerID = id
 				}
-				c.answerBesideReader(NewJSONRPCErrorResponse(answerID, mcp.INVALID_REQUEST, "Invalid request: method must be a string", nil))
+				c.answerBesideReader(&stream, NewJSONRPCErrorResponse(answerID, mcp.INVALID_REQUEST, "Invalid request: method must be a string", nil))
 			case envelope.Method.Present && len(envelope.ID) == 0:
 				var notification mcp.JSONRPCNotification
 				if err := json.Unmarshal(data, &notification); err != nil {
@@ -86,16 +88,16 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 			case envelope.Method.Present && !readableID:
 				// A request id is a string or an integer and never null: a
 				// server request whose id cannot be read is answered as invalid.
-				c.answerBesideReader(NewJSONRPCErrorResponse(mcp.NewRequestId(nil), mcp.INVALID_REQUEST, "Invalid request id", nil))
+				c.answerBesideReader(&stream, NewJSONRPCErrorResponse(mcp.NewRequestId(nil), mcp.INVALID_REQUEST, "Invalid request id", nil))
 			case envelope.Method.Present && !envelope.JSONRPC.is20:
-				c.answerBesideReader(invalidVersionResponse(id))
+				c.answerBesideReader(&stream, invalidVersionResponse(id))
 			case envelope.Method.Present:
 				var request JSONRPCRequest
 				if err := json.Unmarshal(data, &request); err != nil {
 					c.logger.Error("failed to unmarshal server request", "err", err)
 					return
 				}
-				c.handleIncomingRequest(ctx, request)
+				c.serveRequest(ctx, request, &stream)
 			default:
 				var message JSONRPCResponse
 				if err := json.Unmarshal(data, &message); err != nil {
@@ -206,7 +208,7 @@ func (c *StreamableHTTP) resumeSSE(ctx context.Context, cursor *sseCursor, handl
 	ctx, cancel := context.WithCancel(ctx)
 	header := make(http.Header)
 	header.Set("Last-Event-ID", cursor.lastEventID)
-	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", header, false)
+	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", header, false, nil)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return false, err

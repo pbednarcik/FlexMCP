@@ -204,7 +204,7 @@ type StreamableHTTP struct {
 	// up to maxReaderAnswersQueued, for the one goroutine that sends them
 	// in order, sendReaderAnswers, which closes readerAnswersSent as it
 	// ends; startReaderAnswers makes all three on the first answer.
-	readerAnswers      chan *JSONRPCResponse
+	readerAnswers      chan owedAnswer
 	readerAnswersSent  chan struct{}
 	startReaderAnswers sync.Once
 	// answering is the context queued answers are posted on; Close ends it.
@@ -615,7 +615,7 @@ func (c *StreamableHTTP) sendRequest(
 
 	// After the session has ended, only the requests that start a new
 	// connection go out.
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, c.startsConnection(request))
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, c.startsConnection(request), nil)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return nil, fmt.Errorf("failed to send request: %w", err)
@@ -726,7 +726,8 @@ func (c *StreamableHTTP) sendRequest(
 }
 
 // sendHTTP sends an HTTP request to the server. Once the session has ended,
-// it refuses to, unless startsSession is set.
+// it refuses to, unless startsSession is set. An answer to a server message
+// goes out only under owedUnder, its session, else errAnswerSessionEnded.
 //
 // A 404 that ends the session returns ErrSessionTerminated with the response,
 // its body still open: the caller ends the request's context and then closes
@@ -738,10 +739,14 @@ func (c *StreamableHTTP) sendHTTP(
 	acceptType string,
 	header http.Header,
 	startsSession bool,
+	owedUnder *string,
 ) (resp *http.Response, err error) {
 	sessionID, ended := c.currentSession()
 	if ended && !startsSession {
 		return nil, ErrSessionTerminated
+	}
+	if owedUnder != nil && *owedUnder != sessionID {
+		return nil, errAnswerSessionEnded
 	}
 
 	// Create HTTP request
@@ -903,7 +908,7 @@ func (c *StreamableHTTP) sendNotification(ctx context.Context, notification mcp.
 	// Create HTTP request
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, false)
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, false, nil)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return fmt.Errorf("failed to send request: %w", err)

@@ -123,7 +123,7 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 	// The connection gets a context of its own, ended before the body is
 	// closed to prevent HTTP/2 drain hangs, as in SendRequest.
 	ctx, cancel := context.WithCancel(ctx)
-	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, false)
+	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, false, nil)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return false, fmt.Errorf("failed to send request: %w", err)
@@ -161,8 +161,29 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 	return true, nil
 }
 
-// handleIncomingRequest processes requests from the server (like sampling requests)
+// serverStream is what a stream's reader keeps: the session its messages
+// are owed under, current when it opened. A server numbers its requests per
+// session, so an answer under another would answer some other request.
+type serverStream struct {
+	session string
+}
+
+// openStream is a stream opened now, under the current session.
+func (c *StreamableHTTP) openStream() serverStream {
+	session, _ := c.sessionID.Load().(string)
+	return serverStream{session: session}
+}
+
+// handleIncomingRequest serves a request the server sent on no stream of the
+// transport's, owed under the current session.
 func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSONRPCRequest) {
+	stream := c.openStream()
+	c.serveRequest(ctx, request, &stream)
+}
+
+// serveRequest serves a request the server sent on stream.
+func (c *StreamableHTTP) serveRequest(ctx context.Context, request JSONRPCRequest, stream *serverStream) {
+	session := stream.session
 	c.requestMu.RLock()
 	handler := c.requestHandler
 	c.requestMu.RUnlock()
@@ -176,7 +197,7 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 			fmt.Sprintf("no handler configured for method: %s", request.Method),
 			nil,
 		)
-		c.answerBesideReader(errorResponse)
+		c.answerBesideReader(stream, errorResponse)
 		return
 	}
 
@@ -189,7 +210,7 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 	if c.serverRequests.Add(1) > maxServerRequestsInFlight {
 		c.serverRequests.Add(-1)
 		c.logger.Error("too many server requests in flight, refusing one", "method", request.Method)
-		c.answerBesideReader(NewJSONRPCErrorResponse(request.ID, mcp.INTERNAL_ERROR,
+		c.answerBesideReader(stream, NewJSONRPCErrorResponse(request.ID, mcp.INTERNAL_ERROR,
 			"client busy: too many server requests in flight, retry later", nil))
 		return
 	}
@@ -216,7 +237,7 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 						fmt.Sprintf("internal error: panic in request handler: %v", r),
 						nil,
 					)
-					c.answerServer(ctx, errorResponse)
+					c.answerServer(ctx, errorResponse, session)
 				}()
 			}
 		}()
@@ -250,25 +271,25 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 				}
 			}
 
-			c.answerServer(ctx, NewJSONRPCErrorResponse(request.ID, errorCode, errorMessage, nil))
+			c.answerServer(ctx, NewJSONRPCErrorResponse(request.ID, errorCode, errorMessage, nil), session)
 			return
 		}
 
 		if response != nil {
-			c.answerServer(ctx, response)
+			c.answerServer(ctx, response, session)
 		}
 	}()
 }
 
-// answerServer sends the client's answer to a server message. The answer is
-// owed even once ctx, the context of the stream that carried the message, has
-// ended, and once a handler's own time ran out: a message already read is
-// dispatched after its stream's end, and a handler may outlast it. So it goes
-// on a context of its own, bounded by answerTimeout; Close still abandons it.
-func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResponse) {
+// answerServer sends the client's answer to a server message read under
+// session. It is owed even once ctx, the carrying stream's context, has ended,
+// or a handler's own time ran out: a message read is dispatched after its
+// stream's end, and a handler may outlast it. So it goes on a context of its
+// own, bounded by answerTimeout; Close still abandons it.
+func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResponse, session string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.answerTimeout)
 	defer cancel()
-	c.sendResponseToServer(ctx, response)
+	c.sendAnswer(ctx, response, session)
 }
 
 // answerBesideReader hands an answer the stream's reader owes the server, one
@@ -281,16 +302,22 @@ func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResp
 // (answerServer): none is dropped, a ping MUST be answered, and the wait is
 // bounded by answerTimeout per answer ahead. Close posts those queued by
 // then (awaitReaderAnswers).
-func (c *StreamableHTTP) answerBesideReader(response *JSONRPCResponse) {
+func (c *StreamableHTTP) answerBesideReader(stream *serverStream, response *JSONRPCResponse) {
 	c.startReaderAnswers.Do(func() {
-		c.readerAnswers = make(chan *JSONRPCResponse, maxReaderAnswersQueued)
+		c.readerAnswers = make(chan owedAnswer, maxReaderAnswersQueued)
 		c.readerAnswersSent = make(chan struct{})
 		go c.sendReaderAnswers()
 	})
 	select {
-	case c.readerAnswers <- response:
+	case c.readerAnswers <- owedAnswer{response: response, session: stream.session}:
 	case <-c.closed:
 	}
+}
+
+// owedAnswer is an answer a reader queued, and the session it is owed under.
+type owedAnswer struct {
+	response *JSONRPCResponse
+	session  string
 }
 
 // sendReaderAnswers posts the queued answers in the order read. Once Close
@@ -298,7 +325,7 @@ func (c *StreamableHTTP) answerBesideReader(response *JSONRPCResponse) {
 func (c *StreamableHTTP) sendReaderAnswers() {
 	defer close(c.readerAnswersSent)
 	for {
-		var answer *JSONRPCResponse
+		var answer owedAnswer
 		select {
 		case answer = <-c.readerAnswers:
 		case <-c.closed:
@@ -318,9 +345,9 @@ func (c *StreamableHTTP) sendReaderAnswers() {
 
 // postReaderAnswer posts a queued answer for answerTimeout at most, on
 // answering: Close ends it only past its bound (awaitReaderAnswers).
-func (c *StreamableHTTP) postReaderAnswer(response *JSONRPCResponse) {
+func (c *StreamableHTTP) postReaderAnswer(answer owedAnswer) {
 	ctx, cancel := context.WithTimeout(c.answering, c.answerTimeout)
-	c.postAnswer(ctx, cancel, response)
+	c.postAnswer(ctx, cancel, answer.response, answer.session)
 }
 
 // awaitReaderAnswers waits, once Close has begun, while the sender posts the
@@ -336,15 +363,25 @@ func (c *StreamableHTTP) awaitReaderAnswers() {
 	c.stopAnswering()
 }
 
-// sendResponseToServer sends a response to the server by POST; Close cuts it short.
+// sendResponseToServer sends a response back to the server via HTTP POST,
+// owed under the current session. Close cuts it short.
 func (c *StreamableHTTP) sendResponseToServer(ctx context.Context, response *JSONRPCResponse) {
-	ctx, cancel := c.contextAwareOfClientClose(ctx)
-	c.postAnswer(ctx, cancel, response)
+	session, _ := c.sessionID.Load().(string)
+	c.sendAnswer(ctx, response, session)
 }
 
-// postAnswer posts response to the server on ctx, and then calls cancel,
-// which ends ctx.
-func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFunc, response *JSONRPCResponse) {
+// sendAnswer is sendResponseToServer for an answer owed under session.
+func (c *StreamableHTTP) sendAnswer(ctx context.Context, response *JSONRPCResponse, session string) {
+	ctx, cancel := c.contextAwareOfClientClose(ctx)
+	c.postAnswer(ctx, cancel, response, session)
+}
+
+// errAnswerSessionEnded refuses an answer whose session has ended.
+var errAnswerSessionEnded = errors.New("the session the answer is owed under has ended")
+
+// postAnswer posts response, owed under session, on ctx, then calls cancel;
+// once session is no longer current, it drops the answer with a log line.
+func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFunc, response *JSONRPCResponse, session string) {
 	if response == nil {
 		cancel()
 		c.logger.Error("cannot send nil response to server")
@@ -358,7 +395,12 @@ func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFu
 		return
 	}
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false)
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false, &session)
+	if errors.Is(err, errAnswerSessionEnded) {
+		cancel()
+		c.logger.Error("dropping an answer owed under a session that has ended", "id", response.ID.String())
+		return
+	}
 	if err != nil {
 		releaseResponse(cancel, resp)
 		c.logger.Error("failed to send response to server", "err", err)
