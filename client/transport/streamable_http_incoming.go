@@ -109,8 +109,8 @@ const maxServerRequestsInFlight = 8
 // slot, or the answers queued behind it (answerBesideReader), no longer.
 const serverAnswerTimeout = 30 * time.Second
 
-// maxReaderAnswersQueued bounds the answers a transport's stream readers owe
-// the server and have queued for its answer sender (answerBesideReader).
+// maxReaderAnswersQueued bounds the answers a stream's reader owes the server
+// and has queued for the stream's answer sender (answerBesideReader).
 const maxReaderAnswersQueued = 8
 
 // closeAnswersTimeout bounds Close's wait for the answers queued before it
@@ -162,10 +162,14 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 }
 
 // serverStream is what a stream's reader keeps: the session its messages
-// are owed under, current when it opened. A server numbers its requests per
-// session, so an answer under another would answer some other request.
+// are owed under, current when it opened, and the answers it owes itself. A
+// server numbers its requests per session, so an answer under another
+// would answer some other request.
 type serverStream struct {
 	session string
+	// answers queues up to maxReaderAnswersQueued answers for the stream's
+	// sender; made, and the sender started, on the first.
+	answers chan *JSONRPCResponse
 }
 
 // openStream is a stream opened now, under the current session.
@@ -178,6 +182,7 @@ func (c *StreamableHTTP) openStream() serverStream {
 // transport's, owed under the current session.
 func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSONRPCRequest) {
 	stream := c.openStream()
+	defer stream.endStream()
 	c.serveRequest(ctx, request, &stream)
 }
 
@@ -293,73 +298,93 @@ func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResp
 }
 
 // answerBesideReader hands an answer the stream's reader owes the server, one
-// it makes without a handler, to the transport's answer sender, and the
-// reader reads on: a server slow to take the POST would otherwise hold its
-// stream for up to answerTimeout. The sender posts the answers in the order
-// the readers read them, each for answerTimeout at most. With
-// maxReaderAnswersQueued queued, a reader waits for room, watching Close but
-// not its stream's context, as the answer outlives the stream
-// (answerServer): none is dropped, a ping MUST be answered, and the wait is
-// bounded by answerTimeout per answer ahead. Close posts those queued by
-// then (awaitReaderAnswers).
+// it makes without a handler, to the stream's answer sender, and the reader
+// reads on: a server slow to take the POST would otherwise hold the stream
+// for up to answerTimeout. The sender posts the stream's answers in the
+// order read, each for answerTimeout at most, and waits for no other
+// stream's. With maxReaderAnswersQueued queued, the reader waits for room,
+// watching Close but not its stream's context, as the answer outlives the
+// stream (answerServer): none is dropped, a ping MUST be answered, and the
+// wait is bounded by answerTimeout per answer ahead. Close posts those
+// queued by then (awaitReaderAnswers).
 func (c *StreamableHTTP) answerBesideReader(stream *serverStream, response *JSONRPCResponse) {
-	c.startReaderAnswers.Do(func() {
-		c.readerAnswers = make(chan owedAnswer, maxReaderAnswersQueued)
-		c.readerAnswersSent = make(chan struct{})
-		go c.sendReaderAnswers()
-	})
+	if stream.answers == nil {
+		answers := make(chan *JSONRPCResponse, maxReaderAnswersQueued)
+		if !c.startAnswerSender(answers, stream.session) {
+			return
+		}
+		stream.answers = answers
+	}
 	select {
-	case c.readerAnswers <- owedAnswer{response: response, session: stream.session}:
+	case stream.answers <- response:
 	case <-c.closed:
 	}
 }
 
-// owedAnswer is an answer a reader queued, and the session it is owed under.
-type owedAnswer struct {
-	response *JSONRPCResponse
-	session  string
+// startAnswerSender starts the sender of a stream's answers, owed under
+// session, unless Close waits for the senders already (awaitReaderAnswers).
+func (c *StreamableHTTP) startAnswerSender(answers <-chan *JSONRPCResponse, session string) bool {
+	c.sendersMu.Lock()
+	defer c.sendersMu.Unlock()
+	if c.sendersClosed {
+		return false
+	}
+	c.senders.Add(1)
+	go c.sendReaderAnswers(answers, session)
+	return true
 }
 
-// sendReaderAnswers posts the queued answers in the order read. Once Close
-// has begun, it posts those queued by then and ends.
-func (c *StreamableHTTP) sendReaderAnswers() {
-	defer close(c.readerAnswersSent)
+// sendReaderAnswers posts a stream's answers, owed under session, in order
+// until the stream ends (endStream); once Close has begun, those queued then.
+func (c *StreamableHTTP) sendReaderAnswers(answers <-chan *JSONRPCResponse, session string) {
+	defer c.senders.Done()
 	for {
-		var answer owedAnswer
+		var answer *JSONRPCResponse
+		ok := true
 		select {
-		case answer = <-c.readerAnswers:
+		case answer, ok = <-answers:
 		case <-c.closed:
 			select {
-			case answer = <-c.readerAnswers:
+			case answer, ok = <-answers:
 			default:
 				return
 			}
 		}
-		if c.answering.Err() != nil {
-			c.logger.Error("Close's bound has passed, dropping the answers still queued", "dropped", 1+len(c.readerAnswers))
+		if !ok {
 			return
 		}
-		c.postReaderAnswer(answer)
+		if c.answering.Err() != nil {
+			c.logger.Error("Close's bound has passed, dropping the answers still queued", "dropped", 1+len(answers))
+			return
+		}
+		c.postReaderAnswer(answer, session)
 	}
 }
 
-// postReaderAnswer posts a queued answer for answerTimeout at most, on
-// answering: Close ends it only past its bound (awaitReaderAnswers).
-func (c *StreamableHTTP) postReaderAnswer(answer owedAnswer) {
-	ctx, cancel := context.WithTimeout(c.answering, c.answerTimeout)
-	c.postAnswer(ctx, cancel, answer.response, answer.session)
+// endStream ends s: its sender, if any, posts what is queued and ends.
+func (s *serverStream) endStream() {
+	if s.answers != nil {
+		close(s.answers)
+	}
 }
 
-// awaitReaderAnswers waits, once Close has begun, while the sender posts the
+// postReaderAnswer posts a queued answer, owed under session, for
+// answerTimeout at most, on answering: Close ends it only past its bound.
+func (c *StreamableHTTP) postReaderAnswer(response *JSONRPCResponse, session string) {
+	ctx, cancel := context.WithTimeout(c.answering, c.answerTimeout)
+	c.postAnswer(ctx, cancel, response, session)
+}
+
+// awaitReaderAnswers waits, once Close has begun, while the senders post the
 // answers queued before it, owed before it, for closeAnswersTimeout at most
 // (answerTimeout if shorter); what is left is dropped, and no sender starts.
 func (c *StreamableHTTP) awaitReaderAnswers() {
-	c.startReaderAnswers.Do(func() {})
-	if c.readerAnswersSent != nil {
-		bound := time.AfterFunc(min(closeAnswersTimeout, c.answerTimeout), c.stopAnswering)
-		<-c.readerAnswersSent
-		bound.Stop()
-	}
+	c.sendersMu.Lock()
+	c.sendersClosed = true
+	c.sendersMu.Unlock()
+	bound := time.AfterFunc(min(closeAnswersTimeout, c.answerTimeout), c.stopAnswering)
+	c.senders.Wait()
+	bound.Stop()
 	c.stopAnswering()
 }
 

@@ -151,12 +151,15 @@ func TestStreamableHTTP_AServerSlowToTakeAnAnswerDoesNotHoldItsStream(t *testing
 	}
 }
 
-// The answers the readers owe are sent one at a time, in the order read, and
-// only maxReaderAnswersQueued wait behind the one being sent: past them a
-// reader waits for room. No answer is dropped, and only a server that leaves
-// its answers untaken slows its stream.
+// The answers a stream's reader owes are sent one at a time, in the order
+// read, and only maxReaderAnswersQueued wait behind the one being sent: past
+// them the reader waits for room. No answer is dropped, and only a server
+// that leaves its answers untaken slows its stream.
 func TestStreamableHTTP_TheAnswersReadersOweGoInOrderAndAreBounded(t *testing.T) {
-	const sent = maxReaderAnswersQueued + 3
+	// The first answer is held, the bound's worth fit behind it, and the
+	// reader reads on to the notification after them; the one after that
+	// finds the queue full.
+	const first = 1 + maxReaderAnswersQueued
 	invalid := func(name string, n int) []string {
 		lines := make([]string, n)
 		for i := range lines {
@@ -165,8 +168,8 @@ func TestStreamableHTTP_TheAnswersReadersOweGoInOrderAndAreBounded(t *testing.T)
 		return lines
 	}
 	more, end, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	answers := make(chan map[string]any, 2*sent)
-	server := heldAnswersServer(t, invalid("first", sent), invalid("later", 1), more, end, release, answers)
+	answers := make(chan map[string]any, 2*first)
+	server := heldAnswersServer(t, invalid("first", first), invalid("later", 1), more, end, release, answers)
 	released := false
 	t.Cleanup(func() {
 		if !released {
@@ -185,8 +188,8 @@ func TestStreamableHTTP_TheAnswersReadersOweGoInOrderAndAreBounded(t *testing.T)
 
 	callDone := callTool(ctx, t, client)
 
-	// The server holds the first answer, the bound's worth queue behind it,
-	// and the reader waits for room, so it has read nothing past them.
+	// The server holds the first answer, and the bound's worth queue behind
+	// it: the reader reads on past them.
 	var got []any
 	select {
 	case answer := <-answers:
@@ -194,48 +197,44 @@ func TestStreamableHTTP_TheAnswersReadersOweGoInOrderAndAreBounded(t *testing.T)
 	case <-ctx.Done():
 		t.Fatal("no answer reached the server")
 	}
-	client.startReaderAnswers.Do(func() {}) // orders the read of the queue after its making
-	for len(client.readerAnswers) != maxReaderAnswersQueued {
-		select {
-		case <-ctx.Done():
-			t.Fatalf("%d answers queued behind the one the server holds; want the bound, %d", len(client.readerAnswers), maxReaderAnswersQueued)
-		case <-time.After(time.Millisecond):
-		}
+	select {
+	case <-notified:
+	case <-ctx.Done():
+		t.Fatalf("the reader stopped before %d answers were queued behind the one the server holds; want the bound, %d", maxReaderAnswersQueued, maxReaderAnswersQueued)
 	}
-	if len(notified) != 0 {
-		t.Fatal("the reader read on past a full queue of answers")
+	// One more finds the queue full, and the reader waits for room.
+	close(more)
+	select {
+	case <-notified:
+		t.Fatalf("the reader read on past a full queue of %d answers", maxReaderAnswersQueued)
+	case <-time.After(100 * time.Millisecond):
 	}
 
 	// Once the server takes them, every answer is sent, in the order read,
 	// and the reader reads on.
 	close(release)
 	released = true
-	for len(got) < sent {
+	for len(got) < first+1 {
 		select {
 		case answer := <-answers:
 			got = append(got, answer["id"])
 		case <-ctx.Done():
-			t.Fatalf("%d of %d answers reached the server; want none dropped", len(got), sent)
+			t.Fatalf("%d of %d answers reached the server; want none dropped", len(got), first+1)
 		}
 	}
 	for i, id := range got {
-		if want := fmt.Sprintf("first-%d", i); id != want {
-			t.Fatalf("answers reached the server in the order %v; want the order read", got)
+		want := fmt.Sprintf("first-%d", i)
+		if i == first {
+			want = "later-0"
+		}
+		if id != want {
+			t.Fatalf("answers reached the server in the order %v; want the order read, each once", got)
 		}
 	}
 	select {
 	case <-notified:
 	case <-ctx.Done():
 		t.Fatal("the stream's reader did not read on once the server took every answer")
-	}
-	close(more)
-	select {
-	case answer := <-answers:
-		if answer["id"] != "later-0" {
-			t.Fatalf("the server got the answer to %v; want the one to later-0, each answer once", answer["id"])
-		}
-	case <-ctx.Done():
-		t.Fatal("the message after the server took every answer was never answered")
 	}
 	close(end)
 	if err := <-callDone; err != nil {
@@ -402,4 +401,119 @@ func TestStreamableHTTP_CloseEndsAReaderWaitingForRoom(t *testing.T) {
 	waitForGoroutines(t, "answerBesideReader", 0, "the reader waiting for room outlived Close")
 	waitForGoroutines(t, "sendReaderAnswers", 0, "the sender outlived Close")
 	<-callDone
+}
+
+// The answers a stream's reader owes wait for none of another stream's: a
+// server that leaves one stream's answers untaken, more of them than the
+// queue holds, holds that stream alone, and another stream's answer and
+// result go through meanwhile.
+func TestStreamableHTTP_AStreamsAnswersWaitForNoOtherStreams(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	otherAnswered := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["method"] {
+		case nil:
+			id, _ := body["id"].(string)
+			if id == "other-0" {
+				close(otherAnswered)
+			}
+			if strings.HasPrefix(id, "held-") {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/call":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if fmt.Sprint(body["id"]) == "1" {
+				for i := range maxReaderAnswersQueued + 2 {
+					fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":\"held-%d\",\"method\":5}\n\n", i)
+				}
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				return
+			}
+			fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"id\":\"other-0\",\"method\":5}\n\n")
+			fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%v,\"result\":{\"content\":[]}}\n\n", body["id"])
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewStreamableHTTP(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	labelGoroutines(t)
+	ctx, cancel := context.WithTimeout(t.Context(), readerHeldTimeout)
+	defer cancel()
+	held := callTool(ctx, t, client)
+	// The held stream's answers fill its queue, and its reader waits for room.
+	waitForGoroutines(t, "answerBesideReader", 1, "the held stream's reader never waited for room")
+
+	other := make(chan error, 1)
+	go func() {
+		_, err := client.SendRequest(ctx, JSONRPCRequest{JSONRPC: "2.0", ID: mcp.NewRequestId(int64(2)), Method: "tools/call", Params: map[string]any{"name": "x"}})
+		other <- err
+	}()
+	select {
+	case <-otherAnswered:
+	case <-ctx.Done():
+		t.Fatal("the other stream's answer waited behind the held stream's")
+	}
+	select {
+	case err := <-other:
+		if err != nil {
+			t.Fatalf("the other call failed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("the other call waited behind the held stream's answers")
+	}
+	cancel()
+	<-held
+}
+
+// A stream's answer sender ends once its stream has ended and its answers
+// are posted, with the transport still open: a transport that serves many
+// streams keeps no sender of one long gone.
+func TestStreamableHTTP_AStreamsAnswerSenderEndsWithIt(t *testing.T) {
+	labelGoroutines(t)
+	answered := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["method"] {
+		case nil:
+			answered <- struct{}{}
+			w.WriteHeader(http.StatusAccepted)
+		case "tools/call":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":5}\n\n")
+			fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%v,\"result\":{}}\n\n", body["id"])
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewStreamableHTTP(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	if err := <-callTool(t.Context(), t, client); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-answered:
+	case <-time.After(readerHeldTimeout):
+		t.Fatal("the stream's answer never reached the server")
+	}
+	waitForGoroutines(t, "sendReaderAnswers", 0, "the sender of a stream that has ended outlived it")
 }

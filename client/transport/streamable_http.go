@@ -200,13 +200,11 @@ type StreamableHTTP struct {
 	// serverRequests counts the server requests being served, up to
 	// maxServerRequestsInFlight.
 	serverRequests atomic.Int32
-	// readerAnswers queues the answers the stream readers owe the server,
-	// up to maxReaderAnswersQueued, for the one goroutine that sends them
-	// in order, sendReaderAnswers, which closes readerAnswersSent as it
-	// ends; startReaderAnswers makes all three on the first answer.
-	readerAnswers      chan owedAnswer
-	readerAnswersSent  chan struct{}
-	startReaderAnswers sync.Once
+	// senders counts the answer senders, for Close to wait for; once it
+	// waits, sendersClosed is set under sendersMu, and none starts.
+	senders       sync.WaitGroup
+	sendersMu     sync.Mutex
+	sendersClosed bool
 	// answering is the context queued answers are posted on; Close ends it.
 	answering     context.Context
 	stopAnswering context.CancelFunc
