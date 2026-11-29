@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -122,28 +123,41 @@ func TestStreamableHTTP_AnAnswerOutlivesTheStreamsContext(t *testing.T) {
 	}
 }
 
-// streamOf hands the client message on a stream it has already read in full,
-// as a reader holds a message it read before its stream's context ended.
-func streamOf(message string) func(ctx context.Context, t *testing.T, client *StreamableHTTP) {
+// streamOf hands the client messages on a stream it has already read in
+// full, as a reader holds a message it read before its stream's context
+// ended.
+func streamOf(messages ...string) func(ctx context.Context, t *testing.T, client *StreamableHTTP) {
 	return func(ctx context.Context, _ *testing.T, client *StreamableHTTP) {
-		_, _ = client.handleSSEResponse(ctx, io.NopCloser(strings.NewReader("data: "+message+"\n\n")), nil)
+		var stream strings.Builder
+		for _, message := range messages {
+			fmt.Fprintf(&stream, "data: %s\n\n", message)
+		}
+		_, _ = client.handleSSEResponse(ctx, io.NopCloser(strings.NewReader(stream.String())), nil)
 	}
 }
 
 // A server that never reads an answer holds what the answer holds, a
-// request's slot or, for an answer the stream's reader sends, the reader,
-// only until the answer's bound: never for the stream's life. The bound is
-// shortened here; the wait on it is what is pinned.
+// request's slot or the answers the readers queued behind it, only until the
+// answer's bound: never for the stream's life. A reader waits only while the
+// queue is full, so it reads on once the answers ahead are cut off. The bound
+// is shortened here; the wait on it is what is pinned.
 func TestStreamableHTTP_AnUnreadAnswerIsBounded(t *testing.T) {
 	result := func(_ context.Context, request JSONRPCRequest) (*JSONRPCResponse, error) {
 		return NewJSONRPCResultResponse(request.ID, json.RawMessage(`{}`)), nil
 	}
 	request := JSONRPCRequest{JSONRPC: "2.0", ID: mcp.NewRequestId("srv-1"), Method: "roots/list"}
+	queued := make([]string, maxReaderAnswersQueued+2)
+	for i := range queued {
+		queued[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":"srv-%d","method":5}`, i)
+	}
 	for _, tt := range []struct {
 		name    string
 		serve   func(ctx context.Context, t *testing.T, client *StreamableHTTP)
 		handler func(context.Context, JSONRPCRequest) (*JSONRPCResponse, error)
 		slots   int32 // the slots held once the answer is cut off
+		// last is the id of the answer that must reach the server, after
+		// every answer ahead of it was cut off; "" is any.
+		last string
 	}{
 		{name: "handler panic",
 			handler: func(context.Context, JSONRPCRequest) (*JSONRPCResponse, error) { panic("handler broke") }},
@@ -157,13 +171,21 @@ func TestStreamableHTTP_AnUnreadAnswerIsBounded(t *testing.T) {
 				client.handleIncomingRequest(ctx, request)
 			}},
 		{name: "method not a string", handler: result, serve: streamOf(`{"jsonrpc":"2.0","id":"srv-1","method":5}`)},
+		{name: "more queued than the queue holds", handler: result, serve: streamOf(queued...),
+			last: fmt.Sprintf("srv-%d", len(queued)-1)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 			posted, release := make(chan struct{}, 1), make(chan struct{})
+			lastPosted := make(chan struct{})
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodPost {
 					return
+				}
+				var answer map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&answer)
+				if tt.last != "" && answer["id"] == tt.last {
+					close(lastPosted)
 				}
 				select {
 				case posted <- struct{}{}:
@@ -209,6 +231,13 @@ func TestStreamableHTTP_AnUnreadAnswerIsBounded(t *testing.T) {
 			}
 			require.Eventually(t, func() bool { return client.serverRequests.Load() == tt.slots }, answerTimeout, time.Millisecond,
 				"a slot was held past the answer's bound: %d held", client.serverRequests.Load())
+			if tt.last != "" {
+				select {
+				case <-lastPosted:
+				case <-time.After(answerTimeout):
+					t.Fatalf("the answer to %s never reached the server: the answers ahead of it were not cut off at their bound", tt.last)
+				}
+			}
 		})
 	}
 }

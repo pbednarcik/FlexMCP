@@ -202,9 +202,14 @@ type StreamableHTTP struct {
 	serverRequests atomic.Int32
 	// readerAnswers queues the answers the stream readers owe the server,
 	// up to maxReaderAnswersQueued, for the one goroutine that sends them
-	// in order; startReaderAnswers makes both on the first answer.
-	readerAnswers      chan func()
+	// in order, sendReaderAnswers, which closes readerAnswersSent as it
+	// ends; startReaderAnswers makes all three on the first answer.
+	readerAnswers      chan *JSONRPCResponse
+	readerAnswersSent  chan struct{}
 	startReaderAnswers sync.Once
+	// answering is the context queued answers are posted on; Close ends it.
+	answering     context.Context
+	stopAnswering context.CancelFunc
 	// answerTimeout bounds the POST of an answer to a server message:
 	// serverAnswerTimeout, shorter in tests.
 	answerTimeout time.Duration
@@ -245,6 +250,7 @@ func NewStreamableHTTP(serverURL string, options ...StreamableHTTPCOption) (*Str
 	}
 	smc.closing, smc.closeTransport = context.WithCancel(context.Background())
 	smc.closed = smc.closing.Done()
+	smc.answering, smc.stopAnswering = context.WithCancel(context.Background())
 	smc.sessionID.Store("") // set initial value to simplify later usage
 
 	for _, opt := range options {
@@ -344,6 +350,8 @@ func (c *StreamableHTTP) Close() error {
 	c.closeOnce.Do(func() {
 		// Cancel all in-flight requests
 		c.closeTransport()
+		// The answers queued before Close go out before the session ends.
+		c.awaitReaderAnswers()
 
 		// The session ID is forgotten whatever the protocol version, which
 		// may have changed since the ID was published.

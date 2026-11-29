@@ -1,11 +1,16 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime/pprof"
+	"strconv"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -236,4 +241,165 @@ func TestStreamableHTTP_TheAnswersReadersOweGoInOrderAndAreBounded(t *testing.T)
 	if err := <-callDone; err != nil {
 		t.Fatalf("the call failed: %v", err)
 	}
+}
+
+// The answers the readers queued before Close are owed, so Close posts them
+// before it ends the session: an answer read just before the call's result
+// reaches the server though the caller closes the transport at once, as it
+// did when the reader posted it before it read on.
+func TestStreamableHTTP_CloseSendsTheAnswersQueuedBeforeIt(t *testing.T) {
+	const rounds = 100
+	var got atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["method"] {
+		case "tools/call":
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"id\":\"x\",\"method\":5}\n\n")
+			fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%v,\"result\":{}}\n\n", body["id"])
+		case nil:
+			got.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	t.Cleanup(server.Close)
+	for range rounds {
+		client, err := NewStreamableHTTP(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.SendRequest(t.Context(), JSONRPCRequest{JSONRPC: "2.0", ID: mcp.NewRequestId(int64(1)), Method: "tools/call"}); err != nil {
+			t.Fatal(err)
+		}
+		closeWithin(t, client, readerHeldTimeout)
+	}
+	if n := got.Load(); n != rounds {
+		t.Errorf("the server got %d of %d answers before Close returned; want every answer queued before Close", n, rounds)
+	}
+}
+
+// labelGoroutines labels the goroutines t's goroutine starts from now on,
+// and those they start, with t's name, so that goroutinesIn counts t's own.
+func labelGoroutines(t *testing.T) {
+	pprof.SetGoroutineLabels(pprof.WithLabels(t.Context(), pprof.Labels("test", t.Name())))
+}
+
+// goroutinesIn counts t's labelled goroutines (labelGoroutines) that are in
+// fn, a StreamableHTTP method, whether it was inlined or not.
+func goroutinesIn(t *testing.T, fn string) int {
+	var profile bytes.Buffer
+	_ = pprof.Lookup("goroutine").WriteTo(&profile, 1)
+	label := fmt.Sprintf("# labels: {%q:%q}", "test", t.Name())
+	frame := "(*StreamableHTTP)." + fn + "+"
+	n := 0
+	for group := range strings.SplitSeq(profile.String(), "\n\n") {
+		if !strings.Contains(group, label) || !strings.Contains(group, frame) {
+			continue
+		}
+		for line := range strings.SplitSeq(group, "\n") {
+			if count, _, ok := strings.Cut(line, " @ "); ok {
+				c, _ := strconv.Atoi(count)
+				n += c
+				break
+			}
+		}
+	}
+	return n
+}
+
+// closeWithin closes client, failing t if Close does not return within d.
+func closeWithin(t *testing.T, client *StreamableHTTP, d time.Duration) {
+	t.Helper()
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = client.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(d):
+		t.Fatalf("Close did not return within %v", d)
+	}
+}
+
+// waitForGoroutines waits until want of t's goroutines are in fn.
+func waitForGoroutines(t *testing.T, fn string, want int, why string) {
+	t.Helper()
+	deadline := time.Now().Add(readerHeldTimeout)
+	for goroutinesIn(t, fn) != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d goroutines are in %s; want %d: %s", goroutinesIn(t, fn), fn, want, why)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// neverTakesAnswers is a server whose tools/call stream carries messages and
+// then stays open, and which never takes an answer: its POST is held until
+// the client gives up on it.
+func neverTakesAnswers(t *testing.T, messages []string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["method"] == "tools/call" {
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, message := range messages {
+				fmt.Fprintf(w, "data: %s\n\n", message)
+			}
+			w.(http.Flusher).Flush()
+		}
+		<-r.Context().Done()
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+// Close ends the answer sender, though the server never takes the answer it
+// is sending: no sender is left behind.
+func TestStreamableHTTP_CloseEndsTheAnswerSender(t *testing.T) {
+	labelGoroutines(t)
+	client, err := NewStreamableHTTP(neverTakesAnswers(t, []string{`{"jsonrpc":"2.0","id":"x","method":5}`}).URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	callDone := callTool(ctx, t, client)
+	waitForGoroutines(t, "sendReaderAnswers", 1, "the answer was never handed to a sender")
+
+	closeWithin(t, client, readerHeldTimeout)
+	waitForGoroutines(t, "sendReaderAnswers", 0, "the sender outlived Close")
+	<-callDone
+}
+
+// Close ends a reader waiting for room in a full queue of answers the server
+// never takes, as it ends the sender: neither is left behind.
+func TestStreamableHTTP_CloseEndsAReaderWaitingForRoom(t *testing.T) {
+	labelGoroutines(t)
+	messages := make([]string, maxReaderAnswersQueued+8)
+	for i := range messages {
+		messages[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":"srv-%d","method":5}`, i)
+	}
+	client, err := NewStreamableHTTP(neverTakesAnswers(t, messages).URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	callDone := callTool(ctx, t, client)
+	waitForGoroutines(t, "answerBesideReader", 1, "no reader waits for room in the queue")
+
+	closeWithin(t, client, readerHeldTimeout)
+	waitForGoroutines(t, "answerBesideReader", 0, "the reader waiting for room outlived Close")
+	waitForGoroutines(t, "sendReaderAnswers", 0, "the sender outlived Close")
+	<-callDone
 }

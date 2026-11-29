@@ -113,6 +113,10 @@ const serverAnswerTimeout = 30 * time.Second
 // the server and have queued for its answer sender (answerBesideReader).
 const maxReaderAnswersQueued = 8
 
+// closeAnswersTimeout bounds Close's wait for the answers queued before it
+// (awaitReaderAnswers): a server takes an answer at once.
+const closeAnswersTimeout = time.Second
+
 // createGETConnectionToServer opens the GET stream and reads it until it
 // ends. opened reports whether the server accepted the stream.
 func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opened bool, err error) {
@@ -172,7 +176,7 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 			fmt.Sprintf("no handler configured for method: %s", request.Method),
 			nil,
 		)
-		c.answerBesideReader(ctx, errorResponse)
+		c.answerBesideReader(errorResponse)
 		return
 	}
 
@@ -185,7 +189,7 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 	if c.serverRequests.Add(1) > maxServerRequestsInFlight {
 		c.serverRequests.Add(-1)
 		c.logger.Error("too many server requests in flight, refusing one", "method", request.Method)
-		c.answerBesideReader(ctx, NewJSONRPCErrorResponse(request.ID, mcp.INTERNAL_ERROR,
+		c.answerBesideReader(NewJSONRPCErrorResponse(request.ID, mcp.INTERNAL_ERROR,
 			"client busy: too many server requests in flight, retry later", nil))
 		return
 	}
@@ -269,51 +273,90 @@ func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResp
 
 // answerBesideReader hands an answer the stream's reader owes the server, one
 // it makes without a handler, to the transport's answer sender, and the
-// reader reads on: sent on the reader, a server slow to take the answer's
-// POST would hold its own stream, and every message behind the answer, for
-// up to answerTimeout. The sender posts the answers one at a time, in the
-// order the readers read them, each for answerTimeout at most. With
-// maxReaderAnswersQueued waiting, a reader waits for room: no answer is
-// dropped, as the earlier revisions require every request to be answered (a
-// ping MUST be), and only a server that leaves its answers untaken slows its
-// streams, by answerTimeout at most per answer. Close abandons the rest.
-func (c *StreamableHTTP) answerBesideReader(ctx context.Context, response *JSONRPCResponse) {
+// reader reads on: a server slow to take the POST would otherwise hold its
+// stream for up to answerTimeout. The sender posts the answers in the order
+// the readers read them, each for answerTimeout at most. With
+// maxReaderAnswersQueued queued, a reader waits for room, watching Close but
+// not its stream's context, as the answer outlives the stream
+// (answerServer): none is dropped, a ping MUST be answered, and the wait is
+// bounded by answerTimeout per answer ahead. Close posts those queued by
+// then (awaitReaderAnswers).
+func (c *StreamableHTTP) answerBesideReader(response *JSONRPCResponse) {
 	c.startReaderAnswers.Do(func() {
-		c.readerAnswers = make(chan func(), maxReaderAnswersQueued)
+		c.readerAnswers = make(chan *JSONRPCResponse, maxReaderAnswersQueued)
+		c.readerAnswersSent = make(chan struct{})
 		go c.sendReaderAnswers()
 	})
 	select {
-	case c.readerAnswers <- func() { c.answerServer(ctx, response) }:
+	case c.readerAnswers <- response:
 	case <-c.closed:
 	}
 }
 
-// sendReaderAnswers sends the queued answers in order until Close.
+// sendReaderAnswers posts the queued answers in the order read. Once Close
+// has begun, it posts those queued by then and ends.
 func (c *StreamableHTTP) sendReaderAnswers() {
+	defer close(c.readerAnswersSent)
 	for {
+		var answer *JSONRPCResponse
 		select {
-		case answer := <-c.readerAnswers:
-			answer()
+		case answer = <-c.readerAnswers:
 		case <-c.closed:
+			select {
+			case answer = <-c.readerAnswers:
+			default:
+				return
+			}
+		}
+		if c.answering.Err() != nil {
+			c.logger.Error("Close's bound has passed, dropping the answers still queued", "dropped", 1+len(c.readerAnswers))
 			return
 		}
+		c.postReaderAnswer(answer)
 	}
 }
 
-// sendResponseToServer sends a response back to the server via HTTP POST
+// postReaderAnswer posts a queued answer for answerTimeout at most, on
+// answering: Close ends it only past its bound (awaitReaderAnswers).
+func (c *StreamableHTTP) postReaderAnswer(response *JSONRPCResponse) {
+	ctx, cancel := context.WithTimeout(c.answering, c.answerTimeout)
+	c.postAnswer(ctx, cancel, response)
+}
+
+// awaitReaderAnswers waits, once Close has begun, while the sender posts the
+// answers queued before it, owed before it, for closeAnswersTimeout at most
+// (answerTimeout if shorter); what is left is dropped, and no sender starts.
+func (c *StreamableHTTP) awaitReaderAnswers() {
+	c.startReaderAnswers.Do(func() {})
+	if c.readerAnswersSent != nil {
+		bound := time.AfterFunc(min(closeAnswersTimeout, c.answerTimeout), c.stopAnswering)
+		<-c.readerAnswersSent
+		bound.Stop()
+	}
+	c.stopAnswering()
+}
+
+// sendResponseToServer sends a response to the server by POST; Close cuts it short.
 func (c *StreamableHTTP) sendResponseToServer(ctx context.Context, response *JSONRPCResponse) {
+	ctx, cancel := c.contextAwareOfClientClose(ctx)
+	c.postAnswer(ctx, cancel, response)
+}
+
+// postAnswer posts response to the server on ctx, and then calls cancel,
+// which ends ctx.
+func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFunc, response *JSONRPCResponse) {
 	if response == nil {
+		cancel()
 		c.logger.Error("cannot send nil response to server")
 		return
 	}
 
 	responseBody, err := json.Marshal(response)
 	if err != nil {
+		cancel()
 		c.logger.Error("failed to marshal response", "err", err)
 		return
 	}
-
-	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
 	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false)
 	if err != nil {
