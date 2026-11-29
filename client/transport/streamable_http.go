@@ -205,6 +205,8 @@ type StreamableHTTP struct {
 	senders       sync.WaitGroup
 	sendersMu     sync.Mutex
 	sendersClosed bool
+	// senderSlots holds a slot per running sender, up to maxAnswerSenders.
+	senderSlots chan struct{}
 	// answering is the context queued answers are posted on; Close ends it.
 	answering     context.Context
 	stopAnswering context.CancelFunc
@@ -244,6 +246,7 @@ func NewStreamableHTTP(serverURL string, options ...StreamableHTTPCOption) (*Str
 
 		retryInterval:   retryInterval,
 		answerTimeout:   serverAnswerTimeout,
+		senderSlots:     make(chan struct{}, maxAnswerSenders),
 		maxMessageBytes: DefaultMaxMessageBytes,
 	}
 	smc.closing, smc.closeTransport = context.WithCancel(context.Background())

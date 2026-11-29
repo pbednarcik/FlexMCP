@@ -524,3 +524,85 @@ func TestStreamableHTTP_AStreamsAnswerSenderEndsWithIt(t *testing.T) {
 	}
 	waitForGoroutines(t, "sendReaderAnswers", 0, "the sender of a stream that has ended outlived it")
 }
+
+// A server that ends its streams with answers still owed, and takes none,
+// costs the transport no more than maxAnswerSenders senders, each holding
+// one POST, however often a stream ends: the listener's next stream, whose
+// first answer finds the bound reached, waits for a sender to end rather
+// than drop the answer, as a ping MUST be answered, and goes on once one has.
+func TestStreamableHTTP_TheAnswerSendersAreBounded(t *testing.T) {
+	labelGoroutines(t)
+	var gets, held atomic.Int32
+	take := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodDelete:
+			return
+		case http.MethodGet:
+			n := gets.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":\"p-%d\",\"method\":\"ping\"}\n\n", n)
+			return // the stream ends with its ping's answer owed
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["method"] {
+		case nil:
+			held.Add(1)
+			select {
+			case <-take:
+			case <-r.Context().Done():
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+		case string(mcp.MethodInitialize):
+			w.Header().Set(HeaderKeySessionID, "s1")
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%v,"result":{"protocolVersion":%q,"capabilities":{},"serverInfo":{"name":"s","version":"1"}}}`,
+				body["id"], mcp.ProtocolVersion20251125)
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewStreamableHTTP(server.URL, WithContinuousListening())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.retryInterval = 5 * time.Millisecond
+	t.Cleanup(func() { _ = client.Close() })
+	if err := client.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	initializeOn(t, client)
+
+	deadline := time.Now().Add(readerHeldTimeout)
+	for framesIn(t, "answerBesideReader+") != 1 && held.Load() <= maxAnswerSenders {
+		if time.Now().After(deadline) {
+			t.Fatalf("after %d streams no stream waited for a sender, and %d answers are held", gets.Load(), held.Load())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	streams := gets.Load()
+	time.Sleep(20 * client.retryInterval) // a listener not waiting reconnects meanwhile
+	if n := held.Load(); n > maxAnswerSenders {
+		t.Fatalf("the server holds %d answers' POSTs; want at most %d, one per sender", n, maxAnswerSenders)
+	}
+	if n := framesIn(t, "sendReaderAnswers+"); n > maxAnswerSenders {
+		t.Fatalf("%d answer senders are alive; want at most %d", n, maxAnswerSenders)
+	}
+	if n := gets.Load(); n != streams {
+		t.Fatalf("the listener opened %d streams while one waited for a sender; want none", n-streams)
+	}
+
+	// Once the server takes the answers, the senders end, and the stream that
+	// waited gets one: the listener reads on and opens the next stream.
+	close(take)
+	deadline = time.Now().Add(readerHeldTimeout)
+	for gets.Load() == streams {
+		if time.Now().After(deadline) {
+			t.Fatal("the stream that waited for a sender never got one once the others ended")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}

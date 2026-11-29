@@ -113,6 +113,11 @@ const serverAnswerTimeout = 30 * time.Second
 // and has queued for the stream's answer sender (answerBesideReader).
 const maxReaderAnswersQueued = 8
 
+// maxAnswerSenders bounds the answer senders a transport runs at once: a
+// sender outlives its stream while it posts what the stream left queued, so a
+// server that ends streams and takes no answer would cost one more per stream.
+const maxAnswerSenders = 8
+
 // closeAnswersTimeout bounds Close's wait for the answers queued before it
 // (awaitReaderAnswers): a server takes an answer at once.
 const closeAnswersTimeout = time.Second
@@ -305,12 +310,19 @@ func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResp
 // stream's. With maxReaderAnswersQueued queued, the reader waits for room,
 // watching Close but not its stream's context, as the answer outlives the
 // stream (answerServer): none is dropped, a ping MUST be answered, and the
-// wait is bounded by answerTimeout per answer ahead. Close posts those
-// queued by then (awaitReaderAnswers).
+// wait is bounded by answerTimeout per answer ahead. A stream's first answer
+// waits in the same way, for one of maxAnswerSenders to end, once that many
+// are running. Close posts those queued by then (awaitReaderAnswers).
 func (c *StreamableHTTP) answerBesideReader(stream *serverStream, response *JSONRPCResponse) {
 	if stream.answers == nil {
+		select {
+		case c.senderSlots <- struct{}{}:
+		case <-c.closed:
+			return
+		}
 		answers := make(chan *JSONRPCResponse, maxReaderAnswersQueued)
 		if !c.startAnswerSender(answers, stream.session) {
+			<-c.senderSlots
 			return
 		}
 		stream.answers = answers
@@ -322,7 +334,8 @@ func (c *StreamableHTTP) answerBesideReader(stream *serverStream, response *JSON
 }
 
 // startAnswerSender starts the sender of a stream's answers, owed under
-// session, unless Close waits for the senders already (awaitReaderAnswers).
+// session, in a slot of senderSlots the caller holds, unless Close waits for
+// the senders already (awaitReaderAnswers).
 func (c *StreamableHTTP) startAnswerSender(answers <-chan *JSONRPCResponse, session string) bool {
 	c.sendersMu.Lock()
 	defer c.sendersMu.Unlock()
@@ -338,6 +351,7 @@ func (c *StreamableHTTP) startAnswerSender(answers <-chan *JSONRPCResponse, sess
 // until the stream ends (endStream); once Close has begun, those queued then.
 func (c *StreamableHTTP) sendReaderAnswers(answers <-chan *JSONRPCResponse, session string) {
 	defer c.senders.Done()
+	defer func() { <-c.senderSlots }()
 	for {
 		var answer *JSONRPCResponse
 		ok := true
