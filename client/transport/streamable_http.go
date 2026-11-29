@@ -624,6 +624,7 @@ func (c *StreamableHTTP) sendRequest(
 	ctx context.Context,
 	request JSONRPCRequest,
 ) (*JSONRPCResponse, error) {
+	// Marshal request
 	requestBody, err := json.Marshal(request)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
@@ -812,6 +813,7 @@ func (c *StreamableHTTP) sendHTTP(
 		req.Header.Set(k, v)
 	}
 
+	// Set custom Host header if provided
 	if c.host != "" {
 		req.Host = c.host
 	}
@@ -824,6 +826,7 @@ func (c *StreamableHTTP) sendHTTP(
 		}
 		authHeader, err := c.oauthHandler.authorizationHeader(ctx, c.oauthRecipient)
 		if err != nil {
+			// If we get an authorization error, return a specific error that can be handled by the client
 			if errors.Is(err, ErrOAuthAuthorizationRequired) {
 				return nil, "", &OAuthAuthorizationRequiredError{
 					Handler: c.oauthHandler,
@@ -932,11 +935,13 @@ func (c *StreamableHTTP) SendNotification(ctx context.Context, notification mcp.
 // sendNotification is SendNotification once the transport is known to be
 // open.
 func (c *StreamableHTTP) sendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
+	// Marshal request
 	requestBody, err := json.Marshal(notification)
 	if err != nil {
 		return fmt.Errorf("failed to marshal notification: %w", err)
 	}
 
+	// Create HTTP request
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
 	resp, _, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, false, nil, nil)
