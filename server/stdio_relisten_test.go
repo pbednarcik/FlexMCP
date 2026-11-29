@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 )
@@ -149,8 +148,8 @@ func TestStdioServer_ASecondListenWhileOneRunsIsRefused(t *testing.T) {
 	secondIn, secondOut, secondDone := listenAgain(t, t.Context(), s)
 	select {
 	case err := <-secondDone:
-		if err == nil || !strings.Contains(err.Error(), "already listening") {
-			t.Fatalf("the second Listen returned %v, want it refused", err)
+		if !errors.Is(err, ErrStdioServerListening) {
+			t.Fatalf("the second Listen returned %v, want ErrStdioServerListening", err)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the second Listen did not return while the first ran")
