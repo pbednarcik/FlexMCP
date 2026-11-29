@@ -12,10 +12,10 @@ import (
 	"github.com/pbednarcik/flexmcp/mcp"
 )
 
-func (c *StreamableHTTP) listenForever(ctx context.Context) {
+func (c *StreamableHTTP) listenForever(ctx context.Context, adopted string) {
 	c.logger.Info("listening to server forever")
-	// openedOn is the last session the stream opened on.
-	openedOn := ""
+	// openedOn is the last session the stream opened on, or the adopted one.
+	openedOn := adopted
 	for {
 		// No per-connection timeout - persistent SSE connections are meant to
 		// stay open indefinitely:
@@ -51,11 +51,11 @@ func (c *StreamableHTTP) listenForever(ctx context.Context) {
 		}
 		if errors.Is(err, ErrSessionTerminated) {
 			// The server answered 404, or the session ended before the GET went
-			// out. If the stream worked on the session, the server has forgotten
-			// it (restarted, or the session expired): listen again once the
-			// caller starts a new session. If the stream never opened on it, and
-			// the session is still current, the server doesn't offer the stream
-			// (it should answer 405), so stop.
+			// out. If the stream worked on the session, or it was adopted, the
+			// server has forgotten it (restarted, or the session expired): listen
+			// again once the caller starts a new session. If the stream never
+			// opened on a session of this transport's that is still current, the
+			// server doesn't offer the stream (it should answer 405), so stop.
 			if session == openedOn {
 				c.endSession(session)
 			}

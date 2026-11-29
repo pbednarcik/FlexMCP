@@ -371,6 +371,30 @@ func TestStreamableHTTP_ListenerOpensOnAnAdoptedSession(t *testing.T) {
 	assert.Equal(t, "adopted", server.waitForStream(t))
 }
 
+// A session adopted with WithSession is often one the server has since
+// forgotten, the usual reason to resume one, and the GET stream is answered
+// 404 on it, as on any session the server has ended: the listener waits for
+// the caller's next initialize and listens on the new session.
+func TestStreamableHTTP_ListenerFollowsANewSessionAfterAForgottenAdoptedOne(t *testing.T) {
+	server := newForgetfulServer()
+	logs := &recordingHandler{}
+	httpServer := httptest.NewServer(server)
+	t.Cleanup(httpServer.Close)
+	trans, err := NewStreamableHTTP(httpServer.URL, WithSession("forgotten"), WithContinuousListening(), WithLogger(slog.New(logs)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = trans.Close() })
+	require.NoError(t, trans.Start(t.Context()))
+	// The listener decides once the 404 is in, while the adopted session is
+	// still the current one.
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(logs.logged(), func(m string) bool { return strings.Contains(m, "session terminated") })
+	}, 5*time.Second, time.Millisecond, "the GET on the adopted session got no 404; the server got %v", server.entries())
+
+	initializeOn(t, trans)
+	assert.Equal(t, "s1", server.waitForStream(t), "the listener never opened on the new session")
+	assert.Equal(t, 1, server.count("GET forgotten"), "the server got %v", server.entries())
+}
+
 // A server may accept a GET for a session it doesn't know, as mcp-go's does,
 // so after a restart the stream reconnects on the forgotten session. When
 // the caller re-initializes, the stream moves to the new session.

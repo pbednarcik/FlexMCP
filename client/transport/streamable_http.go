@@ -299,7 +299,8 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 
 	// A session adopted with WithSession is not initialized again, so no
 	// initialize opens the gate the listener waits on: it opens here.
-	if sessionID, _ := c.sessionID.Load().(string); sessionID != "" {
+	adopted, _ := c.sessionID.Load().(string)
+	if adopted != "" {
 		c.initializedOnce.Do(func() { close(c.initialized) })
 	}
 
@@ -321,7 +322,7 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 				}
 				ctx, cancel := c.contextAwareOfClientClose(ctx)
 				defer cancel()
-				c.listenForever(ctx)
+				c.listenForever(ctx, adopted)
 			case <-c.closed:
 				return
 			case <-ctx.Done():
