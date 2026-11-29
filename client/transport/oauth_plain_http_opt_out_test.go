@@ -251,3 +251,38 @@ func TestGetAuthorizationHeaderRefusesAPlainHTTPBaseURL(t *testing.T) {
 		})
 	}
 }
+
+// GetAuthorizationHeader hands out a token only for the binding it read and
+// checked. A handler bound to no URL, bound to one while its token is read,
+// answers ErrOAuthAuthorizationRequired, as a bound handler moved to another
+// URL does: the token is checked, in one snapshot, against the binding the
+// plain-http check was made for, so none goes out for a binding that was not
+// checked, over plain http or not.
+func TestGetAuthorizationHeaderRefusesAHandlerBoundWhileItRuns(t *testing.T) {
+	for name, base := range map[string]string{"plain http": "http://mcp.corp.example/mcp", "https": "https://mcp.example/mcp"} {
+		t.Run(name, func(t *testing.T) {
+			cfg := storedToken(t, base)
+			store := &gatedReadStore{TokenStore: cfg.TokenStore, gate: 1, entered: make(chan struct{}), release: make(chan struct{})}
+			cfg.TokenStore = store
+			handler := NewOAuthHandler(cfg)
+
+			type answer struct {
+				header string
+				err    error
+			}
+			done := make(chan answer, 1)
+			go func() {
+				header, err := handler.GetAuthorizationHeader(t.Context())
+				done <- answer{header, err}
+			}()
+			<-store.entered
+			handler.SetBaseURL(base)
+			close(store.release)
+			got := <-done
+
+			if got.header != "" || !errors.Is(got.err, ErrOAuthAuthorizationRequired) {
+				t.Fatalf("GetAuthorizationHeader = %q, %v; want ErrOAuthAuthorizationRequired and no header", got.header, got.err)
+			}
+		})
+	}
+}

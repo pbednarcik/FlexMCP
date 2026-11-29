@@ -15,20 +15,23 @@ import (
 // identifier would (resourceBindsToURL). A token saved without the record,
 // as one an application stored itself, is accepted as before.
 func (h *OAuthHandler) tokenIsForThisServer(token *Token) bool {
-	return h.tokenIsFor(token, "")
+	h.metadataMu.RLock()
+	base := h.baseURL
+	h.metadataMu.RUnlock()
+	return h.tokenIsFor(token, base)
 }
 
 // tokenIsFor reports whether token may be sent to recipient, the base URL a
-// transport sends its requests to: only while the handler targets that URL,
-// read in the same snapshot as the target the token is checked against, and
-// then as tokenIsForThisServer says. An empty recipient is the handler's own
-// target.
+// request goes to, empty for a handler bound to no URL: only while the
+// handler targets that URL, read in the same snapshot as the target the token
+// is checked against, and then as tokenIsForThisServer says. A recipient read
+// before a change of base URL gets no token, whatever it was checked for.
 func (h *OAuthHandler) tokenIsFor(token *Token, recipient string) bool {
 	h.metadataMu.RLock()
 	resource, base := h.resourceURL, h.baseURL
 	issuer := h.knownIssuer
 	h.metadataMu.RUnlock()
-	if recipient != "" && recipient != base {
+	if recipient != base {
 		return false
 	}
 	// A token from another authorization server than the one discovery
@@ -48,7 +51,13 @@ func (h *OAuthHandler) tokenIsFor(token *Token, recipient string) bool {
 // GetAuthorizationHeader returns the Authorization header value for a request
 // to the URL the handler is bound to (SetBaseURL). Over plain http to a host
 // that is not loopback it returns ErrInsecureResource, unless AllowPlainHTTP
-// is set; a handler bound to no URL is not checked.
+// is set; a handler bound to no URL is not checked. A handler bound to
+// another URL while the call runs returns ErrOAuthAuthorizationRequired.
+// A refresh already running when the handler is bound elsewhere still
+// spends the stored refresh token, but the token it gets is not saved, since
+// the move reset discovery. The store keeps the spent refresh token, so with
+// a server that rotates refresh tokens the next call needs a new
+// authorization.
 //
 // If the stored token has expired, it refreshes it, or waits for a refresh
 // another caller already started, and returns ctx's error if ctx ends first.
