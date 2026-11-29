@@ -164,8 +164,7 @@ func TestStreamableHTTP_ACutSparesAnAnswerWhoseResponseHasBegun(t *testing.T) {
 		}))
 		t.Cleanup(server.Close)
 		logs := &recordingHandler{}
-		hc := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 2*maxLingeringSenders + 4}}
-		t.Cleanup(hc.CloseIdleConnections)
+		hc := portSparingClient(t, 2*maxLingeringSenders+4)
 		informedOf(hc, func(id string) {
 			if id == "m-"+last {
 				close(answerBegun)
@@ -246,8 +245,7 @@ func TestStreamableHTTP_AnswersWhoseResponsesBeganHoldNoMoreThanTheBounds(t *tes
 	}))
 	t.Cleanup(server.Close)
 	logs := &recordingHandler{}
-	hc := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 2*calls + 4}}
-	t.Cleanup(hc.CloseIdleConnections)
+	hc := portSparingClient(t, 2*calls+4)
 	informedOf(hc, func(id string) {
 		if ch, ok := begun[strings.TrimPrefix(id, "m-")]; ok {
 			close(ch)

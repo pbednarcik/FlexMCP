@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime/pprof"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,6 +27,38 @@ import (
 // readerHeldTimeout bounds the wait for a stream to read on; it is only
 // reached when the stream's reader is held.
 const readerHeldTimeout = 5 * time.Second
+
+// portSparingClient is the HTTP client of a test that holds up to conns
+// connections to one host at once. It keeps them idle for reuse, where the
+// default transport keeps two and closes the rest into TIME_WAIT, and its
+// dials wait out a host with no ephemeral port free (dialSparingPorts), so a
+// refused dial is not taken for a hole the transport left. Its idle
+// connections are closed when t ends.
+func portSparingClient(t *testing.T, conns int) *http.Client {
+	hc := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: conns, DialContext: dialSparingPorts}}
+	t.Cleanup(hc.CloseIdleConnections)
+	return hc
+}
+
+// dialSparingPorts dials, and retries a dial the host refuses for want of an
+// ephemeral port (EADDRNOTAVAIL; WSAEADDRNOTAVAIL on Windows) every 20 ms,
+// for readerHeldTimeout at most.
+func dialSparingPorts(ctx context.Context, network, addr string) (net.Conn, error) {
+	var d net.Dialer
+	deadline := time.Now().Add(readerHeldTimeout)
+	for {
+		conn, err := d.DialContext(ctx, network, addr)
+		exhausted := errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.Errno(10049))
+		if !exhausted || time.Now().After(deadline) {
+			return conn, err
+		}
+		select {
+		case <-time.After(20 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, err
+		}
+	}
+}
 
 // heldAnswersServer is a Streamable HTTP server of the earlier revisions that
 // answers a tools/call with a stream: each of messages, then a notification,
@@ -268,8 +303,9 @@ func TestStreamableHTTP_CloseSendsTheAnswersQueuedBeforeIt(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
+	hc := portSparingClient(t, 8)
 	for range rounds {
-		client, err := NewStreamableHTTP(server.URL)
+		client, err := NewStreamableHTTP(server.URL, WithHTTPBasicClient(hc))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -530,7 +566,8 @@ func TestStreamableHTTP_WhatCloseSendsIsAPrefixOfWhatWasRead(t *testing.T) {
 				w.WriteHeader(http.StatusAccepted)
 			}
 		}))
-		client, err := NewStreamableHTTP(server.URL)
+		hc := portSparingClient(t, 2*calls+4)
+		client, err := NewStreamableHTTP(server.URL, WithHTTPBasicClient(hc))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -547,6 +584,7 @@ func TestStreamableHTTP_WhatCloseSendsIsAPrefixOfWhatWasRead(t *testing.T) {
 		closeWithin(t, client, readerHeldTimeout)
 		wg.Wait()
 		server.Close()
+		hc.CloseIdleConnections()
 		for call, seq := range got {
 			for i, n := range seq {
 				if n != i {
@@ -799,7 +837,8 @@ func TestStreamableHTTP_TheAnswerSendersAreBounded(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	logs := &recordingHandler{}
-	client, err := NewStreamableHTTP(server.URL, WithContinuousListening(), WithLogger(slog.New(logs)))
+	client, err := NewStreamableHTTP(server.URL, WithHTTPBasicClient(portSparingClient(t, maxLingeringSenders+8)),
+		WithContinuousListening(), WithLogger(slog.New(logs)))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -109,7 +109,7 @@ func TestStreamableHTTP_ACallWaitsForNoOtherLiveStreamsSender(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	client, err := NewStreamableHTTP(server.URL)
+	client, err := NewStreamableHTTP(server.URL, WithHTTPBasicClient(portSparingClient(t, 2*live+4)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -157,7 +157,8 @@ func TestStreamableHTTP_ACallIsNotHeldByTheAnswersOfEndedStreams(t *testing.T) {
 				func(id string) bool { return id != last || row.result },
 				func(string) bool { return false })
 			logs := &recordingHandler{}
-			client, err := NewStreamableHTTP(server.URL, WithLogger(slog.New(logs)))
+			client, err := NewStreamableHTTP(server.URL, WithHTTPBasicClient(portSparingClient(t, 2*maxLingeringSenders+4)),
+				WithLogger(slog.New(logs)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -201,7 +202,7 @@ func TestStreamableHTTP_CallsThatGiveUpLeaveNoMoreSendersThanTheBound(t *testing
 	var held atomic.Int32
 	server := heldAnswerPOSTs(t, &held, func(string) bool { return false }, func(string) bool { return true })
 	logs := &recordingHandler{}
-	client, err := NewStreamableHTTP(server.URL, WithLogger(slog.New(logs)))
+	client, err := NewStreamableHTTP(server.URL, WithHTTPBasicClient(portSparingClient(t, 2*calls+4)), WithLogger(slog.New(logs)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -258,10 +259,8 @@ func TestStreamableHTTP_CallsThatGiveUpOnAFullQueueLeaveNoMoreSendersThanTheBoun
 		}
 	}))
 	t.Cleanup(server.Close)
-	hc := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 2 * calls}}
-	t.Cleanup(hc.CloseIdleConnections)
 	logs := &recordingHandler{}
-	client, err := NewStreamableHTTP(server.URL, WithHTTPBasicClient(hc), WithLogger(slog.New(logs)))
+	client, err := NewStreamableHTTP(server.URL, WithHTTPBasicClient(portSparingClient(t, 2*calls+4)), WithLogger(slog.New(logs)))
 	if err != nil {
 		t.Fatal(err)
 	}

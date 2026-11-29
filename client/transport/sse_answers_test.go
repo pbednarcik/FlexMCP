@@ -206,8 +206,9 @@ func TestSSE_CloseSendsTheAnswersQueuedBeforeIt(t *testing.T) {
 	const rounds = 50
 	server := &answeringSSEServer{before: pings(1)}
 	httpServer := newAnsweringSSEServer(t, server)
+	hc := portSparingClient(t, 8)
 	for range rounds {
-		client, err := NewSSE(httpServer.URL + "/sse")
+		client, err := NewSSE(httpServer.URL+"/sse", WithHTTPClient(hc))
 		if err != nil {
 			t.Fatal(err)
 		}
