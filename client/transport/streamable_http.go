@@ -401,12 +401,14 @@ func (c *StreamableHTTP) deleteSession(sessionID string) {
 		return
 	}
 	req.Header.Set(HeaderKeySessionID, sessionID)
+	// Set protocol version header if negotiated
 	if v := c.protocolVersion.Load(); v != nil {
 		if version, ok := v.(string); ok && version != "" {
 			req.Header.Set(HeaderKeyProtocolVersion, version)
 		}
 	}
 
+	// Set custom Host header if provided
 	if c.host != "" {
 		req.Host = c.host
 	}
