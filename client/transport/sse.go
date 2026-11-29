@@ -87,6 +87,8 @@ type SSE struct {
 	// testHookAwaitResponse, nil outside tests, runs when a request is
 	// posted and before its response is waited for.
 	testHookAwaitResponse func()
+	// testHookAnswerChecked, nil outside tests, runs after an answer's check.
+	testHookAnswerChecked func()
 
 	endpointTimeout time.Duration
 	responseTimeout time.Duration

@@ -311,6 +311,44 @@ func TestSSE_AnAnswerOwedOnAReplacedStreamIsDropped(t *testing.T) {
 	}
 }
 
+// An answer owed on one attempt's stream goes to that attempt's endpoint even
+// when a later Start publishes its own between the answer's check and its
+// POST: the check and the endpoint are read together, as an attempt
+// publishes its endpoint, so the answer never reaches a stream where the
+// server numbers its requests afresh.
+func TestSSE_AnAnswerGoesToTheEndpointOfItsOwnAttempt(t *testing.T) {
+	paths := make(chan string, 4)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths <- r.URL.Path
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewSSE(server.URL + "/sse")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	client.attempt.Store(1)
+	client.handleSSEEvent("endpoint", []byte("/message1"), make(chan struct{}), &sync.Once{}, 1)
+	var once sync.Once
+	client.testHookAnswerChecked = func() {
+		once.Do(func() {
+			client.attempt.Store(2)
+			client.handleSSEEvent("endpoint", []byte("/message2"), make(chan struct{}), &sync.Once{}, 2)
+		})
+	}
+
+	client.answer(1, NewJSONRPCResultResponse(mcp.NewRequestId("owed-on-1"), json.RawMessage(`{}`)))
+	select {
+	case path := <-paths:
+		if path != "/message1" {
+			t.Fatalf("the answer owed on attempt 1 went to %s, the endpoint of attempt 2", path)
+		}
+	case <-time.After(readerHeldTimeout):
+		t.Fatal("the answer never reached the server")
+	}
+}
+
 // Close ends the answer sender and a reader waiting for room in a full queue
 // of answers the server never takes: neither is left behind, and each drops
 // what it holds with a log line.

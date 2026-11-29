@@ -413,9 +413,18 @@ func (c *SSE) postAnswer(answer sseAnswer) {
 			c.logger.Error("panic posting an answer to the server", "panic", r)
 		}
 	}()
-	if c.attempt.Load() != answer.attempt {
+	// The attempt and its endpoint are read under one hold of mu, under which
+	// a later attempt publishes its endpoint only once it is current.
+	c.mu.RLock()
+	current := c.attempt.Load() == answer.attempt
+	endpoint, target, stream := c.endpoint, c.endpointURL, c.stream
+	c.mu.RUnlock()
+	if !current {
 		c.logger.Error("Dropping an answer owed on a stream that has been replaced", "id", answer.response.ID.String())
 		return
+	}
+	if c.testHookAnswerChecked != nil {
+		c.testHookAnswerChecked()
 	}
 	body, err := json.Marshal(answer.response)
 	if err != nil {
@@ -426,9 +435,6 @@ func (c *SSE) postAnswer(answer sseAnswer) {
 	defer cancel()
 	err = c.streamEndError()
 	if err == nil {
-		c.mu.RLock()
-		endpoint, target, stream := c.endpoint, c.endpointURL, c.stream
-		c.mu.RUnlock()
 		err = c.postTo(ctx, endpoint, target, stream, body, "response")
 	}
 	if err != nil {
