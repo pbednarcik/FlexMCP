@@ -123,7 +123,7 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 	// The connection gets a context of its own, ended before the body is
 	// closed to prevent HTTP/2 drain hangs, as in SendRequest.
 	ctx, cancel := context.WithCancel(ctx)
-	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, false, nil)
+	resp, session, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, false, nil)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return false, fmt.Errorf("failed to send request: %w", err)
@@ -153,7 +153,7 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 	// currently, there is no convenient way to handle this response.
 	// So we ignore the response here. It's not a bug, but may be not compatible with other SDKs.
 	release = releaseUnread
-	_, err = c.handleSSEResponse(ctx, resp.Body, nil)
+	_, err = c.handleSSEResponse(ctx, resp.Body, nil, session)
 	if err != nil {
 		return true, fmt.Errorf("failed to handle SSE response: %w", err)
 	}
@@ -162,9 +162,9 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 }
 
 // serverStream is what a stream's reader keeps: the session its messages
-// are owed under, current when it opened, and the answers it owes itself. A
-// server numbers its requests per session, so an answer under another
-// would answer some other request.
+// are owed under, the one its request went out under, and the answers it
+// owes itself. A server numbers its requests per session, so an answer under
+// another would answer some other request.
 type serverStream struct {
 	session string
 	// answers queues up to maxReaderAnswersQueued answers for the stream's
@@ -172,7 +172,7 @@ type serverStream struct {
 	answers chan *JSONRPCResponse
 }
 
-// openStream is a stream opened now, under the current session.
+// openStream is a stream owed under the current session.
 func (c *StreamableHTTP) openStream() serverStream {
 	session, _ := c.sessionID.Load().(string)
 	return serverStream{session: session}
@@ -409,8 +409,8 @@ func (c *StreamableHTTP) sendAnswer(ctx context.Context, response *JSONRPCRespon
 	c.postAnswer(ctx, cancel, response, session)
 }
 
-// errAnswerSessionEnded refuses an answer whose session has ended.
-var errAnswerSessionEnded = errors.New("the session the answer is owed under has ended")
+// errSessionNotCurrent refuses an answer or a resume owed under another session.
+var errSessionNotCurrent = errors.New("the session the message is owed under is no longer current")
 
 // postAnswer posts response, owed under session, on ctx, then calls cancel;
 // once session is no longer current, it drops the answer with a log line.
@@ -428,8 +428,8 @@ func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFu
 		return
 	}
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false, &session)
-	if errors.Is(err, errAnswerSessionEnded) {
+	resp, _, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false, &session)
+	if errors.Is(err, errSessionNotCurrent) {
 		cancel()
 		c.logger.Error("dropping an answer owed under a session that has ended", "id", response.ID.String())
 		return

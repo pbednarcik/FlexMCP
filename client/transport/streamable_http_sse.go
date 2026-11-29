@@ -20,8 +20,9 @@ import (
 // It returns the final result for the request once received, or an error.
 // want is the id of the request the stream answers; the response to it, or
 // an error with a null id, ends the stream. A nil want is a listening stream,
-// which returns no response.
-func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCloser, want *mcp.RequestId) (*JSONRPCResponse, error) {
+// which returns no response. session is the one the stream's request went
+// out under: its messages are owed under it, and its events numbered in it.
+func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCloser, want *mcp.RequestId, session string) (*JSONRPCResponse, error) {
 	ignoreResponse := want == nil
 	// Create a channel for this specific request
 	responseChan := make(chan *JSONRPCResponse, 1)
@@ -32,7 +33,6 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 	// end is why the stream ended without the response; one variable, so
 	// that the reader's closure keeps one.
 	var end sseStreamEnd
-	opened := c.openStream()
 
 	// Start a goroutine to process the SSE stream
 	go func() {
@@ -44,9 +44,9 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 		// Ensure this goroutine respects the context
 		defer close(responseChan)
 
-		var cursor sseCursor
+		cursor := sseCursor{session: session}
 		delivered := false
-		stream := opened
+		stream := serverStream{session: session}
 		defer stream.endStream()
 		handle := func(event string, data []byte) {
 			// data is the reader's buffer, valid until handle returns: every
@@ -189,7 +189,8 @@ var (
 // resumeSSE waits the reconnection time the server asked for, reopens the
 // stream with a GET carrying Last-Event-ID, the 2025-11-25 way of resuming a
 // stream the server ended before the response, and reads it. It reports
-// whether the server ended this stream too.
+// whether the server ended this stream too. The GET goes only under the
+// cursor's session, the one the event id is numbered in, else it fails.
 func (c *StreamableHTTP) resumeSSE(ctx context.Context, cursor *sseCursor, handler func(event string, data []byte)) (bool, error) {
 	delay := defaultSSEReconnectDelay
 	if cursor.hasRetry {
@@ -209,7 +210,7 @@ func (c *StreamableHTTP) resumeSSE(ctx context.Context, cursor *sseCursor, handl
 	ctx, cancel := context.WithCancel(ctx)
 	header := make(http.Header)
 	header.Set("Last-Event-ID", cursor.lastEventID)
-	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", header, false, nil)
+	resp, _, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", header, false, &cursor.session)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return false, err
@@ -238,11 +239,13 @@ func (c *StreamableHTTP) readSSE(ctx context.Context, reader io.ReadCloser, hand
 }
 
 // sseCursor holds what a client needs to resume an SSE stream (SEP-1699):
-// the ID of the last event dispatched and the reconnection time the server
-// asked for with the retry field, if any. err is why the stream last broke
-// off, if it did: a read error, or ErrMessageTooLarge.
+// the ID of the last event dispatched, the session it is numbered in, and
+// the reconnection time the server asked for with the retry field, if any.
+// err is why the stream last broke off, if it did: a read error, or
+// ErrMessageTooLarge.
 type sseCursor struct {
 	lastEventID string
+	session     string
 	retry       time.Duration
 	hasRetry    bool
 	err         error

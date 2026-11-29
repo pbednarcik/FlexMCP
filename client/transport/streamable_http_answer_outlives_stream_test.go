@@ -132,7 +132,7 @@ func streamOf(messages ...string) func(ctx context.Context, t *testing.T, client
 		for _, message := range messages {
 			fmt.Fprintf(&stream, "data: %s\n\n", message)
 		}
-		_, _ = client.handleSSEResponse(ctx, io.NopCloser(strings.NewReader(stream.String())), nil)
+		_, _ = client.handleSSEResponse(ctx, io.NopCloser(strings.NewReader(stream.String())), nil, client.GetSessionId())
 	}
 }
 

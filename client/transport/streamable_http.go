@@ -613,7 +613,7 @@ func (c *StreamableHTTP) sendRequest(
 
 	// After the session has ended, only the requests that start a new
 	// connection go out.
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, c.startsConnection(request), nil)
+	resp, sent, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, c.startsConnection(request), nil)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return nil, fmt.Errorf("failed to send request: %w", err)
@@ -711,7 +711,12 @@ func (c *StreamableHTTP) sendRequest(
 	case "text/event-stream":
 		// Server is using SSE for streaming responses
 		release = releaseUnread
-		sseResponse, err := c.handleSSEResponse(ctx, resp.Body, &request.ID)
+		// Owed under the session sent, or the one an initialize brought.
+		owedUnder := sent
+		if sessionID != "" {
+			owedUnder = sessionID
+		}
+		sseResponse, err := c.handleSSEResponse(ctx, resp.Body, &request.ID, owedUnder)
 		if err != nil || sseResponse == nil {
 			return unanswered(err)
 		}
@@ -723,9 +728,10 @@ func (c *StreamableHTTP) sendRequest(
 	}
 }
 
-// sendHTTP sends an HTTP request to the server. Once the session has ended,
-// it refuses to, unless startsSession is set. An answer to a server message
-// goes out only under owedUnder, its session, else errAnswerSessionEnded.
+// sendHTTP sends an HTTP request to the server under the current session,
+// which it returns. Once the session has ended, it refuses to, unless
+// startsSession is set. A message owed under a session goes out only under
+// owedUnder, checked and sent from one read, else errSessionNotCurrent.
 //
 // A 404 that ends the session returns ErrSessionTerminated with the response,
 // its body still open: the caller ends the request's context and then closes
@@ -738,19 +744,19 @@ func (c *StreamableHTTP) sendHTTP(
 	header http.Header,
 	startsSession bool,
 	owedUnder *string,
-) (resp *http.Response, err error) {
+) (resp *http.Response, session string, err error) {
 	sessionID, ended := c.currentSession()
 	if ended && !startsSession {
-		return nil, ErrSessionTerminated
+		return nil, "", ErrSessionTerminated
 	}
 	if owedUnder != nil && *owedUnder != sessionID {
-		return nil, errAnswerSessionEnded
+		return nil, "", errSessionNotCurrent
 	}
 
 	// Create HTTP request
 	req, err := http.NewRequestWithContext(ctx, method, c.target, body)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create request: %w", err)
+		return nil, "", fmt.Errorf("failed to create request: %w", err)
 	}
 
 	// request headers; cloned because the transport headers below must not
@@ -791,20 +797,20 @@ func (c *StreamableHTTP) sendHTTP(
 	// clear, checked before the token is read and maybe refreshed.
 	if c.oauthHandler != nil {
 		if tokenProxiedInClear(c.httpClient, req) {
-			return nil, errTokenProxied(req)
+			return nil, "", errTokenProxied(req)
 		}
 		authHeader, err := c.oauthHandler.authorizationHeader(ctx, c.oauthRecipient)
 		if err != nil {
 			// If we get an authorization error, return a specific error that can be handled by the client
 			if errors.Is(err, ErrOAuthAuthorizationRequired) {
-				return nil, &OAuthAuthorizationRequiredError{
+				return nil, "", &OAuthAuthorizationRequiredError{
 					Handler: c.oauthHandler,
 					AuthorizationRequiredError: AuthorizationRequiredError{
 						ResourceMetadataURL: "", // No response available in this code path
 					},
 				}
 			}
-			return nil, fmt.Errorf("failed to get authorization header: %w", err)
+			return nil, "", fmt.Errorf("failed to get authorization header: %w", err)
 		}
 		req.Header.Set("Authorization", authHeader)
 	}
@@ -818,7 +824,7 @@ func (c *StreamableHTTP) sendHTTP(
 	// Send request
 	resp, err = c.httpClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("failed to send request: %w", err)
+		return nil, "", fmt.Errorf("failed to send request: %w", err)
 	}
 
 	// Before protocol version 2026-07-28 a 404 means the server no longer
@@ -834,12 +840,12 @@ func (c *StreamableHTTP) sendHTTP(
 		// A 404 to initialize is answered by its body, which the caller
 		// reads: a JSON-RPC error, or the sign of a legacy HTTP+SSE server.
 		if startsSession {
-			return resp, nil
+			return resp, sessionID, nil
 		}
-		return resp, ErrSessionTerminated
+		return resp, sessionID, ErrSessionTerminated
 	}
 
-	return resp, nil
+	return resp, sessionID, nil
 }
 
 // maxDrainBytes and maxDrainTime bound releaseResponse's read of a body left
@@ -910,7 +916,7 @@ func (c *StreamableHTTP) sendNotification(ctx context.Context, notification mcp.
 	// Create HTTP request
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, false, nil)
+	resp, _, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, false, nil)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return fmt.Errorf("failed to send request: %w", err)
