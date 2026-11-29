@@ -210,7 +210,7 @@ func (c *StreamableHTTP) resumeSSE(ctx context.Context, cursor *sseCursor, handl
 	ctx, cancel := context.WithCancel(ctx)
 	header := make(http.Header)
 	header.Set("Last-Event-ID", cursor.lastEventID)
-	resp, _, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", header, false, &cursor.session)
+	resp, _, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", header, false, &cursor.session, nil)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return false, err

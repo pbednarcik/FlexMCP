@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -635,7 +636,7 @@ func (c *StreamableHTTP) sendRequest(
 
 	// After the session has ended, only the requests that start a new
 	// connection go out.
-	resp, sent, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, c.startsConnection(request), nil)
+	resp, sent, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, c.startsConnection(request), nil, nil)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return nil, fmt.Errorf("failed to send request: %w", err)
@@ -757,7 +758,9 @@ func (c *StreamableHTTP) sendRequest(
 //
 // A 404 that ends the session returns ErrSessionTerminated with the response,
 // its body still open: the caller ends the request's context and then closes
-// it, with releaseResponse, as for any other response.
+// it, with releaseResponse, as for any other response. trace, if set, goes on
+// the request at Do, not on ctx, which the header function, an OAuth refresh
+// and the proxy check get; a redirect's later hops carry it (http.Client).
 func (c *StreamableHTTP) sendHTTP(
 	ctx context.Context,
 	method string,
@@ -766,6 +769,7 @@ func (c *StreamableHTTP) sendHTTP(
 	header http.Header,
 	startsSession bool,
 	owedUnder *string,
+	trace *httptrace.ClientTrace,
 ) (resp *http.Response, session string, err error) {
 	sessionID, ended := c.currentSession()
 	if ended && !startsSession {
@@ -775,7 +779,6 @@ func (c *StreamableHTTP) sendHTTP(
 		return nil, "", errSessionNotCurrent
 	}
 
-	// Create HTTP request
 	req, err := http.NewRequestWithContext(ctx, method, c.target, body)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to create request: %w", err)
@@ -787,7 +790,6 @@ func (c *StreamableHTTP) sendHTTP(
 		req.Header = header.Clone()
 	}
 
-	// Set headers
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", acceptType)
 	// Protocol version 2026-07-28 retired the session header: a modern client
@@ -843,7 +845,9 @@ func (c *StreamableHTTP) sendHTTP(
 		}
 	}
 
-	// Send request
+	if trace != nil {
+		req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
+	}
 	resp, err = c.httpClient.Do(req)
 	if err != nil {
 		return nil, "", fmt.Errorf("failed to send request: %w", err)
@@ -938,7 +942,7 @@ func (c *StreamableHTTP) sendNotification(ctx context.Context, notification mcp.
 	// Create HTTP request
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, _, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, false, nil)
+	resp, _, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, false, nil, nil)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return fmt.Errorf("failed to send request: %w", err)

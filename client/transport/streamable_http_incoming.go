@@ -138,7 +138,7 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 	// The connection gets a context of its own, ended before the body is
 	// closed to prevent HTTP/2 drain hangs, as in SendRequest.
 	ctx, cancel := context.WithCancel(ctx)
-	resp, session, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, false, nil)
+	resp, session, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, false, nil, nil)
 	if err != nil {
 		releaseResponse(cancel, resp)
 		return false, fmt.Errorf("failed to send request: %w", err)
@@ -517,20 +517,20 @@ func (c *StreamableHTTP) postReaderAnswer(s *answerSender, response *JSONRPCResp
 			<-c.sparedSlots
 		}
 	}()
-	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+	trace := &httptrace.ClientTrace{
 		GotFirstResponseByte: func() {
-			if !p.state.CompareAndSwap(postSending, postBegun) {
+			if !p.state.CompareAndSwap(postSending, postBegun) && p.state.Load() == postCut {
 				holdCutReader(returned)
 			}
 		},
-	})
+	}
 	ctx, cancel := context.WithTimeout(ctx, c.answerTimeout)
 	defer cancel()
-	return c.postAnswer(ctx, cancel, response, session)
+	return c.postAnswer(ctx, cancel, response, session, trace)
 }
 
-// answerPost is the state of an answer's POST, from postSending to postDone,
-// which cutPost and the trace of its first response byte move.
+// answerPost is the state of an answer's POST, postSending to postDone, which
+// cutPost and its own first response byte move; a later hop's leaves it so.
 type answerPost struct{ state atomic.Int32 }
 
 const (
@@ -615,16 +615,16 @@ func (c *StreamableHTTP) sendResponseToServer(ctx context.Context, response *JSO
 // sendAnswer is sendResponseToServer for an answer owed under session.
 func (c *StreamableHTTP) sendAnswer(ctx context.Context, response *JSONRPCResponse, session string) {
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
-	c.postAnswer(ctx, cancel, response, session)
+	c.postAnswer(ctx, cancel, response, session, nil)
 }
 
 // errSessionNotCurrent refuses an answer or a resume owed under another session.
 var errSessionNotCurrent = errors.New("the session the message is owed under is no longer current")
 
-// postAnswer posts response, owed under session, on ctx, then calls cancel,
-// and reports whether the server answered the POST; once session is no
-// longer current, it drops the answer with a log line.
-func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFunc, response *JSONRPCResponse, session string) bool {
+// postAnswer posts response, owed under session, on ctx with trace (sendHTTP),
+// then calls cancel, and reports whether the server answered the POST; once
+// session is no longer current, it drops the answer with a log line.
+func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFunc, response *JSONRPCResponse, session string, trace *httptrace.ClientTrace) bool {
 	if response == nil {
 		cancel()
 		c.logger.Error("cannot send nil response to server")
@@ -638,7 +638,7 @@ func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFu
 		return false
 	}
 
-	resp, _, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false, &session)
+	resp, _, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false, &session, trace)
 	if errors.Is(err, errSessionNotCurrent) {
 		cancel()
 		c.logger.Error("dropping an answer owed under a session that has ended", "id", response.ID.String())
