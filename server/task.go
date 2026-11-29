@@ -286,12 +286,14 @@ func (s *MCPServer) newTask(ctx context.Context, taskID string, toolName string,
 	s.tasksMu.Lock()
 
 	if withSlot {
-		// Check concurrent task limit
-		if s.maxConcurrentTasks != nil && *s.maxConcurrentTasks > 0 {
-			if s.activeTasks >= *s.maxConcurrentTasks {
-				s.tasksMu.Unlock()
-				return nil, fmt.Errorf("max concurrent tasks limit reached (%d)", *s.maxConcurrentTasks)
-			}
+		// Check concurrent task limit: MemoryTasks' default unless set.
+		limit := defaultMemoryTasksMaxRunning
+		if s.maxConcurrentTasks != nil {
+			limit = *s.maxConcurrentTasks
+		}
+		if limit > 0 && s.activeTasks >= limit {
+			s.tasksMu.Unlock()
+			return nil, fmt.Errorf("max concurrent tasks limit reached (%d)", limit)
 		}
 		s.activeTasks++
 	} else {

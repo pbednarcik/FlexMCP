@@ -353,7 +353,8 @@ func WithTaskHooks(taskHooks *TaskHooks) ServerOption {
 
 // WithMaxConcurrentTasks sets a limit on the maximum number of concurrent running tasks.
 // When this limit is reached, attempts to create new tasks will fail with an error.
-// If not set (or set to 0), there is no limit on concurrent tasks.
+// If not set, the limit is 100, as [MemoryTasks] runs by default; set to 0
+// or less, there is no limit on concurrent tasks.
 func WithMaxConcurrentTasks(limit int) ServerOption {
 	return func(s *MCPServer) {
 		s.maxConcurrentTasks = &limit

@@ -143,42 +143,64 @@ func TestMaxConcurrentTasks(t *testing.T) {
 		server.tasksMu.RUnlock()
 	})
 
-	t.Run("no limit when maxConcurrentTasks is not set", func(t *testing.T) {
+	t.Run("MemoryTasks' default when maxConcurrentTasks is not set", func(t *testing.T) {
+		const limit = defaultMemoryTasksMaxRunning
 		server := NewMCPServer("test-server", "1.0.0",
 			WithTaskCapabilities(true, true, true),
 		)
 		ctx := t.Context()
 
-		// Create many tasks without limit
-		for i := range 100 {
+		for i := range limit {
 			_, err := server.createTask(ctx, fmt.Sprintf("task-%d", i), "test-tool", nil, nil)
 			require.NoError(t, err)
 		}
+		_, err := server.createTask(ctx, "one past the default", "test-tool", nil, nil)
+		require.EqualError(t, err, fmt.Sprintf("max concurrent tasks limit reached (%d)", limit))
 
 		server.tasksMu.RLock()
-		assert.Equal(t, 100, len(server.tasks))
-		assert.Equal(t, 100, server.activeTasks)
+		assert.Equal(t, limit, len(server.tasks))
+		assert.Equal(t, limit, server.activeTasks)
 		server.tasksMu.RUnlock()
 	})
 
-	t.Run("no limit when maxConcurrentTasks is 0", func(t *testing.T) {
+	// Set, the option is the limit, above the default too.
+	t.Run("maxConcurrentTasks above the default", func(t *testing.T) {
+		const limit = defaultMemoryTasksMaxRunning + 50
 		server := NewMCPServer("test-server", "1.0.0",
 			WithTaskCapabilities(true, true, true),
-			WithMaxConcurrentTasks(0),
+			WithMaxConcurrentTasks(limit),
 		)
 		ctx := t.Context()
 
-		// Create many tasks without limit
-		for i := range 50 {
+		for i := range limit {
 			_, err := server.createTask(ctx, fmt.Sprintf("task-%d", i), "test-tool", nil, nil)
 			require.NoError(t, err)
 		}
-
-		server.tasksMu.RLock()
-		assert.Equal(t, 50, len(server.tasks))
-		assert.Equal(t, 50, server.activeTasks)
-		server.tasksMu.RUnlock()
+		_, err := server.createTask(ctx, "one past the limit", "test-tool", nil, nil)
+		require.EqualError(t, err, fmt.Sprintf("max concurrent tasks limit reached (%d)", limit))
 	})
+
+	// Zero or less, set, is no limit, past the default too.
+	for _, limit := range []int{0, -1} {
+		t.Run(fmt.Sprintf("no limit when maxConcurrentTasks is %d", limit), func(t *testing.T) {
+			const tasks = defaultMemoryTasksMaxRunning + 50
+			server := NewMCPServer("test-server", "1.0.0",
+				WithTaskCapabilities(true, true, true),
+				WithMaxConcurrentTasks(limit),
+			)
+			ctx := t.Context()
+
+			for i := range tasks {
+				_, err := server.createTask(ctx, fmt.Sprintf("task-%d", i), "test-tool", nil, nil)
+				require.NoError(t, err)
+			}
+
+			server.tasksMu.RLock()
+			assert.Equal(t, tasks, len(server.tasks))
+			assert.Equal(t, tasks, server.activeTasks)
+			server.tasksMu.RUnlock()
+		})
+	}
 
 	t.Run("concurrent task creation respects limit", func(t *testing.T) {
 		server := NewMCPServer("test-server", "1.0.0",

@@ -236,7 +236,7 @@ type MCPServer struct {
 	tasks                    map[string]*taskEntry
 	expiredTasks             map[string]string            // Recently expired task IDs, each with its session
 	endedTasks               list.List                    // *taskEntry ended and kept, the one that ended first at the front; see maxEndedTasks
-	maxConcurrentTasks       *int                         // Optional limit on concurrent running tasks
+	maxConcurrentTasks       *int                         // The limit of WithMaxConcurrentTasks; nil for MemoryTasks' default
 	taskTTL                  time.Duration                // The longest a task is kept; see WithTaskTTL
 	taskKey                  []byte                       // The secret of WithTaskKey; nil for a random one
 	taskCaller               func(context.Context) string // The caller binding of WithTaskCaller; nil binds no one
