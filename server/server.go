@@ -234,7 +234,8 @@ type MCPServer struct {
 	hooks                    *Hooks
 	taskHooks                *TaskHooks
 	tasks                    map[string]*taskEntry
-	expiredTasks             map[string]string            // Recently expired task IDs, each with its session
+	expiredTasks             map[string]*taskTombstone    // Recently expired task IDs; see maxTaskTombstones
+	tombstones               list.List                    // *taskTombstone of expiredTasks, the oldest at the front
 	endedTasks               list.List                    // *taskEntry ended and kept, the one that ended first at the front; see maxEndedTasks
 	maxConcurrentTasks       *int                         // The limit of WithMaxConcurrentTasks; nil for MemoryTasks' default
 	taskTTL                  time.Duration                // The longest a task is kept; see WithTaskTTL
@@ -356,7 +357,7 @@ func NewMCPServer(
 		version:                    version,
 		notificationHandlers:       make(map[string]NotificationHandlerFunc),
 		tasks:                      make(map[string]*taskEntry),
-		expiredTasks:               make(map[string]string),
+		expiredTasks:               make(map[string]*taskTombstone),
 		promptCompletionProvider:   &DefaultPromptCompletionProvider{},
 		resourceCompletionProvider: &DefaultResourceCompletionProvider{},
 		capabilities: serverCapabilities{

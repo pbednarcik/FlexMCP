@@ -452,7 +452,7 @@ func (s *MCPServer) getTaskEntry(ctx context.Context, taskID string) (*taskEntry
 // task that expired is expired to its own session and unknown to any
 // other, so the tombstone tells no one else that the ID existed.
 func (s *MCPServer) taskUnreachableLocked(taskID, sessionID string) error {
-	if owner, wasExpired := s.expiredTasks[taskID]; wasExpired && owner == sessionID {
+	if tombstone, wasExpired := s.expiredTasks[taskID]; wasExpired && tombstone.sessionID == sessionID {
 		return errors.New("task has expired")
 	}
 	return errors.New("task not found")
@@ -668,19 +668,62 @@ func (s *MCPServer) expireTask(taskID string, expected *taskEntry) {
 	}
 	delete(s.tasks, taskID)
 	s.forgetEndedTaskLocked(entry)
-	s.expiredTasks[taskID] = entry.sessionID
+	s.rememberExpiredLocked(taskID, entry.sessionID)
 	s.tasksMu.Unlock()
 
 	if cancel != nil {
 		cancel()
 	}
+}
 
-	// Remove tombstone after 5 minutes.
-	time.AfterFunc(5*time.Minute, func() {
+// maxTaskTombstones is the most expired task IDs a server remembers, as
+// many as the ended tasks it keeps: past it, the ID that expired first is
+// forgotten, and its timer stopped, so a client asking a short TTL leaves no
+// more than this behind however fast it calls. A forgotten ID answers as
+// one never known.
+const maxTaskTombstones = maxEndedTasks
+
+// taskTombstoneTTL is how long an expired task's ID is remembered.
+const taskTombstoneTTL = 5 * time.Minute
+
+// taskTombstone remembers, under tasksMu, that a task expired, for the
+// session that created it.
+type taskTombstone struct {
+	taskID    string
+	sessionID string
+	at        *list.Element // its place in the server's tombstones
+	timer     *time.Timer   // forgets it once taskTombstoneTTL has passed
+}
+
+// rememberExpiredLocked keeps a tombstone for taskID, which has just
+// expired, for taskTombstoneTTL, forgetting the oldest beyond
+// maxTaskTombstones. An ID that expired before is remembered once, from now.
+// Under tasksMu.
+func (s *MCPServer) rememberExpiredLocked(taskID, sessionID string) {
+	if old := s.expiredTasks[taskID]; old != nil {
+		s.forgetTombstoneLocked(old)
+	}
+	tombstone := &taskTombstone{taskID: taskID, sessionID: sessionID}
+	tombstone.at = s.tombstones.PushBack(tombstone)
+	tombstone.timer = time.AfterFunc(taskTombstoneTTL, func() {
 		s.tasksMu.Lock()
-		delete(s.expiredTasks, taskID)
+		if s.expiredTasks[taskID] == tombstone {
+			s.forgetTombstoneLocked(tombstone)
+		}
 		s.tasksMu.Unlock()
 	})
+	s.expiredTasks[taskID] = tombstone
+	for s.tombstones.Len() > maxTaskTombstones {
+		s.forgetTombstoneLocked(s.tombstones.Front().Value.(*taskTombstone))
+	}
+}
+
+// forgetTombstoneLocked forgets tombstone, which is remembered, and stops its
+// timer. Under tasksMu.
+func (s *MCPServer) forgetTombstoneLocked(tombstone *taskTombstone) {
+	s.tombstones.Remove(tombstone.at)
+	delete(s.expiredTasks, tombstone.taskID)
+	tombstone.timer.Stop()
 }
 
 // sendTaskStatusNotification tells the session that created a task of its
