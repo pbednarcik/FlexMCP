@@ -64,6 +64,23 @@ func TestStdioCancelsOnlyOnACancellationSpelledAsDefined(t *testing.T) {
 					t.Fatalf("answered 7: %v, the ping: %v; want the ping's answer, and 7's unless it was cancelled", answered7, answered8)
 				}
 			}
+			// The ping shows no answer to 7 written before its own, not one
+			// written after; a second ping shows none held back past the
+			// first's answer either, nor a second answer to 7.
+			send(`{"jsonrpc":"2.0","id":9,"method":"ping"}`)
+			for answered9 := false; !answered9; {
+				select {
+				case msg := <-out:
+					switch msg["id"] {
+					case float64(7):
+						t.Fatalf("7 was answered after the ping's answer (cancelled: %v); want no answer to it then", cancels)
+					case float64(9):
+						answered9 = true
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("the second ping was not answered")
+				}
+			}
 			if cancels {
 				require.ErrorIs(t, err, context.Canceled)
 				assert.False(t, answered7, "a cancelled request is not answered")
