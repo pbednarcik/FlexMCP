@@ -56,6 +56,9 @@ func TestStdioCancelsOnlyOnACancellationSpelledAsDefined(t *testing.T) {
 				case msg := <-out:
 					switch msg["id"] {
 					case float64(7):
+						if answered7 {
+							t.Fatalf("7 was answered twice before the ping's answer (cancelled: %v); want one answer at most", cancels)
+						}
 						answered7 = true
 					case float64(8):
 						answered8 = true
@@ -64,9 +67,9 @@ func TestStdioCancelsOnlyOnACancellationSpelledAsDefined(t *testing.T) {
 					t.Fatalf("answered 7: %v, the ping: %v; want the ping's answer, and 7's unless it was cancelled", answered7, answered8)
 				}
 			}
-			// The ping shows no answer to 7 written before its own, not one
-			// written after; a second ping shows none held back past the
-			// first's answer either, nor a second answer to 7.
+			// The ping shows no answer to 7, nor a second one, written before
+			// its own, not one written after; a second ping shows none written
+			// between the two answers, not one written later.
 			send(`{"jsonrpc":"2.0","id":9,"method":"ping"}`)
 			for answered9 := false; !answered9; {
 				select {
