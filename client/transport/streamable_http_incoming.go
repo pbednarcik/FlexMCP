@@ -121,11 +121,13 @@ const maxReaderAnswersQueued = 8
 // a live stream's sender is bounded by the client's own requests.
 //
 // A cut spares a POST whose response has begun, as many again (cutPost), and
-// holds the reader of one cut before (holdCutReader): else a cancel net/http
-// sees after pooling the HTTP/1 connection of a response with no body fails
-// its next request with the cut's cause. A cut past the spared bound still
-// can, as can other cancels (answerTimeout, a caller's, Close's own), on the
-// default client to any request of the process on http.DefaultTransport.
+// holds the reader of one cut before its response (holdCutReader): else a
+// cancel net/http sees after pooling the HTTP/1 connection of a response with
+// no body fails its next request with the cut's cause. So can a cut past the
+// spared bound and other cancels (answerTimeout, a caller's, Close's own),
+// with http.DefaultTransport for any request of the process; and a cut of an
+// unbegun POST that took such a connection from the pool, before its
+// response was handed over, fails the request of that response.
 const maxLingeringSenders = 64
 
 // closeAnswersTimeout bounds Close's wait for the answers queued before it
@@ -565,7 +567,9 @@ func (c *StreamableHTTP) cutPost(p *answerPost, cut context.CancelCauseFunc, cau
 // began until the round trip has returned, which net/http's does once it has
 // closed the connection, so it is never pooled; at most a tenth of
 // closeAnswersTimeout, as a RoundTripper may trace on the round trip's own
-// goroutine. One that returns before the round trip it wraps ends it early.
+// goroutine, or wait for a request it made on the request's context, which
+// the trace sees too (sendHTTP), held here if it outlives the cut. One that
+// returns before the round trip it wraps ends it early.
 func holdCutReader(returned <-chan struct{}) {
 	t := time.NewTimer(closeAnswersTimeout / 10)
 	defer t.Stop()

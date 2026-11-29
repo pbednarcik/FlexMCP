@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -271,6 +272,149 @@ func TestStreamableHTTP_AHeaderFunctionsRequestDoesNotSpareAnAnswerFromACut(t *t
 		t.Fatalf("Close's cut spared %d answer POSTs whose responses had not begun; want 0", n)
 	}
 	waitUntil(t, func() bool { return held.Load() == 0 }, func() string { return "the server still holds the answer's POST Close cut" })
+}
+
+// wrappingClient is a client of serverURL on a RoundTripper wrapping the
+// transport that calls before, as a token or discovery RoundTripper would
+// make a request of its own, on each answer's POST before it goes out.
+func wrappingClient(t *testing.T, serverURL string, before func(*http.Request)) *StreamableHTTP {
+	t.Helper()
+	inner := &http.Transport{}
+	t.Cleanup(inner.CloseIdleConnections)
+	rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method == http.MethodPost && httptrace.ContextClientTrace(req.Context()) != nil {
+			before(req)
+		}
+		return inner.RoundTrip(req)
+	})
+	client, err := NewStreamableHTTP(serverURL, WithHTTPBasicClient(&http.Client{Transport: rt}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+// fetchOn GETs url with fetch on ctx and closes the response.
+func fetchOn(ctx context.Context, fetch *http.Client, url string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return
+	}
+	if resp, err := fetch.Do(req); err == nil {
+		_ = resp.Body.Close()
+	}
+}
+
+// A request a wrapping RoundTripper makes with the answer POST's context is
+// traced as the POST is (sendHTTP): its first response byte marks the POST
+// begun, so Close's cut spares a POST the server holds unanswered. The spare
+// costs that POST's slot of sparedSlots until its answerTimeout, no longer.
+func TestStreamableHTTP_AWrappingRoundTrippersRequestSparesAnAnswerForItsTimeoutAtMost(t *testing.T) {
+	var held atomic.Int32
+	release := make(chan struct{})
+	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	t.Cleanup(other.Close)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["method"] {
+		case "tools/call":
+			pingThenResult(w, body["id"])
+		case nil:
+			held.Add(1)
+			defer held.Add(-1)
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(release) })
+	fetch := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(fetch.CloseIdleConnections)
+	client := wrappingClient(t, server.URL, func(req *http.Request) { fetchOn(req.Context(), fetch, other.URL) })
+	client.answerTimeout = 2 * time.Second
+	if err := sendCall(t.Context(), client, 1); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, func() bool { return held.Load() == 1 }, func() string { return "the answer's POST never reached the server" })
+	closeWithin(t, client, readerHeldTimeout)
+	if n := len(client.sparedSlots); n > 1 {
+		t.Fatalf("Close's cut spared %d answer POSTs; want 1 at most, the one the server holds", n)
+	}
+	waitUntil(t, func() bool { return held.Load() == 0 && len(client.sparedSlots) == 0 }, func() string {
+		return fmt.Sprintf("past the answer's timeout the server holds %d answer POSTs and %d spared slots are taken; want 0 and 0",
+			held.Load(), len(client.sparedSlots))
+	})
+}
+
+// A request such a RoundTripper makes on context.WithoutCancel of the POST's
+// context, as an OAuth refresh does, outlives the POST's cut, and its first
+// response byte after the cut holds its reader (holdCutReader). The round
+// trip waits for that request, so it cannot end the hold: the timer does, at
+// a tenth of closeAnswersTimeout.
+func TestStreamableHTTP_AWrappingRoundTrippersDetachedRequestIsHeldForTheHoldsTimerAtMost(t *testing.T) {
+	entered, cut := make(chan struct{}), make(chan struct{})
+	var wrote atomic.Int64
+	other := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-cut:
+		case <-r.Context().Done():
+			return
+		}
+		wrote.Store(time.Now().UnixNano())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(other.Close)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["method"] == "tools/call" {
+			pingThenResult(w, body["id"])
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(server.Close)
+	fetch := &http.Client{Transport: &http.Transport{}}
+	t.Cleanup(fetch.CloseIdleConnections)
+	var once sync.Once
+	fetched := make(chan time.Duration, 1)
+	client := wrappingClient(t, server.URL, func(req *http.Request) {
+		once.Do(func() {
+			go func() {
+				<-req.Context().Done() // the cut, once cutPost has marked the POST cut
+				close(cut)
+			}()
+			close(entered)
+			fetchOn(context.WithoutCancel(req.Context()), fetch, other.URL)
+			fetched <- time.Duration(time.Now().UnixNano() - wrote.Load())
+		})
+	})
+	t.Cleanup(func() { _ = client.Close() })
+	if err := sendCall(t.Context(), client, 1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-entered:
+	case <-time.After(readerHeldTimeout):
+		t.Fatal("the answer's POST never reached its RoundTripper")
+	}
+	client.stopAnswering()
+	select {
+	case held := <-fetched:
+		if held > closeAnswersTimeout/2 {
+			t.Fatalf("the reader of the RoundTripper's request was held %v after the answer's cut; want a tenth of %v at most", held, closeAnswersTimeout)
+		}
+	case <-time.After(readerHeldTimeout):
+		t.Fatal("the RoundTripper's request never returned: its reader waits for the round trip that waits for it")
+	}
 }
 
 // blockingHandler is a slog.Handler whose Handle of a message holding line

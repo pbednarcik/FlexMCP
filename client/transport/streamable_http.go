@@ -401,14 +401,12 @@ func (c *StreamableHTTP) deleteSession(sessionID string) {
 		return
 	}
 	req.Header.Set(HeaderKeySessionID, sessionID)
-	// Set protocol version header if negotiated
 	if v := c.protocolVersion.Load(); v != nil {
 		if version, ok := v.(string); ok && version != "" {
 			req.Header.Set(HeaderKeyProtocolVersion, version)
 		}
 	}
 
-	// Set custom Host header if provided
 	if c.host != "" {
 		req.Host = c.host
 	}
@@ -626,7 +624,6 @@ func (c *StreamableHTTP) sendRequest(
 	ctx context.Context,
 	request JSONRPCRequest,
 ) (*JSONRPCResponse, error) {
-	// Marshal request
 	requestBody, err := json.Marshal(request)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
@@ -760,7 +757,10 @@ func (c *StreamableHTTP) sendRequest(
 // its body still open: the caller ends the request's context and then closes
 // it, with releaseResponse, as for any other response. post, an answer's, is
 // traced from the request at Do, not on ctx, which the header function, an
-// OAuth refresh and the proxy check get; a redirect's later hops carry it.
+// OAuth refresh and the proxy check get. A later hop sees it, as do Proxy and
+// dial funcs, a CheckRedirect and a wrapping RoundTripper's requests on the
+// request's context, whose first byte begins the POST, so a cut spares it
+// (holdCutReader); otelhttp's trace composes with it.
 func (c *StreamableHTTP) sendHTTP(
 	ctx context.Context,
 	method string,
@@ -812,7 +812,6 @@ func (c *StreamableHTTP) sendHTTP(
 		req.Header.Set(k, v)
 	}
 
-	// Set custom Host header if provided
 	if c.host != "" {
 		req.Host = c.host
 	}
@@ -825,7 +824,6 @@ func (c *StreamableHTTP) sendHTTP(
 		}
 		authHeader, err := c.oauthHandler.authorizationHeader(ctx, c.oauthRecipient)
 		if err != nil {
-			// If we get an authorization error, return a specific error that can be handled by the client
 			if errors.Is(err, ErrOAuthAuthorizationRequired) {
 				return nil, "", &OAuthAuthorizationRequiredError{
 					Handler: c.oauthHandler,
@@ -934,13 +932,11 @@ func (c *StreamableHTTP) SendNotification(ctx context.Context, notification mcp.
 // sendNotification is SendNotification once the transport is known to be
 // open.
 func (c *StreamableHTTP) sendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
-	// Marshal request
 	requestBody, err := json.Marshal(notification)
 	if err != nil {
 		return fmt.Errorf("failed to marshal notification: %w", err)
 	}
 
-	// Create HTTP request
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
 	resp, _, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, false, nil, nil)
