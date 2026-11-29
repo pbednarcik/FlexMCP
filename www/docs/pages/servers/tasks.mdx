@@ -363,7 +363,15 @@ Working ──→ Completed
 
 ### Task Options
 
-The server makes the task, its id and its fields. A `Task` that a handler returns in its `CreateTaskResult`, built with `mcp.NewTask` and options such as `WithTaskTTL` or `WithTaskPollInterval`, is ignored; those constructors are for building an `mcp.Task` yourself, in a test for example. What bounds a task on the server is `server.WithTaskTTL`: a request asking for a longer TTL, or none, gets that one. **Zero or less means unbounded**, unlike `server.WithTaskResultTTL`, where a negative TTL is zero. It and `WithMaxConcurrentTasks` apply to these tasks only, not to the tasks of the extension.
+The server makes the task, its id and its fields. A `Task` that a handler returns in its `CreateTaskResult`, built with `mcp.NewTask` and options such as `WithTaskTTL` or `WithTaskPollInterval`, is ignored; those constructors are for building an `mcp.Task` yourself, in a test for example. `server.WithTaskTTL` caps a task's TTL: a request asking for a longer TTL, or none, gets that one. Without it, or at zero or less, a task gets the TTL its request asks, and none when it asks nothing, unlike `server.WithTaskResultTTL`, where a negative TTL is zero.
+
+A TTL is the most a task is kept, not a promise to keep it. The server keeps three bounds, for all its clients together:
+
+- **100 running tasks** unless `WithMaxConcurrentTasks` sets another limit; zero or less means none. Past it, a task request is refused with `-32603` ("max concurrent tasks limit reached"). A task holds its slot until its handler returns, even once it is cancelled or expired ([Concurrency](#concurrency-and-notifications)).
+- **1,000 ended tasks** kept, whatever their TTL; the one that ended first is forgotten first, and a poll for it then answers that it is not found. A task still working is never forgotten for it.
+- **1,000 expired IDs** remembered, for five minutes each, so a poll for one answers that the task has expired; past that, the ID answers as one never known.
+
+`WithTaskTTL` and `WithMaxConcurrentTasks` apply to these tasks only, not to the tasks of the extension.
 
 ### Related Task Metadata
 
@@ -393,7 +401,7 @@ Pass them with `WithTaskHooks`. `server.TaskMetrics` carries `TaskID`, `ToolName
 
 ### Concurrency and Notifications
 
-`WithMaxConcurrentTasks(n)` limits how many tasks run at once; past it, new task requests are rejected with an error. The server sends `notifications/tasks/status` to connected clients whenever a task's status changes, so clients need not rely on polling alone.
+`WithMaxConcurrentTasks(n)` limits how many tasks run at once, 100 unless set and none at zero or less; past it, new task requests are rejected with `-32603`. A task counts until its handler returns, not until it is cancelled or expires, so a handler that ignores its context keeps its slot. The server sends `notifications/tasks/status` to connected clients whenever a task's status changes, so clients need not rely on polling alone.
 
 `go run ./examples/tasks_extension -legacy` serves the code above on stdio.
 
