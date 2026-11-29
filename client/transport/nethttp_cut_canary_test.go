@@ -20,11 +20,11 @@ import (
 // cancel closed. The hold's own pins drive a RoundTripper of their own, so
 // only this test sees a Go release move one. Red here, a cut can again fail
 // a caller's request with its cause, or each cut answer costs its reader the
-// whole hold; red at its third check, net/http may hand a response with no
-// body over before it pools the connection, the defect's own fix. Do not
-// loosen it: read that release's persistConn readLoop and roundTrip before
-// moving the hold, and hold the reader where the pool is decided now, or post
-// the answers on a transport of their own.
+// whole hold; red at "never offered it to the pool", net/http may hand a
+// response with no body over before it pools the connection, the defect's
+// own fix. Do not loosen it: read that release's persistConn readLoop and
+// roundTrip before moving the hold, and hold the reader where the pool is
+// decided now, or post the answers on a transport of their own.
 func TestStreamableHTTP_NetHTTPKeepsACutConnectionOutOfItsPool(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)

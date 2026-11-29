@@ -22,7 +22,8 @@ import (
 )
 
 // frameOf is fn's frame as framesIn matches it, named from the function
-// value, so that a rename of fn renames it too.
+// value, so that a rename of fn renames it too. fn is a function or a method
+// expression: a method value's name never matches a frame.
 func frameOf(fn any) string {
 	return runtime.FuncForPC(reflect.ValueOf(fn).Pointer()).Name() + "+"
 }

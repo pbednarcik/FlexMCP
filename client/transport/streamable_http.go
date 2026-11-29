@@ -757,10 +757,10 @@ func (c *StreamableHTTP) sendRequest(
 // its body still open: the caller ends the request's context and then closes
 // it, with releaseResponse, as for any other response. post, an answer's, is
 // traced from the request at Do, not on ctx, which the header function, an
-// OAuth refresh and the proxy check get. A later hop sees it, as do Proxy and
-// dial funcs, a CheckRedirect and a wrapping RoundTripper's requests on the
-// request's context, whose first byte begins the POST, so a cut spares it
-// (holdCutReader); otelhttp's trace composes with it.
+// OAuth refresh and the proxy check get; later hops and a CheckRedirect see
+// it once it has begun. The first byte of any request the caller's transport
+// (a wrapping RoundTripper, a Proxy or dial func) makes on its context, or
+// one derived from it, begins it too, so a cut spares it (cutPost).
 func (c *StreamableHTTP) sendHTTP(
 	ctx context.Context,
 	method string,
