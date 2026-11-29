@@ -7,6 +7,8 @@ import (
 	"maps"
 	"slices"
 	"strings"
+
+	"github.com/pbednarcik/flexmcp/internal/weburl"
 )
 
 // Sentinel errors for common JSON-RPC error codes.
@@ -358,6 +360,17 @@ func taskRefusalReason(data any) string {
 	return ""
 }
 
+// allWebAddresses reports whether every elicitation's url is a web address,
+// as the client takes a URL-mode elicitation's url (weburl.IsWebAddress).
+func allWebAddresses(elicitations []ElicitationParams) bool {
+	for _, elicitation := range elicitations {
+		if !weburl.IsWebAddress(elicitation.URL) {
+			return false
+		}
+	}
+	return true
+}
+
 // AsError maps JSONRPCErrorDetails to a Go error.
 // Returns sentinel errors wrapped with custom messages for known codes.
 // Defaults to a generic error with the original message when the code is not mapped.
@@ -426,14 +439,15 @@ func (e *JSONRPCErrorDetails) AsError() error {
 				var data struct {
 					Elicitations []ElicitationParams `json:"elicitations"`
 				}
-				if unmarshalErr := json.Unmarshal(dataBytes, &data); unmarshalErr == nil {
+				if unmarshalErr := json.Unmarshal(dataBytes, &data); unmarshalErr == nil && allWebAddresses(data.Elicitations) {
 					return URLElicitationRequiredError{
 						Elicitations: data.Elicitations,
 					}
 				}
 			}
 		}
-		// Fallback if data is missing or invalid
+		// Fallback if data is missing or invalid, a url that is no web address
+		// included: the caller may open what the error carries.
 		return URLElicitationRequiredError{}
 	default:
 		return errors.New(e.Message)

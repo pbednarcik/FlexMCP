@@ -6,10 +6,10 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"net/url"
 	"slices"
 	"strings"
 
+	"github.com/pbednarcik/flexmcp/internal/weburl"
 	"github.com/pbednarcik/flexmcp/mcp"
 )
 
@@ -257,7 +257,7 @@ func (c *Client) checkElicitation(params *mcp.ElicitationParams) error {
 		if declared == nil || declared.URL == nil {
 			return errors.New("elicitation in url mode was not declared by this client")
 		}
-		if !isWebAddress(params.URL) {
+		if !weburl.IsWebAddress(params.URL) {
 			return errors.New("invalid elicitation params: url is not an http or https URL with a host")
 		}
 		return nil
@@ -267,16 +267,6 @@ func (c *Client) checkElicitation(params *mcp.ElicitationParams) error {
 	}
 	params.URL = ""
 	return nil
-}
-
-// isWebAddress reports whether raw is an http or https URL with a host, the
-// only url a URL-mode elicitation may carry: the user is shown its host and
-// sent there in a browser (ClientFeatures.md rows 7, 13-14), and any other
-// scheme, such as javascript:, file: or an application's own, would reach
-// the handler's opener as the server wrote it. url.Parse lowers the scheme.
-func isWebAddress(raw string) bool {
-	u, err := url.Parse(raw)
-	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != ""
 }
 
 // typedSamplingParams returns params with every message's content typed, as
