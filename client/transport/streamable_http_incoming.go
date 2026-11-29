@@ -310,19 +310,28 @@ func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResp
 // stream's. With maxReaderAnswersQueued queued, the reader waits for room,
 // watching Close but not its stream's context, as the answer outlives the
 // stream (answerServer): none is dropped, a ping MUST be answered, and the
-// wait is bounded by answerTimeout per answer ahead. A stream's first answer
-// waits in the same way, for one of maxAnswerSenders to end, once that many
-// are running. Close posts those queued by then (awaitReaderAnswers).
+// wait is bounded by answerTimeout per answer ahead, as is a first answer's
+// wait for one of maxAnswerSenders. Close posts those queued by then
+// (awaitReaderAnswers); once it has begun nothing more is queued, and each
+// answer dropped is logged, so what it posts is a prefix of what was read.
 func (c *StreamableHTTP) answerBesideReader(stream *serverStream, response *JSONRPCResponse) {
+	select {
+	case <-c.closed:
+		c.dropAtClose(response)
+		return
+	default:
+	}
 	if stream.answers == nil {
 		select {
 		case c.senderSlots <- struct{}{}:
 		case <-c.closed:
+			c.dropAtClose(response)
 			return
 		}
 		answers := make(chan *JSONRPCResponse, maxReaderAnswersQueued)
 		if !c.startAnswerSender(answers, stream.session) {
 			<-c.senderSlots
+			c.dropAtClose(response)
 			return
 		}
 		stream.answers = answers
@@ -330,7 +339,13 @@ func (c *StreamableHTTP) answerBesideReader(stream *serverStream, response *JSON
 	select {
 	case stream.answers <- response:
 	case <-c.closed:
+		c.dropAtClose(response)
 	}
+}
+
+// dropAtClose logs an answer a reader could not queue before Close began.
+func (c *StreamableHTTP) dropAtClose(response *JSONRPCResponse) {
+	c.logger.Error("dropping an answer not queued before Close", "id", response.ID.String())
 }
 
 // startAnswerSender starts the sender of a stream's answers, owed under
@@ -348,7 +363,7 @@ func (c *StreamableHTTP) startAnswerSender(answers <-chan *JSONRPCResponse, sess
 }
 
 // sendReaderAnswers posts a stream's answers, owed under session, in order
-// until the stream ends (endStream); once Close has begun, those queued then.
+// until its stream ends; past Close's bound it logs and drops those left.
 func (c *StreamableHTTP) sendReaderAnswers(answers <-chan *JSONRPCResponse, session string) {
 	defer c.senders.Done()
 	defer func() { <-c.senderSlots }()
@@ -357,18 +372,19 @@ func (c *StreamableHTTP) sendReaderAnswers(answers <-chan *JSONRPCResponse, sess
 		ok := true
 		select {
 		case answer, ok = <-answers:
-		case <-c.closed:
-			select {
-			case answer, ok = <-answers:
-			default:
-				return
-			}
+		case <-c.answering.Done():
 		}
 		if !ok {
 			return
 		}
 		if c.answering.Err() != nil {
-			c.logger.Error("Close's bound has passed, dropping the answers still queued", "dropped", 1+len(answers))
+			dropped := len(answers)
+			if answer != nil {
+				dropped++
+			}
+			if dropped > 0 {
+				c.logger.Error("Close's wait has ended, dropping the answers still queued", "dropped", dropped)
+			}
 			return
 		}
 		c.postReaderAnswer(answer, session)
@@ -398,8 +414,8 @@ func (c *StreamableHTTP) postReaderAnswer(response *JSONRPCResponse, session str
 }
 
 // awaitReaderAnswers waits, once Close has begun, while the senders post the
-// answers queued before it, owed before it, for closeAnswersTimeout at most
-// (answerTimeout if shorter); what is left is dropped, and no sender starts.
+// answers queued before it, until their streams end, for closeAnswersTimeout
+// at most (answerTimeout if shorter); the rest is dropped, no sender starts.
 func (c *StreamableHTTP) awaitReaderAnswers() {
 	c.sendersMu.Lock()
 	c.sendersClosed = true

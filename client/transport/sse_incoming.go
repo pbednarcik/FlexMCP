@@ -336,8 +336,13 @@ type sseAnswer struct {
 // comes on. The sender posts the answers in order, each for 30 seconds at
 // most; with maxReaderAnswersQueued queued, the reader waits for room, so
 // none is dropped (a ping MUST be answered). Close and the stream's end
-// wait for those queued before them (flushAnswers).
+// wait for those queued before them (flushAnswers); once Close has begun
+// nothing more is queued, and each answer dropped is logged.
 func (c *SSE) answer(attempt uint64, response *JSONRPCResponse) {
+	if c.closed.Load() {
+		c.dropAtClose(response)
+		return
+	}
 	c.startAnswers.Do(func() {
 		c.answerQueue = make(chan sseAnswer, maxReaderAnswersQueued)
 		c.answersStarted.Store(true)
@@ -346,10 +351,17 @@ func (c *SSE) answer(attempt uint64, response *JSONRPCResponse) {
 	select {
 	case c.answerQueue <- sseAnswer{response: response, attempt: attempt}:
 	case <-c.answers.Done():
+		c.dropAtClose(response)
 	}
 }
 
-// sendAnswers posts the queued answers in the order read, until Close.
+// dropAtClose logs an answer the reader could not queue before Close began.
+func (c *SSE) dropAtClose(response *JSONRPCResponse) {
+	c.logger.Error("dropping an answer not queued before Close", "id", response.ID.String())
+}
+
+// sendAnswers posts the queued answers in the order read, until Close's wait
+// for them ends; it drops those still queued then, with a log line.
 func (c *SSE) sendAnswers() {
 	for {
 		select {
@@ -358,17 +370,43 @@ func (c *SSE) sendAnswers() {
 				close(answer.flushed)
 				continue
 			}
+			if c.answers.Err() != nil {
+				c.dropQueued(1)
+				return
+			}
 			c.postAnswer(answer)
 		case <-c.answers.Done():
+			c.dropQueued(0)
+			return
+		}
+	}
+}
+
+// dropQueued logs, with taken, the answers dropped once Close's wait ends.
+func (c *SSE) dropQueued(taken int) {
+	dropped := taken
+	for {
+		select {
+		case answer := <-c.answerQueue:
+			if answer.flushed != nil {
+				close(answer.flushed)
+			} else {
+				dropped++
+			}
+		default:
+			if dropped > 0 {
+				c.logger.Error("Close's wait has ended, dropping the answers still queued", "dropped", dropped)
+			}
 			return
 		}
 	}
 }
 
 // postAnswer posts a queued answer, for 30 seconds at most; Close abandons
-// it. One owed on a stream a later attempt replaced is dropped: the endpoint
-// is the later stream's now, where the server numbers its requests afresh. A
-// panic in the caller's code the POST runs is logged, and the sender goes on.
+// it once its wait has ended, and only the stream's end refuses it before. One
+// owed on a stream a later attempt replaced is dropped: the endpoint is the
+// later stream's now, where the server numbers its requests afresh. A panic
+// in the caller's code the POST runs is logged, and the sender goes on.
 func (c *SSE) postAnswer(answer sseAnswer) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -386,7 +424,14 @@ func (c *SSE) postAnswer(answer sseAnswer) {
 	}
 	ctx, cancel := context.WithTimeout(c.answers, 30*time.Second)
 	defer cancel()
-	if err := c.post(ctx, body, "response"); err != nil {
+	err = c.streamEndError()
+	if err == nil {
+		c.mu.RLock()
+		endpoint, target, stream := c.endpoint, c.endpointURL, c.stream
+		c.mu.RUnlock()
+		err = c.postTo(ctx, endpoint, target, stream, body, "response")
+	}
+	if err != nil {
 		c.logger.Error("Error answering a server request", "err", err)
 	}
 }

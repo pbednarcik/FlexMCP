@@ -5,11 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"net/http/httptest"
 	"runtime/pprof"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -387,14 +391,16 @@ func TestStreamableHTTP_CloseEndsTheAnswerSender(t *testing.T) {
 }
 
 // Close ends a reader waiting for room in a full queue of answers the server
-// never takes, as it ends the sender: neither is left behind.
+// never takes, as it ends the sender: neither is left behind, and the answer
+// the reader could not queue is dropped with a log line.
 func TestStreamableHTTP_CloseEndsAReaderWaitingForRoom(t *testing.T) {
 	labelGoroutines(t)
 	messages := make([]string, maxReaderAnswersQueued+8)
 	for i := range messages {
 		messages[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":"srv-%d","method":5}`, i)
 	}
-	client, err := NewStreamableHTTP(neverTakesAnswers(t, messages).URL)
+	logs := &recordingHandler{}
+	client, err := NewStreamableHTTP(neverTakesAnswers(t, messages).URL, WithLogger(slog.New(logs)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -408,6 +414,148 @@ func TestStreamableHTTP_CloseEndsAReaderWaitingForRoom(t *testing.T) {
 	waitForGoroutines(t, "answerBesideReader", 0, "the reader waiting for room outlived Close")
 	waitForGoroutines(t, "sendReaderAnswers", 0, "the sender outlived Close")
 	<-callDone
+	if !slices.ContainsFunc(logs.logged(), func(m string) bool { return strings.Contains(m, droppedAtClose) }) {
+		t.Errorf("no answer was logged as dropped at Close; logged %v", logs.logged())
+	}
+}
+
+// droppedAtClose is the log line of an answer a reader could not queue
+// before Close began.
+const droppedAtClose = "dropping an answer not queued before Close"
+
+// Once Close has begun a reader queues nothing more, though its stream's
+// sender is alive and the queue has room: each answer it hands over then is
+// dropped with a log line, and only those queued before reach the server.
+func TestStreamableHTTP_NothingIsQueuedOnceCloseHasBegun(t *testing.T) {
+	const later = 16
+	got := make(chan string, 2*later)
+	release := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if id := fmt.Sprint(body["id"]); r.Method == http.MethodPost && body["method"] == nil {
+			got <- id
+			if id == "first" {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(server.Close)
+	logs := &recordingHandler{}
+	client, err := NewStreamableHTTP(server.URL, WithLogger(slog.New(logs)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := func(id string) *JSONRPCResponse {
+		return NewJSONRPCResultResponse(mcp.NewRequestId(id), json.RawMessage(`{}`))
+	}
+	var stream serverStream
+	client.answerBesideReader(&stream, answer("first"))
+	select {
+	case <-got: // the sender posts it, and the server holds it
+	case <-time.After(readerHeldTimeout):
+		t.Fatal("the first answer never reached the server")
+	}
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = client.Close()
+	}()
+	<-client.closed
+	for i := range later {
+		client.answerBesideReader(&stream, answer(fmt.Sprintf("later-%d", i)))
+	}
+	close(release)
+	stream.endStream()
+	select {
+	case <-closed:
+	case <-time.After(readerHeldTimeout):
+		t.Fatal("Close did not return")
+	}
+	close(got)
+	for id := range got {
+		if id != "first" {
+			t.Errorf("the server got the answer %s, handed over once Close had begun", id)
+		}
+	}
+	dropped := 0
+	for _, m := range logs.logged() {
+		if strings.Contains(m, droppedAtClose) {
+			dropped++
+		}
+	}
+	if dropped != later {
+		t.Errorf("%d answers were logged as dropped at Close; want the %d handed over once it had begun", dropped, later)
+	}
+}
+
+// What Close posts of a stream's answers is a prefix of what its reader
+// read, in order: once Close has begun nothing more is queued, so an answer
+// the reader could not queue in time is dropped with every one after it.
+// Many streams owe answers, the server takes each within a few milliseconds,
+// and Close lands at a random instant.
+func TestStreamableHTTP_WhatCloseSendsIsAPrefixOfWhatWasRead(t *testing.T) {
+	const rounds, calls, pings = 20, 24, 12
+	for round := range rounds {
+		var mu sync.Mutex
+		got := map[string][]int{} // a call's id: the pings answered, in arrival order
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			switch body["method"] {
+			case "tools/call":
+				w.Header().Set("Content-Type", "text/event-stream")
+				for i := range pings {
+					fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":\"%v/%d\",\"method\":\"ping\"}\n\n", body["id"], i)
+					w.(http.Flusher).Flush()
+					if i%4 == 0 {
+						time.Sleep(time.Duration(rand.IntN(3)) * time.Millisecond)
+					}
+				}
+				fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%v,\"result\":{}}\n\n", body["id"])
+			case nil:
+				time.Sleep(time.Duration(rand.IntN(4)) * time.Millisecond)
+				id, _ := body["id"].(string)
+				call, ping, _ := strings.Cut(id, "/")
+				n, _ := strconv.Atoi(ping)
+				mu.Lock()
+				got[call] = append(got[call], n)
+				mu.Unlock()
+				w.WriteHeader(http.StatusAccepted)
+			default:
+				w.WriteHeader(http.StatusAccepted)
+			}
+		}))
+		client, err := NewStreamableHTTP(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := client.Start(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		for i := range calls {
+			wg.Go(func() {
+				_, _ = client.SendRequest(t.Context(), JSONRPCRequest{JSONRPC: "2.0", ID: mcp.NewRequestId(int64(i + 1)), Method: "tools/call"})
+			})
+		}
+		time.Sleep(time.Duration(rand.IntN(60)) * time.Millisecond)
+		closeWithin(t, client, readerHeldTimeout)
+		wg.Wait()
+		server.Close()
+		for call, seq := range got {
+			for i, n := range seq {
+				if n != i {
+					t.Fatalf("round %d, call %s: the server got the answers to pings %v; want a prefix of the %d read, in order", round, call, seq, pings)
+				}
+			}
+		}
+	}
 }
 
 // The answers a stream's reader owes wait for none of another stream's: a

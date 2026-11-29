@@ -425,6 +425,11 @@ func (c *SSE) streamError() error {
 	if c.closed.Load() {
 		return errSSEClosed
 	}
+	return c.streamEndError()
+}
+
+// streamEndError is streamError for a stream that ended without Close.
+func (c *SSE) streamEndError() error {
 	if c.ended.Load() {
 		if cause := c.streamEndCause(); cause != nil {
 			return fmt.Errorf("%w: %w", errStreamEnded, cause)
@@ -672,14 +677,9 @@ func (c *SSE) SendRequest(
 // Close shuts down the SSE client connection and cleans up any pending responses.
 // Returns an error if the shutdown process fails.
 func (c *SSE) Close() error {
-	// The answers queued before Close are posted first, while the stream
-	// they are owed on still lives, for closeAnswersTimeout at most.
-	flush, cancel := context.WithTimeout(c.answers, closeAnswersTimeout)
-	c.flushAnswers(flush)
-	cancel()
-
 	// Synchronize the closed transition with Start's canceler publication so
 	// an in-flight start cannot escape shutdown with a live request context.
+	// Closed comes first, so every request and notification is refused.
 	c.lifecycleMu.Lock()
 	if c.closed.Load() {
 		c.lifecycleMu.Unlock()
@@ -689,6 +689,20 @@ func (c *SSE) Close() error {
 	cancelSSEStream := c.cancelSSEStream
 	c.lifecycleMu.Unlock()
 
+	// The requests waiting fail now: nothing reads their answers any more.
+	c.mu.Lock()
+	for _, ch := range c.responses {
+		close(ch)
+	}
+	c.responses = make(map[responseKey]chan *JSONRPCResponse)
+	c.mu.Unlock()
+
+	// The answers queued before Close are posted, while the stream they are
+	// owed on still lives, for closeAnswersTimeout at most.
+	flush, cancel := context.WithTimeout(c.answers, closeAnswersTimeout)
+	c.flushAnswers(flush)
+	cancel()
+
 	if cancelSSEStream != nil {
 		// It could stop the sse stream body, to quit the readSSE loop immediately
 		// Also, it could quit start() immediately if not receiving the endpoint
@@ -697,15 +711,6 @@ func (c *SSE) Close() error {
 	if c.stopAnswers != nil {
 		c.stopAnswers()
 	}
-
-	// Clean up any pending responses
-	c.mu.Lock()
-	for _, ch := range c.responses {
-		close(ch)
-	}
-	c.responses = make(map[responseKey]chan *JSONRPCResponse)
-	c.mu.Unlock()
-
 	return nil
 }
 
@@ -739,7 +744,11 @@ func (c *SSE) post(ctx context.Context, body []byte, what string) error {
 	c.mu.RLock()
 	endpoint, target, stream := c.endpoint, c.endpointURL, c.stream
 	c.mu.RUnlock()
+	return c.postTo(ctx, endpoint, target, stream, body, what)
+}
 
+// postTo is post to endpoint, whose String is target, ending with stream.
+func (c *SSE) postTo(ctx context.Context, endpoint *url.URL, target string, stream context.Context, body []byte, what string) error {
 	if endpoint == nil {
 		return errors.New("endpoint not received")
 	}

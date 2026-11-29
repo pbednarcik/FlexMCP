@@ -1,11 +1,15 @@
 package transport
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -104,9 +108,9 @@ func pings(n int) []string {
 }
 
 // startSSE is an SSE transport started against server, closed at cleanup.
-func startSSE(t *testing.T, server *httptest.Server) *SSE {
+func startSSE(t *testing.T, server *httptest.Server, options ...ClientOption) *SSE {
 	t.Helper()
-	client, err := NewSSE(server.URL + "/sse")
+	client, err := NewSSE(server.URL+"/sse", options...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -308,11 +312,13 @@ func TestSSE_AnAnswerOwedOnAReplacedStreamIsDropped(t *testing.T) {
 }
 
 // Close ends the answer sender and a reader waiting for room in a full queue
-// of answers the server never takes: neither is left behind.
+// of answers the server never takes: neither is left behind, and each drops
+// what it holds with a log line.
 func TestSSE_CloseEndsTheSenderAndAReaderWaitingForRoom(t *testing.T) {
 	labelGoroutines(t)
 	server := &answeringSSEServer{before: pings(1 + maxReaderAnswersQueued + 8), held: func(string) bool { return true }}
-	client := startSSE(t, newAnsweringSSEServer(t, server))
+	logs := &recordingHandler{}
+	client := startSSE(t, newAnsweringSSEServer(t, server), WithSSELogger(slog.New(logs)))
 	done := listTools(t, client)
 	select {
 	case <-server.answers:
@@ -336,4 +342,104 @@ func TestSSE_CloseEndsTheSenderAndAReaderWaitingForRoom(t *testing.T) {
 	if err := <-done; err == nil || !strings.Contains(err.Error(), "closed") {
 		t.Fatalf("the call ended with %v; want it cut short by Close", err)
 	}
+	for _, line := range []string{droppedAtClose, droppedPastCloseBound} {
+		if !slices.ContainsFunc(logs.logged(), func(m string) bool { return strings.Contains(m, line) }) {
+			t.Errorf("no %q line was logged; logged %v", line, logs.logged())
+		}
+	}
+}
+
+// droppedPastCloseBound is the log line of the answers still queued once
+// Close's wait for them has ended.
+const droppedPastCloseBound = "Close's wait has ended, dropping the answers still queued"
+
+// Close refuses a request from its start, and fails those waiting for their
+// answer, before it waits for the answers queued before it, as Streamable
+// HTTP does: no request goes out while Close posts them, none waits for
+// Close's bound, and the answer to a message read meanwhile is dropped.
+func TestSSE_CloseRefusesRequestsBeforeItPostsTheAnswersQueued(t *testing.T) {
+	labelGoroutines(t)
+	answered := make(chan string, 4)
+	sent := make(chan string, 8)
+	release, late := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "event: endpoint\ndata: /message\n\nevent: message\ndata: %s\n\n", pings(1)[0])
+			w.(http.Flusher).Flush()
+			select {
+			case <-late:
+				fmt.Fprint(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"late\",\"method\":\"ping\"}\n\n")
+				w.(http.Flusher).Flush()
+			case <-r.Context().Done():
+			}
+			<-r.Context().Done()
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["method"] == nil {
+			answered <- fmt.Sprint(body["id"])
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		} else {
+			sent <- fmt.Sprint(body["method"]) // answered never
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(release) })
+	logs := &recordingHandler{}
+	client := startSSE(t, server, WithSSELogger(slog.New(logs)))
+	select {
+	case <-answered:
+	case <-time.After(readerHeldTimeout):
+		t.Fatal("the ping was never answered")
+	}
+	waiting := listTools(t, client)
+	select {
+	case <-sent:
+	case <-time.After(readerHeldTimeout):
+		t.Fatal("the request never reached the server")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		_ = client.Close()
+	}()
+	waitForFrames(t, "(*SSE).flushAnswers+", 1, "Close never waited for the answer queued before it")
+	select {
+	case err := <-waiting:
+		if !errors.Is(err, ErrTransportClosed) {
+			t.Errorf("the waiting call ended with %v; want ErrTransportClosed", err)
+		}
+	case <-time.After(closeAnswersTimeout / 4):
+		t.Error("the call waiting for its answer still waits while Close posts the answers queued")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), closeAnswersTimeout/4)
+	defer cancel()
+	if _, err := client.SendRequest(ctx, JSONRPCRequest{JSONRPC: "2.0", ID: mcp.NewRequestId(int64(8)), Method: "tools/list"}); !errors.Is(err, ErrTransportClosed) {
+		t.Errorf("a request made while Close posts the answers ended with %v; want ErrTransportClosed", err)
+	}
+	if err := client.SendNotification(t.Context(), mcp.JSONRPCNotification{JSONRPC: "2.0", Method: "notifications/progress"}); !errors.Is(err, ErrTransportClosed) {
+		t.Errorf("a notification sent while Close posts the answers ended with %v; want ErrTransportClosed", err)
+	}
+	select {
+	case method := <-sent:
+		t.Errorf("the server got %s while Close posted the answers; want nothing sent once Close has begun", method)
+	default:
+	}
+	close(late)
+	deadline := time.Now().Add(readerHeldTimeout)
+	for !slices.ContainsFunc(logs.logged(), func(m string) bool { return strings.Contains(m, droppedAtClose) }) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the answer to a ping read while Close posted the answers was not dropped; logged %v", logs.logged())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	<-closed
 }
