@@ -23,7 +23,10 @@ import (
 // with the server messages of before followed by the request's result; with
 // endAfter set, the stream ends after first. Every answer the client posts
 // to a server message is sent on answers by its id, and its POST is held,
-// when held says so, until release is closed.
+// when held says so, until release is closed. Each stream has a channel of
+// its own and the newest is sent to, as a server's session would be: a stream
+// whose client has gone, and whose end the server has not seen yet, takes
+// none of the next stream's messages.
 type answeringSSEServer struct {
 	first, before []string
 	endAfter      bool
@@ -32,12 +35,12 @@ type answeringSSEServer struct {
 	answers       chan string
 
 	once   sync.Once
+	mu     sync.Mutex
 	stream chan string
 }
 
 func newAnsweringSSEServer(t *testing.T, s *answeringSSEServer) *httptest.Server {
 	t.Helper()
-	s.stream = make(chan string, 64)
 	if s.release == nil {
 		s.release = make(chan struct{})
 	}
@@ -55,6 +58,10 @@ func (s *answeringSSEServer) releaseAnswers() { s.once.Do(func() { close(s.relea
 
 func (s *answeringSSEServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
+		stream := make(chan string, 64)
+		s.mu.Lock()
+		s.stream = stream
+		s.mu.Unlock()
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "event: endpoint\ndata: /message\n\n")
 		for _, message := range s.first {
@@ -66,7 +73,7 @@ func (s *answeringSSEServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		for {
 			select {
-			case message := <-s.stream:
+			case message := <-stream:
 				fmt.Fprintf(w, "event: message\ndata: %s\n\n", message)
 				w.(http.Flusher).Flush()
 			case <-r.Context().Done():
@@ -90,10 +97,13 @@ func (s *answeringSSEServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if id, isRequest := body["id"]; isRequest {
+		s.mu.Lock()
+		stream := s.stream
+		s.mu.Unlock()
 		for _, message := range s.before {
-			s.stream <- message
+			stream <- message
 		}
-		s.stream <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":{"tools":[]}}`, id)
+		stream <- fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":{"tools":[]}}`, id)
 	}
 	w.WriteHeader(http.StatusAccepted)
 }
