@@ -367,8 +367,14 @@ func (c *SSE) sendAnswers() {
 
 // postAnswer posts a queued answer, for 30 seconds at most; Close abandons
 // it. One owed on a stream a later attempt replaced is dropped: the endpoint
-// is the later stream's now, where the server numbers its requests afresh.
+// is the later stream's now, where the server numbers its requests afresh. A
+// panic in the caller's code the POST runs is logged, and the sender goes on.
 func (c *SSE) postAnswer(answer sseAnswer) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.logger.Error("panic posting an answer to the server", "panic", r)
+		}
+	}()
 	if c.attempt.Load() != answer.attempt {
 		c.logger.Error("Dropping an answer owed on a stream that has been replaced", "id", answer.response.ID.String())
 		return

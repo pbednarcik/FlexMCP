@@ -369,9 +369,17 @@ func (s *serverStream) endStream() {
 }
 
 // postReaderAnswer posts a queued answer, owed under session, for
-// answerTimeout at most, on answering: Close ends it only past its bound.
+// answerTimeout at most, on answering: Close ends it only past its bound. A
+// panic in the caller's code the POST runs is logged, and the sender goes on,
+// as every goroutine that runs the caller's code recovers.
 func (c *StreamableHTTP) postReaderAnswer(response *JSONRPCResponse, session string) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.logger.Error("panic posting an answer to the server", "panic", r)
+		}
+	}()
 	ctx, cancel := context.WithTimeout(c.answering, c.answerTimeout)
+	defer cancel()
 	c.postAnswer(ctx, cancel, response, session)
 }
 
