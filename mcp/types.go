@@ -4,7 +4,9 @@ package mcp
 
 import (
 	"encoding/json"
+	"encoding/json/jsontext"
 	"net/http"
+	"slices"
 
 	"github.com/yosida95/uritemplate/v3"
 )
@@ -263,6 +265,50 @@ func (p NotificationParams) MarshalJSON() ([]byte, error) {
 	}
 
 	return json.Marshal(m)
+}
+
+// MarshalJSONTo writes the params into enc as MarshalJSON writes them. When
+// enc encodes as json.Marshal does, each member is written straight in,
+// without the map MarshalJSON builds, its boxed values and the copy of its
+// bytes; otherwise MarshalJSON's bytes are written.
+func (p NotificationParams) MarshalJSONTo(enc *jsontext.Encoder) error {
+	if !encodesAsMarshal(enc) {
+		encoded, err := p.MarshalJSON()
+		if err != nil {
+			return err
+		}
+		return enc.WriteValue(encoded)
+	}
+	// Most params have a few members: their keys fit on the stack.
+	var fixed [8]string
+	keys := fixed[:0]
+	for key := range p.AdditionalFields {
+		if key != "_meta" {
+			keys = append(keys, key)
+		}
+	}
+	if p.Meta != nil {
+		keys = append(keys, "_meta")
+	}
+	slices.Sort(keys)
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return err
+	}
+	for _, key := range keys {
+		if err := writeMetaName(enc, key); err != nil {
+			return err
+		}
+		var err error
+		if key == "_meta" {
+			err = writeObjectAny(enc, p.Meta)
+		} else {
+			err = writeAny(enc, p.AdditionalFields[key])
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return enc.WriteToken(jsontext.EndObject)
 }
 
 // UnmarshalJSON implements custom JSON unmarshaling. The params hold the

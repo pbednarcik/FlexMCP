@@ -379,3 +379,10 @@ func TestToolMarshalJSONToWritesEveryField(t *testing.T) {
 	filled(reflect.ValueOf(&schema).Elem(), 8)
 	compare(t, "every ToolArgumentsSchema field", schemaByMap(schema), &schema)
 }
+
+// NotificationParams.MarshalJSONTo writes the params' two fields itself, as
+// MarshalJSON writes them: a field added to NotificationParams must be
+// written there too, and this count moved with it.
+func TestNotificationParamsMarshalJSONToKnowsEveryField(t *testing.T) {
+	assert.Equal(t, 2, reflect.TypeFor[NotificationParams]().NumField(), "fields NotificationParams.MarshalJSONTo writes")
+}
