@@ -46,7 +46,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 
 		cursor := sseCursor{session: session}
 		delivered := false
-		stream := serverStream{session: session}
+		stream := serverStream{session: session, done: ctx.Done()}
 		defer stream.endStream()
 		handle := func(event string, data []byte) {
 			// data is the reader's buffer, valid until handle returns: every

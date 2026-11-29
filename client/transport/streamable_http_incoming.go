@@ -169,13 +169,16 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 	return true, nil
 }
 
-// serverStream is what a stream's reader keeps: the session its messages
-// are owed under, the one its request went out under, and the sender of the
-// answers it owes itself, started on the first. A server numbers its requests
-// per session, so an answer under another would answer some other request.
+// serverStream is what a stream's reader keeps, and only it touches: the
+// session its messages are owed under, the one its request went out under,
+// its context's done, the sender of the answers it owes itself, started on
+// the first, and whether it has ended. A server numbers its requests per
+// session, so an answer under another would answer some other request.
 type serverStream struct {
 	session string
+	done    <-chan struct{}
 	sender  *answerSender
+	ended   bool
 }
 
 // answerSender posts one stream's answers, up to maxReaderAnswersQueued
@@ -197,16 +200,16 @@ const (
 	senderDone
 )
 
-// openStream is a stream owed under the current session.
-func (c *StreamableHTTP) openStream() serverStream {
+// openStream is a stream on ctx owed under the current session.
+func (c *StreamableHTTP) openStream(ctx context.Context) serverStream {
 	session, _ := c.sessionID.Load().(string)
-	return serverStream{session: session}
+	return serverStream{session: session, done: ctx.Done()}
 }
 
 // handleIncomingRequest serves a request the server sent on no stream of the
 // transport's, owed under the current session.
 func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSONRPCRequest) {
-	stream := c.openStream()
+	stream := c.openStream(ctx)
 	defer stream.endStream()
 	c.serveRequest(ctx, request, &stream)
 }
@@ -326,43 +329,58 @@ func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResp
 // it makes without a handler, to the stream's answer sender, and the reader
 // reads on: a server slow to take the POST would otherwise hold the stream
 // for up to answerTimeout. Each stream has a sender of its own, which posts
-// its answers in the order read, each for answerTimeout at most. With
-// maxReaderAnswersQueued queued, the reader waits for room, watching Close
-// but not its stream's context, as the answer outlives the stream
-// (answerServer): a ping MUST be answered. Close posts those queued by then
-// (awaitReaderAnswers); once it has begun nothing more is queued, and each
-// answer dropped is logged, outside queueMu as the logger may call Close, so
-// what it posts is a prefix of what was read.
+// its answers in the order read, each for answerTimeout at most, and past the
+// stream's end (answerServer): a ping MUST be answered. With
+// maxReaderAnswersQueued queued, the reader waits for room until Close or its
+// stream's context ends, which ends the stream (endStream). Close posts those
+// queued by then (awaitReaderAnswers); once it has begun, or the stream has
+// ended, nothing more is queued, and each answer dropped is logged (outside
+// queueMu: the logger may call Close), so Close posts a prefix of what was read.
 func (c *StreamableHTTP) answerBesideReader(stream *serverStream, response *JSONRPCResponse) {
-	if !c.queueAnswer(stream, response) {
+	switch queued, ended := c.queueAnswer(stream, response); {
+	case ended:
+		c.logger.Error("dropping an answer not queued before its stream ended", "id", response.ID.String())
+	case !queued:
 		c.dropAtClose(response)
 	}
 }
 
 // queueAnswer queues response for stream's sender under queueMu.RLock,
-// unless Close has begun; every wait in it watches closed.
-func (c *StreamableHTTP) queueAnswer(stream *serverStream, response *JSONRPCResponse) bool {
+// unless Close has begun or (ended) the stream has; each wait watches closed.
+func (c *StreamableHTTP) queueAnswer(stream *serverStream, response *JSONRPCResponse) (queued, ended bool) {
 	c.queueMu.RLock()
 	defer c.queueMu.RUnlock()
 	select {
 	case <-c.closed:
-		return false
+		return false, false
 	default:
+	}
+	if stream.ended {
+		return false, true
 	}
 	if stream.sender == nil {
 		sender := c.newAnswerSender()
 		if !c.startAnswerSender(sender, stream.session) {
-			return false
+			return false, false
 		}
 		stream.sender = sender
 	}
 	stream.sender.owed.Add(1)
 	select {
 	case stream.sender.answers <- response:
-		return true
+		return true, false
+	default:
+	}
+	select {
+	case stream.sender.answers <- response:
+		return true, false
 	case <-c.closed:
 		stream.sender.owed.Add(-1)
-		return false
+		return false, false
+	case <-stream.done:
+		stream.sender.owed.Add(-1)
+		stream.endStream()
+		return false, true
 	}
 }
 
@@ -442,14 +460,16 @@ func (c *StreamableHTTP) sendReaderAnswers(s *answerSender, session string) {
 	}
 }
 
-// endStream ends s. Its sender, with answers still owed, lingers to post them
+// endStream ends s, once. Its sender, with answers owed, lingers to post them
 // in a slot of lingerSlots; with none free it drops them, the one in flight
 // too, so a server that ends streams and takes no answer costs no more.
 func (s *serverStream) endStream() {
 	a := s.sender
-	if a == nil {
+	if s.ended || a == nil {
+		s.ended = true
 		return
 	}
+	s.ended = true
 	if a.owed.Load() > 0 {
 		select {
 		case a.c.lingerSlots <- struct{}{}:

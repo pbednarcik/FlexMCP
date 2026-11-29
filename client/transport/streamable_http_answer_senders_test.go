@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -223,6 +224,81 @@ func TestStreamableHTTP_CallsThatGiveUpLeaveNoMoreSendersThanTheBound(t *testing
 		t.Errorf("no ended stream's answer was logged as dropped: %v", logs.logged())
 	}
 }
+
+// Calls that give up while their streams' readers wait for room leave no
+// more than maxLingeringSenders senders: a reader stops waiting once its
+// stream's context ends, and the stream ends, its sender lingering or cut.
+// Each stream owes more answers than its queue and its sender's POST hold,
+// and the server holds every answer's POST. The test's goroutines, the
+// server's included, stay a few per POST held.
+func TestStreamableHTTP_CallsThatGiveUpOnAFullQueueLeaveNoMoreSendersThanTheBound(t *testing.T) {
+	labelGoroutines(t)
+	const calls, owed, perPOST = maxLingeringSenders + maxLingeringSenders/2, maxReaderAnswersQueued + 4, 6
+	var held atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			return
+		}
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch body["method"] {
+		case nil:
+			held.Add(1)
+			defer held.Add(-1)
+			<-r.Context().Done()
+		case "tools/call":
+			w.Header().Set("Content-Type", "text/event-stream")
+			for i := range owed {
+				fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":\"m-%v-%d\",\"method\":5}\n\n", body["id"], i)
+			}
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	t.Cleanup(server.Close)
+	hc := &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 2 * calls}}
+	t.Cleanup(hc.CloseIdleConnections)
+	logs := &recordingHandler{}
+	client, err := NewStreamableHTTP(server.URL, WithHTTPBasicClient(hc), WithLogger(slog.New(logs)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.answerTimeout = 2 * time.Second
+	t.Cleanup(func() { _ = client.Close() })
+	var wg sync.WaitGroup
+	for i := 1; i <= calls; i++ {
+		wg.Go(func() {
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			defer cancel()
+			_ = sendCall(ctx, client, int64(i))
+		})
+	}
+	wg.Wait()
+	senders := func() int { return framesIn(t, "(*StreamableHTTP).sendReaderAnswers+") }
+	waiting := func() int { return framesIn(t, "(*StreamableHTTP).queueAnswer+") }
+	waitUntil(t, func() bool {
+		return held.Load() <= maxLingeringSenders && senders() <= maxLingeringSenders && waiting() == 0 &&
+			framesIn(t, "") <= perPOST*maxLingeringSenders
+	}, func() string {
+		return fmt.Sprintf("after %d calls that gave up on full queues the server holds %d answers' POSTs; %d senders, %d readers waiting for room and %d goroutines in all are alive; want at most %d, %d, none and %d",
+			calls, held.Load(), senders(), waiting(), framesIn(t, ""), maxLingeringSenders, maxLingeringSenders, perPOST*maxLingeringSenders)
+	})
+	if n := countLogged(logs, droppedLingering); n == 0 {
+		t.Errorf("no ended stream's answer was logged as dropped: %v", logs.logged())
+	}
+	if n := countLogged(logs, droppedAtStreamEnd); n < calls {
+		t.Errorf("%d answers the readers waited to queue were logged as dropped; want at least %d, one per stream", n, calls)
+	}
+	if n := countLogged(logs, "panic"); n != 0 {
+		t.Errorf("%d panics were logged: %v", n, logs.logged())
+	}
+}
+
+// droppedAtStreamEnd is the log line of an answer a reader waited to queue
+// until its stream's context ended.
+const droppedAtStreamEnd = "dropping an answer not queued before its stream ended"
 
 // countLogged counts the messages logs kept that hold line.
 func countLogged(logs *recordingHandler, line string) int {
