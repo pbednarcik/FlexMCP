@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -186,4 +187,99 @@ func TestTaskStore_ADroppedTaskStopsItsTimer(t *testing.T) {
 	require.False(t, kept, "the task that ended first is dropped")
 	require.NotNil(t, timer, "the task's TTL timer")
 	assert.False(t, timer.Stop(), "the dropped task's timer was still running")
+}
+
+// A task that expired while working, then ended, is not counted against the
+// bound: it is no longer kept, and does not push out a task that is.
+func TestTaskStore_ATaskExpiredWhileWorkingIsNotCounted(t *testing.T) {
+	const bound = defaultMemoryTasksMaxEnded
+	s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
+	ctx := t.Context()
+	for i := range bound {
+		entry, err := s.createTask(ctx, fmt.Sprintf("ended %d", i), "tool", nil, nil)
+		require.NoError(t, err)
+		s.completeTask(entry, mcp.NewToolResultText("ok"), nil)
+	}
+	working, err := s.createTask(ctx, "expired while working", "tool", nil, nil)
+	require.NoError(t, err)
+	s.expireTask("expired while working", working)
+	s.completeTask(working, mcp.NewToolResultText("ok"), nil)
+
+	_, _, err = s.getTask(ctx, "ended 0")
+	assert.NoError(t, err, "the first of the %d ended tasks kept", bound)
+	s.tasksMu.RLock()
+	counted := s.endedTasks.Len()
+	s.tasksMu.RUnlock()
+	assert.Equal(t, bound, counted, "ended tasks counted")
+}
+
+// A tasks/result blocked on a working task answers the task's result once
+// it ends, though the tasks that end after it push it out of the store
+// before the waiter runs: the waiter holds the task it found. On one P the
+// waiter runs only once the others have ended; on every P, now and then.
+func TestTaskStore_AWaitingResultKeepsItsTask(t *testing.T) {
+	const bound = defaultMemoryTasksMaxEnded
+	for _, tc := range []struct {
+		name  string
+		procs int
+		runs  int
+	}{
+		{"one P", 1, 20},
+		{"every P", runtime.GOMAXPROCS(0), 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(tc.procs))
+			lost := 0
+			for range tc.runs {
+				s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true), WithMaxConcurrentTasks(0))
+				ctx := t.Context()
+				target, err := s.createTask(ctx, "target", "tool", nil, nil)
+				require.NoError(t, err)
+				others := make([]*taskEntry, bound)
+				for i := range others {
+					others[i], err = s.createTask(ctx, fmt.Sprintf("other %d", i), "tool", nil, nil)
+					require.NoError(t, err)
+				}
+				answer := make(chan *requestError, 1)
+				go func() {
+					_, reqErr := s.handleTaskResult(ctx, 1, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: "target"}})
+					answer <- reqErr
+				}()
+				time.Sleep(5 * time.Millisecond) // the waiter blocks on the working task
+				s.completeTask(target, mcp.NewToolResultText("ok"), nil)
+				for _, other := range others {
+					s.completeTask(other, mcp.NewToolResultText("ok"), nil)
+				}
+				if reqErr := <-answer; reqErr != nil {
+					lost++
+				}
+			}
+			assert.Zero(t, lost, "on %d P: of %d tasks/result waiting on a task that %d others pushed out as they ended, %d answered an error",
+				tc.procs, tc.runs, bound, lost)
+		})
+	}
+}
+
+// A tasks/result blocked on a working task whose TTL passes meanwhile
+// answers what tasks/get answers for the task: that it has expired, not its
+// cancellation or a result.
+func TestTaskStore_AWaitingResultAnswersItsTaskExpired(t *testing.T) {
+	s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
+	ctx := t.Context()
+	entry, err := s.createTask(ctx, "expires", "tool", nil, nil)
+	require.NoError(t, err)
+	answer := make(chan *requestError, 1)
+	go func() {
+		_, reqErr := s.handleTaskResult(ctx, 1, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: "expires"}})
+		answer <- reqErr
+	}()
+	time.Sleep(5 * time.Millisecond) // the waiter blocks on the working task
+	s.expireTask("expires", entry)
+	s.markTaskCancelled(ctx, entry) // its handler saw its context end
+	reqErr := <-answer
+	require.NotNil(t, reqErr, "tasks/result for a task that expired as it waited")
+	assert.Equal(t, mcp.INVALID_PARAMS, reqErr.code)
+	assert.EqualError(t, reqErr.err, "task has expired")
+	_, _, err = s.getTask(ctx, "expires")
+	assert.EqualError(t, err, "task has expired", "tasks/get")
 }

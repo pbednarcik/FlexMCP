@@ -365,16 +365,19 @@ func WithMaxConcurrentTasks(limit int) ServerOption {
 // asking for a longer TTL, or none, gets this one, and the task reports the
 // TTL it got. A task's result is held in memory until its TTL passes, and a
 // client that polls rather than listens may never fetch it, so a server
-// open to many clients wants a bound. Without the option a task is kept
-// for as long as its request asks, and for good when it asks nothing, as
-// the other SDKs' stores keep theirs; zero or less says the same. That
-// includes a task that ended at once, its arguments failing validation or
-// a hook of its creation panicking: it is kept like any other.
+// open to many clients wants a bound. Without the option a task gets the
+// TTL its request asks, and none when it asks nothing; zero or less says
+// the same. That includes a task that ended at once, its arguments failing
+// validation or a hook of its creation panicking.
 //
-// Whatever the TTL, a server keeps at most 1,000 ended tasks, as
-// [MemoryTasks] does by default: past that, the one that ended first is
-// forgotten, and a poll for it answers that it is not found. A task still
-// working is never forgotten for it.
+// A TTL is the most a task is kept, not a promise to keep it. Whatever the
+// TTL, a server keeps at most 1,000 ended tasks, as [MemoryTasks] does by
+// default, for all its clients together: a task is kept until its TTL
+// passes or until 1,000 tasks that ended after it push it out, whichever
+// comes first, and a poll for it then answers that it is not found. A task
+// still working is never pushed out, and a tasks/result waiting on it gets
+// its result once it ends, though the task is pushed out then; one whose TTL
+// passes first has expired.
 func WithTaskTTL(d time.Duration) ServerOption {
 	return func(s *MCPServer) {
 		s.taskTTL = d

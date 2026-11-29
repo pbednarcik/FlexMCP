@@ -51,6 +51,9 @@ type taskEntry struct {
 	// has been given back: once, when the handler has returned.
 	slotReleased     bool
 	outputSchemaKept bool // see outputSchema
+	// expired, under tasksMu, says the task's TTL passed and expireTask
+	// removed it.
+	expired bool
 }
 
 //
@@ -120,7 +123,7 @@ func (s *MCPServer) handleTaskResult(
 	id any,
 	request mcp.TaskResultRequest,
 ) (*mcp.TaskResultResult, *requestError) {
-	task, done, err := s.getTask(ctx, request.Params.TaskId)
+	entry, err := s.getTaskEntry(ctx, request.Params.TaskId)
 	if err != nil {
 		return nil, &requestError{
 			id:   id,
@@ -128,11 +131,16 @@ func (s *MCPServer) handleTaskResult(
 			err:  err,
 		}
 	}
+	s.tasksMu.RLock()
+	terminal := entry.task.Status.IsTerminal()
+	s.tasksMu.RUnlock()
 
-	// Wait for task completion if not terminal
-	if !task.Status.IsTerminal() {
+	// Wait for task completion if not terminal. The result is read from the
+	// entry found working, not looked up again: once ended, the task may be
+	// forgotten for the bound before this request runs again.
+	if !terminal {
 		select {
-		case <-done:
+		case <-entry.done:
 			// Task completed
 		case <-ctx.Done():
 			return nil, &requestError{
@@ -143,8 +151,18 @@ func (s *MCPServer) handleTaskResult(
 		}
 	}
 
-	// Re-fetch the task entry to get the final result/error under lock
-	entry, err := s.getTaskEntry(ctx, request.Params.TaskId)
+	// Read result and error under lock. A task that expired meanwhile
+	// answers as tasks/get answers for it.
+	s.tasksMu.RLock()
+	if entry.expired {
+		err = s.taskUnreachableLocked(entry.task.TaskId, entry.sessionID)
+	}
+	storedResult := entry.result
+	resultErr := entry.resultErr
+	taskID := entry.task.TaskId
+	cancelled := entry.task.Status == mcp.TaskStatusCancelled
+	s.tasksMu.RUnlock()
+
 	if err != nil {
 		return nil, &requestError{
 			id:   id,
@@ -152,14 +170,6 @@ func (s *MCPServer) handleTaskResult(
 			err:  err,
 		}
 	}
-
-	// Read result and error under lock
-	s.tasksMu.RLock()
-	storedResult := entry.result
-	resultErr := entry.resultErr
-	taskID := entry.task.TaskId
-	cancelled := entry.task.Status == mcp.TaskStatusCancelled
-	s.tasksMu.RUnlock()
 
 	// A cancelled task answers an error, whichever way the cancel came.
 	if cancelled {
@@ -303,15 +313,15 @@ func (s *MCPServer) newTask(ctx context.Context, taskID string, toolName string,
 
 	// Insert the task atomically with the count
 	s.tasks[taskID] = entry
+	// The TTL runs from creation, before the hooks: a task whose creation
+	// fails below still expires. Its timer is set with the insert, so no one
+	// finds the task stored without it.
+	if ttl != nil && *ttl > 0 {
+		s.scheduleTaskCleanupLocked(taskID, entry, *ttl)
+	}
 	// With no hooks there is nothing to wait for.
 	entry.createdHookDone = s.taskHooks == nil
 	s.tasksMu.Unlock()
-
-	// The TTL runs from creation, before the hooks: a task whose creation
-	// fails below still expires.
-	if ttl != nil && *ttl > 0 {
-		s.scheduleTaskCleanup(taskID, entry, *ttl)
-	}
 
 	// Fire task created hook, outside the lock: a hook may take time, or
 	// read task state through the server.
@@ -614,14 +624,18 @@ func (s *MCPServer) cancelTask(ctx context.Context, taskID string) error {
 }
 
 // scheduleTaskCleanup arranges for the task to be ended and removed from
-// storage once its TTL passes, so clients have the full TTL window to
-// retrieve results. A timer, not a goroutine: a server keeping many tasks
-// for a long time would park a stack each, and kept on the entry, so that a
-// task forgotten before its TTL stops it. It only performs cleanup if the
-// stored task entry still matches expected.
+// storage once its TTL passes, at the latest. A timer, not a goroutine: a
+// server keeping many tasks for a long time would park a stack each, and
+// kept on the entry, so that a task forgotten before its TTL stops it. It
+// only performs cleanup if the stored task entry still matches expected.
 func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlMs int64) {
 	s.tasksMu.Lock()
 	defer s.tasksMu.Unlock()
+	s.scheduleTaskCleanupLocked(taskID, expected, ttlMs)
+}
+
+// scheduleTaskCleanupLocked is scheduleTaskCleanup under tasksMu.
+func (s *MCPServer) scheduleTaskCleanupLocked(taskID string, expected *taskEntry, ttlMs int64) {
 	expected.expiry = time.AfterFunc(time.Duration(ttlMs)*time.Millisecond, func() { s.expireTask(taskID, expected) })
 }
 
@@ -663,6 +677,7 @@ func (s *MCPServer) expireTask(taskID string, expected *taskEntry) {
 		s.tasksMu.Unlock()
 		return
 	}
+	entry.expired = true
 	if !entry.completed {
 		cancel = entry.cancelFunc
 	}
