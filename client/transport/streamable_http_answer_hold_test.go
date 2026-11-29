@@ -277,6 +277,7 @@ func TestStreamableHTTP_AHeaderFunctionsRequestDoesNotSpareAnAnswerFromACut(t *t
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = client.Close() })
 	if err := sendCall(t.Context(), client, 1); err != nil {
 		t.Fatal(err)
 	}
@@ -325,6 +326,7 @@ func fetchOn(ctx context.Context, fetch *http.Client, url string) {
 // costs that POST's slot of sparedSlots until its answerTimeout, no longer.
 func TestStreamableHTTP_AWrappingRoundTrippersRequestSparesAnAnswerForItsTimeoutAtMost(t *testing.T) {
 	var held atomic.Int32
+	var arrived atomic.Int64 // when the answer's POST reached the server
 	release := make(chan struct{})
 	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	t.Cleanup(other.Close)
@@ -338,6 +340,7 @@ func TestStreamableHTTP_AWrappingRoundTrippersRequestSparesAnAnswerForItsTimeout
 		case "tools/call":
 			pingThenResult(w, body["id"])
 		case nil:
+			arrived.CompareAndSwap(0, time.Now().UnixNano())
 			held.Add(1)
 			defer held.Add(-1)
 			select {
@@ -354,18 +357,30 @@ func TestStreamableHTTP_AWrappingRoundTrippersRequestSparesAnAnswerForItsTimeout
 	t.Cleanup(fetch.CloseIdleConnections)
 	client := wrappingClient(t, server.URL, func(req *http.Request) { fetchOn(req.Context(), fetch, other.URL) })
 	client.answerTimeout = 2 * time.Second
+	t.Cleanup(func() { _ = client.Close() })
 	if err := sendCall(t.Context(), client, 1); err != nil {
 		t.Fatal(err)
 	}
 	waitUntil(t, func() bool { return held.Load() == 1 }, func() string { return "the answer's POST never reached the server" })
 	closeWithin(t, client, readerHeldTimeout)
-	if n := len(client.sparedSlots); n > 1 {
-		t.Fatalf("Close's cut spared %d answer POSTs; want 1 at most, the one the server holds", n)
+	// Close's cut spared the POST the server holds, unless the POST's timeout
+	// ended it first, which a slow Close allows.
+	if time.Since(time.Unix(0, arrived.Load())) < client.answerTimeout-200*time.Millisecond {
+		if n := len(client.sparedSlots); n != 1 {
+			t.Fatalf("Close's cut spared %d answer POSTs; want 1, the one the server holds", n)
+		}
 	}
-	waitUntil(t, func() bool { return held.Load() == 0 && len(client.sparedSlots) == 0 }, func() string {
-		return fmt.Sprintf("past the answer's timeout the server holds %d answer POSTs and %d spared slots are taken; want 0 and 0",
-			held.Load(), len(client.sparedSlots))
-	})
+	// The POST's timeout began before it reached the server, so it ends
+	// within answerTimeout of that, and slack is for the scheduler.
+	const slack = 500 * time.Millisecond
+	deadline := time.Unix(0, arrived.Load()).Add(client.answerTimeout + slack)
+	for held.Load() != 0 || len(client.sparedSlots) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("%v after the answer's POST reached the server, %v past its timeout of %v, the server holds %d answer POSTs and %d spared slots are taken; want 0 and 0",
+				time.Since(time.Unix(0, arrived.Load())), time.Since(deadline)+slack, client.answerTimeout, held.Load(), len(client.sparedSlots))
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // A request such a RoundTripper makes on context.WithoutCancel of the POST's
@@ -423,8 +438,8 @@ func TestStreamableHTTP_AWrappingRoundTrippersDetachedRequestIsHeldForTheHoldsTi
 	client.stopAnswering()
 	select {
 	case held := <-fetched:
-		if held > closeAnswersTimeout/2 {
-			t.Fatalf("the reader of the RoundTripper's request was held %v after the answer's cut; want a tenth of %v at most", held, closeAnswersTimeout)
+		if held > closeAnswersTimeout/5 {
+			t.Fatalf("the reader of the RoundTripper's request was held %v after the answer's cut; want a tenth of %v, and a fifth at most", held, closeAnswersTimeout)
 		}
 	case <-time.After(readerHeldTimeout):
 		t.Fatal("the RoundTripper's request never returned: its reader waits for the round trip that waits for it")
