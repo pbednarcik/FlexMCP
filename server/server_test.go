@@ -2460,6 +2460,25 @@ func TestMCPServer_ToolHandlerPreservesJSONRPCError(t *testing.T) {
 	}, errorResponse.Error.Data)
 }
 
+// A -32042 with no elicitations, as a client rebuilds one whose urls it
+// could not check, goes to a legacy client with an empty list: elicitations
+// is an array on the wire, never null.
+func TestMCPServer_AnEmptyURLElicitationRequiredErrorSendsAnEmptyList(t *testing.T) {
+	server := NewMCPServer("test-server", "1.0.0")
+	server.AddTool(
+		mcp.NewTool("authorize"),
+		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return nil, mcp.URLElicitationRequiredError{}
+		},
+	)
+
+	response := server.HandleMessage(t.Context(), []byte(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"authorize"}}`))
+
+	wire, err := json.Marshal(response)
+	require.NoError(t, err)
+	assert.Equal(t, `{"jsonrpc":"2.0","id":4,"error":{"code":-32042,"message":"URL elicitation required: 0 elicitation(s) needed","data":{"elicitations":[]}}}`, string(wire))
+}
+
 func TestMCPServer_ToolHandlerErrorDefaultsToInternalError(t *testing.T) {
 	handlerErr := errors.New("tool call failed")
 

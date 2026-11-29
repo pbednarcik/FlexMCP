@@ -51,13 +51,18 @@ func (e URLElicitationRequiredError) Error() string {
 }
 
 func (e URLElicitationRequiredError) JSONRPCError() JSONRPCError {
+	// An array on the wire, empty rather than null.
+	elicitations := e.Elicitations
+	if elicitations == nil {
+		elicitations = []ElicitationParams{}
+	}
 	return JSONRPCError{
 		JSONRPC: JSONRPC_VERSION,
 		Error: JSONRPCErrorDetails{
 			Code:    URL_ELICITATION_REQUIRED,
 			Message: e.Error(),
 			Data: map[string]any{
-				"elicitations": e.Elicitations,
+				"elicitations": elicitations,
 			},
 		},
 	}
