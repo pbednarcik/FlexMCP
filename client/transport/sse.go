@@ -819,7 +819,11 @@ func (c *SSE) setHeaders(ctx context.Context, req *http.Request) error {
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
 	}
+	// Never a token a proxy reads in clear, checked before it is read.
 	if c.oauthHandler != nil {
+		if tokenProxiedInClear(c.httpClient, req) {
+			return errTokenProxied(req)
+		}
 		authHeader, err := c.oauthHandler.authorizationHeader(ctx, c.oauthRecipient)
 		if err != nil {
 			// An authorization error is returned as one the client can handle.

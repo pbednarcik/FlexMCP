@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"strings"
 )
@@ -114,6 +115,32 @@ func tokenMayTravelTo(rawURL string) bool {
 	host := u.Hostname()
 	ip := net.ParseIP(host)
 	return host == "localhost" || (ip != nil && ip.IsLoopback())
+}
+
+// tokenProxiedInClear reports whether req, over plain http, goes through a
+// proxy client's transport names, which would read a token in clear whatever
+// tokenMayTravelTo says. Only an *http.Transport's Proxy is asked, the
+// default one's included (ErrInsecureResource); a Proxy that fails fails the
+// request, which then sends nothing.
+func tokenProxiedInClear(client *http.Client, req *http.Request) bool {
+	if req.URL.Scheme != "http" {
+		return false
+	}
+	roundTripper := client.Transport
+	if roundTripper == nil {
+		roundTripper = http.DefaultTransport
+	}
+	transport, ok := roundTripper.(*http.Transport)
+	if !ok || transport.Proxy == nil {
+		return false
+	}
+	proxy, err := transport.Proxy(req)
+	return err == nil && proxy != nil
+}
+
+// errTokenProxied refuses a token to a request tokenProxiedInClear proxies.
+func errTokenProxied(req *http.Request) error {
+	return fmt.Errorf("%w: %s goes through an http proxy", ErrInsecureResource, req.URL.Redacted())
 }
 
 // redactedURL is rawURL with its password, if any, masked, for an error to

@@ -60,8 +60,10 @@ func originBoundClient(client *http.Client) *http.Client {
 		}
 		// The origin's host compares in any case, as Go compares it when it
 		// keeps the Authorization header across a redirect, but a token may
-		// travel to localhost only in lower case (tokenMayTravelTo).
-		if req.Header.Get("Authorization") != "" && tokenMayTravelTo(via[0].URL.String()) && !tokenMayTravelTo(req.URL.String()) {
+		// travel to localhost only in lower case (tokenMayTravelTo), and never
+		// to a proxy, which a caller's Proxy may name for one path alone.
+		if req.Header.Get("Authorization") != "" && tokenMayTravelTo(via[0].URL.String()) &&
+			(!tokenMayTravelTo(req.URL.String()) || tokenProxiedInClear(client, req)) {
 			return fmt.Errorf("%w: redirect from %q to %q", ErrInsecureResource, via[len(via)-1].URL.Redacted(), req.URL.Redacted())
 		}
 		return nil

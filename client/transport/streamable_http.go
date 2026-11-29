@@ -787,8 +787,12 @@ func (c *StreamableHTTP) sendHTTP(
 		req.Host = c.host
 	}
 
-	// Add OAuth authorization if configured
+	// Add OAuth authorization if configured, unless a proxy would read it in
+	// clear, checked before the token is read and maybe refreshed.
 	if c.oauthHandler != nil {
+		if tokenProxiedInClear(c.httpClient, req) {
+			return nil, errTokenProxied(req)
+		}
 		authHeader, err := c.oauthHandler.authorizationHeader(ctx, c.oauthRecipient)
 		if err != nil {
 			// If we get an authorization error, return a specific error that can be handled by the client

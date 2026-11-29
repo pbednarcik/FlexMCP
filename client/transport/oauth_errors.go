@@ -59,7 +59,10 @@ var (
 	// the path reads it (MCP authorization, Communication Security, which
 	// follows OAuth 2.1 section 1.5). Loopback is a loopback IP literal or
 	// localhost in lower case: Go proxies any other spelling of it to the
-	// http proxy the environment names.
+	// http proxy the environment names. It is returned too when the Proxy of
+	// the caller's *http.Transport, as http.ProxyURL does for every host,
+	// names a proxy for a plain-http request; a RoundTripper of any other kind
+	// proxies unseen by this check.
 	ErrInsecureResource = errors.New("an access token is sent only over https, or over http to a loopback host")
 
 	// ErrRedirectLeavesOrigin is returned when a Streamable HTTP or SSE

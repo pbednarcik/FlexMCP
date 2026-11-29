@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"strconv"
@@ -285,4 +286,91 @@ type refusingTransport struct{}
 
 func (refusingTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, errors.New("no request is sent in this test")
+}
+
+// A caller's own transport may name a proxy for a loopback host too, as
+// http.ProxyURL does for every request: an access token for http://localhost
+// would reach that proxy in clear. With an *http.Transport, its Proxy is
+// asked, and a request it proxies over plain http carries no token.
+func TestAnOAuthTokenIsNeverSentToAProxyTheCallersTransportNames(t *testing.T) {
+	for _, kind := range []string{"Streamable HTTP", "SSE"} {
+		t.Run(kind, func(t *testing.T) {
+			var mu sync.Mutex
+			var seen []string
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				seen = append(seen, r.Method+" "+r.URL.String()+" Authorization="+r.Header.Get("Authorization"))
+				mu.Unlock()
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			t.Cleanup(proxy.Close)
+			proxyURL, err := url.Parse(proxy.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}}
+
+			err = sendWithToken(t, kind, "http://localhost:8080/mcp", client)
+			mu.Lock()
+			defer mu.Unlock()
+			for _, request := range seen {
+				if strings.Contains(request, "Bearer") {
+					t.Errorf("the proxy received %s; an access token must never reach it", request)
+				}
+			}
+			if !errors.Is(err, ErrInsecureResource) {
+				t.Errorf("the request failed with %v; want ErrInsecureResource", err)
+			}
+		})
+	}
+}
+
+// A caller's Proxy may name a proxy for one path of the server and not for
+// another, so a redirect on the origin, which keeps the token, is refused
+// when its target goes through a proxy over plain http.
+func TestAnOAuthTokenIsNotRedirectedThroughTheCallersProxy(t *testing.T) {
+	for _, kind := range []string{"Streamable HTTP", "SSE"} {
+		t.Run(kind, func(t *testing.T) {
+			proxied := make(chan string, 8)
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				proxied <- r.Method + " " + r.URL.String() + " Authorization=" + r.Header.Get("Authorization")
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			t.Cleanup(proxy.Close)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "/proxied", http.StatusTemporaryRedirect)
+			}))
+			t.Cleanup(server.Close)
+			proxyURL, err := url.Parse(proxy.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, port, _ := net.SplitHostPort(server.Listener.Addr().String())
+			client := &http.Client{Transport: &http.Transport{
+				Proxy: func(r *http.Request) (*url.URL, error) {
+					if r.URL.Path == "/proxied" {
+						return proxyURL, nil
+					}
+					return nil, nil
+				},
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					if addr != proxyURL.Host {
+						addr = server.Listener.Addr().String()
+					}
+					return (&net.Dialer{}).DialContext(ctx, network, addr)
+				},
+			}}
+
+			err = sendWithToken(t, kind, "http://localhost:"+port+"/mcp", client)
+			close(proxied)
+			for request := range proxied {
+				if strings.Contains(request, "Bearer") {
+					t.Errorf("the proxy received %s; an access token must never reach it", request)
+				}
+			}
+			if !errors.Is(err, ErrInsecureResource) {
+				t.Errorf("the redirect was followed with %v; want ErrInsecureResource", err)
+			}
+		})
+	}
 }
