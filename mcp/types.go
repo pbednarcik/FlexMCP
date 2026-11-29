@@ -271,6 +271,17 @@ func (p NotificationParams) MarshalJSON() ([]byte, error) {
 // enc encodes as json.Marshal does, each member is written straight in,
 // without the map MarshalJSON builds, its boxed values and the copy of its
 // bytes; otherwise MarshalJSON's bytes are written.
+//
+// Written straight in, a member that cannot be written fails as it fails
+// json.Marshal, but the error names MarshalJSONTo, and its JSON pointer and
+// offset are those of the document enc writes rather than of the params
+// alone. A write that fails can leave enc holding a half-written object:
+// json.Marshal and json.Encoder then write nothing, but an encoder of the
+// caller's own is not fit for use after the error.
+//
+// encoding/json, as encoding/json/v2, calls this method before MarshalJSON,
+// so a type that embeds NotificationParams is written by it: a MarshalJSON
+// of that type's own is not called. Such a type defines MarshalJSONTo too.
 func (p NotificationParams) MarshalJSONTo(enc *jsontext.Encoder) error {
 	if !encodesAsMarshal(enc) {
 		encoded, err := p.MarshalJSON()

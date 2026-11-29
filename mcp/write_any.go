@@ -15,10 +15,10 @@ const writeAnyDepth = 64
 
 // writeAny writes v into enc, which encodes as json.Marshal does
 // (encodesAsMarshal), as MarshalEncode would write it. The map[string]any
-// and []any trees of schemas and structured content are written as tokens,
-// with their strings, booleans, nulls, ints and finite floats:
-// MarshalEncode copies each such value to the heap to address it. Every
-// other value is written by MarshalEncode.
+// and []any trees of schemas, structured content and notification params
+// are written as tokens, with their strings, booleans, nulls, ints and
+// finite floats: MarshalEncode copies each such value to the heap to
+// address it. Every other value is written by MarshalEncode.
 func writeAny(enc *jsontext.Encoder, v any) error {
 	if enc.StackDepth() >= writeAnyDepth {
 		return jsonv2.MarshalEncode(enc, v)
