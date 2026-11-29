@@ -84,7 +84,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 				handler := c.notificationHandler
 				c.notifyMu.RUnlock()
 				if handler != nil {
-					handler(notification)
+					callContained(c.logger, "panic in the notification handler", handler, notification)
 				}
 			case envelope.Method.Present && !readableID:
 				// A request id is a string or an integer and never null: a

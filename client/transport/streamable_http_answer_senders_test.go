@@ -19,7 +19,7 @@ import (
 
 // droppedLingering is the log line of the answers an ended stream still
 // owes, dropped as maxLingeringSenders senders of ended streams post theirs.
-const droppedLingering = "dropping the answers an ended stream still owes: too many senders of ended streams"
+const droppedLingering = "dropping the answers an ended stream still owes, unconfirmed: too many senders of ended streams"
 
 // heldAnswerPOSTs is a server whose tools/call stream carries a message the
 // reader answers itself (method not a string), then, if result says so for

@@ -2,6 +2,7 @@ package transport
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,9 +30,10 @@ const callbackPanicSurvived = "the transport went on past the callback's panic"
 // A callback registered on a transport that panics on a goroutine of the
 // transport's own, a notification or connection-lost handler or the token
 // store a refresh reads, is contained: the process lives on, and the
-// transport goes on.
+// transport goes on; on Streamable HTTP the stream reads on to the call's
+// result.
 func TestAPanicInACallbackIsContained(t *testing.T) {
-	for _, kind := range []string{"SSE notification", "SSE connection lost", "stdio notification", "in-process notification", "token refresh"} {
+	for _, kind := range []string{"Streamable HTTP notification", "SSE notification", "SSE connection lost", "stdio notification", "in-process notification", "token refresh"} {
 		t.Run(kind, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*readerHeldTimeout)
 			defer cancel()
@@ -65,6 +67,27 @@ func TestCallbackPanicChildProcess(t *testing.T) {
 	}
 	notification := `{"jsonrpc":"2.0","method":"notifications/message","params":{}}`
 	switch kind {
+	case "Streamable HTTP notification":
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["method"] != "tools/call" {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":%v,\"result\":{}}\n\n", notification, notification, body["id"])
+		}))
+		defer srv.Close()
+		client, err := NewStreamableHTTP(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		client.SetNotificationHandler(notified)
+		if _, err := client.SendRequest(t.Context(), JSONRPCRequest{JSONRPC: mcp.JSONRPC_VERSION, ID: mcp.NewRequestId(int64(1)), Method: "tools/call"}); err != nil {
+			t.Fatalf("the call whose stream carried the panicking notification failed: %v", err)
+		}
 	case "SSE notification", "SSE connection lost":
 		started := make(chan struct{})
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -115,11 +115,11 @@ const serverAnswerTimeout = 30 * time.Second
 // and has queued for the stream's answer sender (answerBesideReader).
 const maxReaderAnswersQueued = 8
 
-// maxLingeringSenders bounds the answer senders a transport runs past their
-// streams' end, to post what the streams still owe: a server that ends streams
-// and takes no answer would cost one more per stream. It leaves room for the
-// streams a burst of calls ends at once; a live stream's sender is bounded by
-// the client's own requests.
+// maxLingeringSenders bounds, as a bound on resources, the answer senders a
+// transport runs past their streams' end to post what they still owe: a
+// server that takes no answer would cost a POST and a goroutine more per
+// ended stream. Each lives up to (maxReaderAnswersQueued+1) x answerTimeout;
+// a live stream's sender is bounded by the client's own requests.
 //
 // A cut spares a POST whose response has begun, as many again (cutPost), and
 // holds the reader of one cut before it (holdCutReader): else a cancel
@@ -422,7 +422,10 @@ var errTooManyLingering = errors.New("too many senders of ended streams")
 // sendReaderAnswers posts a stream's answers, owed under session, in order
 // until its stream ends, or until none is left once Close has drained the
 // readers. Once s.ctx ends, past Close's bound or as endStream found no slot
-// free, the POST in flight is cut (cutPost), and it logs and drops those left.
+// free, the POST in flight is cut (cutPost), and it logs and drops those left,
+// the cut one unconfirmed. A header function's runtime.Goexit on a sender
+// ends it while its stream is live, losing what the reader queued, unlogged,
+// and holding the reader until Close or the stream's context ends.
 func (c *StreamableHTTP) sendReaderAnswers(s *answerSender, session string) {
 	defer func() {
 		s.cancel(nil)
@@ -457,7 +460,7 @@ func (c *StreamableHTTP) sendReaderAnswers(s *answerSender, session string) {
 		}
 		if errors.Is(context.Cause(s.ctx), errTooManyLingering) {
 			if dropped += cut; dropped > 0 {
-				c.logger.Error("dropping the answers an ended stream still owes: too many senders of ended streams",
+				c.logger.Error("dropping the answers an ended stream still owes, unconfirmed: too many senders of ended streams",
 					"dropped", dropped, "lingering", maxLingeringSenders)
 			}
 		} else if dropped > 0 {
