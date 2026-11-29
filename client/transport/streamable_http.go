@@ -206,8 +206,10 @@ type StreamableHTTP struct {
 	sendersMu     sync.Mutex
 	sendersClosed bool
 	// lingerSlots holds a slot per sender that outlives its stream, up to
-	// maxLingeringSenders (endStream).
+	// maxLingeringSenders (endStream), and sparedSlots as many for the POSTs
+	// a cut let finish as their responses had begun (cutPost).
 	lingerSlots chan struct{}
+	sparedSlots chan struct{}
 	// queueMu is held for reading by a reader from its check of closed to its
 	// send (answerBesideReader). Close takes it once closed is, and closes
 	// drained: from then on a sender posts what is queued and ends.
@@ -256,6 +258,7 @@ func NewStreamableHTTP(serverURL string, options ...StreamableHTTPCOption) (*Str
 		retryInterval:   retryInterval,
 		answerTimeout:   serverAnswerTimeout,
 		lingerSlots:     make(chan struct{}, maxLingeringSenders),
+		sparedSlots:     make(chan struct{}, maxLingeringSenders),
 		drained:         make(chan struct{}),
 		maxMessageBytes: DefaultMaxMessageBytes,
 	}

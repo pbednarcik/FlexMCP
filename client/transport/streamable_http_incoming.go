@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptrace"
 	"sync/atomic"
 	"time"
 
@@ -119,6 +120,12 @@ const maxReaderAnswersQueued = 8
 // and takes no answer would cost one more per stream. It leaves room for the
 // streams a burst of calls ends at once; a live stream's sender is bounded by
 // the client's own requests.
+//
+// A cut spares a POST whose response has begun, as many again (cutPost), and
+// holds the reader of one cut before it (holdCutReader): else a cancel
+// net/http sees once it has pooled the HTTP/1 connection of a response with
+// no body fails the connection's next request with the cut's cause. Past
+// the spared bound a cut still can.
 const maxLingeringSenders = 64
 
 // closeAnswersTimeout bounds Close's wait for the answers queued before it
@@ -415,7 +422,7 @@ var errTooManyLingering = errors.New("too many senders of ended streams")
 // sendReaderAnswers posts a stream's answers, owed under session, in order
 // until its stream ends, or until none is left once Close has drained the
 // readers. Once s.ctx ends, past Close's bound or as endStream found no slot
-// free, it logs and drops those left.
+// free, the POST in flight is cut (cutPost), and it logs and drops those left.
 func (c *StreamableHTTP) sendReaderAnswers(s *answerSender, session string) {
 	defer func() {
 		s.cancel(nil)
@@ -438,7 +445,7 @@ func (c *StreamableHTTP) sendReaderAnswers(s *answerSender, session string) {
 		case <-s.ctx.Done():
 		}
 		if ok && s.ctx.Err() == nil {
-			if !c.postReaderAnswer(s.ctx, answer, session) && s.ctx.Err() != nil {
+			if !c.postReaderAnswer(s, answer, session) && s.ctx.Err() != nil {
 				cut++
 			}
 			s.owed.Add(-1)
@@ -461,8 +468,8 @@ func (c *StreamableHTTP) sendReaderAnswers(s *answerSender, session string) {
 }
 
 // endStream ends s, once. Its sender, with answers owed, lingers to post them
-// in a slot of lingerSlots; with none free it drops them, the one in flight
-// too, so a server that ends streams and takes no answer costs no more.
+// in a slot of lingerSlots; with none free it drops them and cuts the one in
+// flight, so a server that ends streams and takes no answer costs no more.
 func (s *serverStream) endStream() {
 	a := s.sender
 	if s.ended || a == nil {
@@ -483,27 +490,93 @@ func (s *serverStream) endStream() {
 	close(a.answers)
 }
 
-// postReaderAnswer posts a queued answer, owed under session, for
-// answerTimeout at most, on ctx, and reports whether the server answered. A
-// panic in the caller's code the POST runs is logged, and the sender goes on,
-// as on each goroutine of the transport's that runs a callback registered on
-// it (callContained); NewIO's streams and the stderr Writer are not.
-func (c *StreamableHTTP) postReaderAnswer(ctx context.Context, response *JSONRPCResponse, session string) (answered bool) {
+// postReaderAnswer posts a queued answer of s's, owed under session, on a
+// context of its own that the end of s.ctx cuts (cutPost), for answerTimeout
+// at most, and reports whether the server answered. A panic in the caller's
+// code the POST runs is logged, and the sender goes on, as on each goroutine
+// of the transport's that runs a callback registered on it (callContained);
+// NewIO's streams and the stderr Writer are not.
+func (c *StreamableHTTP) postReaderAnswer(s *answerSender, response *JSONRPCResponse, session string) (answered bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.logger.Error("panic posting an answer to the server", "panic", r)
 		}
 	}()
+	p := new(answerPost)
+	returned := make(chan struct{})
+	defer close(returned)
+	ctx, cut := context.WithCancelCause(context.WithoutCancel(s.ctx))
+	defer cut(nil)
+	stop := context.AfterFunc(s.ctx, func() { c.cutPost(p, cut, context.Cause(s.ctx)) })
+	defer func() {
+		stop()
+		if p.state.Swap(postDone) == postSpared {
+			<-c.sparedSlots
+		}
+	}()
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotFirstResponseByte: func() {
+			if !p.state.CompareAndSwap(postSending, postBegun) {
+				holdCutReader(returned)
+			}
+		},
+	})
 	ctx, cancel := context.WithTimeout(ctx, c.answerTimeout)
 	defer cancel()
 	return c.postAnswer(ctx, cancel, response, session)
+}
+
+// answerPost is the state of an answer's POST, from postSending to postDone,
+// which cutPost and the trace of its first response byte move.
+type answerPost struct{ state atomic.Int32 }
+
+const (
+	postSending int32 = iota
+	postBegun
+	postCut
+	postSpared
+	postDone
+)
+
+// cutPost cuts p, an answer's POST, with cause, unless its response has
+// begun (maxLingeringSenders): net/http reads the first response byte before
+// it pools the connection, on one goroutine. Such a POST is spared in a slot
+// of sparedSlots, to finish within its answerTimeout; with none free, cut too.
+func (c *StreamableHTTP) cutPost(p *answerPost, cut context.CancelCauseFunc, cause error) {
+	if p.state.CompareAndSwap(postSending, postCut) {
+		cut(cause)
+		return
+	}
+	select {
+	case c.sparedSlots <- struct{}{}:
+		if !p.state.CompareAndSwap(postBegun, postSpared) {
+			<-c.sparedSlots
+		}
+	default:
+		cut(cause)
+	}
+}
+
+// holdCutReader holds net/http's reader of a POST cut before its response
+// began until the POST has returned, which net/http's round trip does once
+// it has closed the connection, so that it is never pooled; for a tenth of
+// closeAnswersTimeout at most, as a RoundTripper may run the trace on the
+// round trip's own goroutine.
+func holdCutReader(returned <-chan struct{}) {
+	t := time.NewTimer(closeAnswersTimeout / 10)
+	defer t.Stop()
+	select {
+	case <-returned:
+	case <-t.C:
+	}
 }
 
 // awaitReaderAnswers waits, once Close has drained the readers, while the
 // senders post the answers queued before it, for closeAnswersTimeout at most
 // (answerTimeout if shorter); the rest is dropped, no sender starts. Past the
 // bound it waits a tenth as long again for the senders it cut, not until they
-// end: Close may run on a sender, in the caller's code the POST runs.
+// end: Close may run on a sender, in the caller's code the POST runs. A POST
+// the cut spared (cutPost) may go on after Close, for its answerTimeout.
 func (c *StreamableHTTP) awaitReaderAnswers() {
 	c.sendersMu.Lock()
 	c.sendersClosed = true
