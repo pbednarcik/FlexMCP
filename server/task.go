@@ -1,6 +1,7 @@
 package server
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -32,6 +33,12 @@ type taskEntry struct {
 	// tool, read with the tool's definition when the call came in, and
 	// outputSchemaKept whether one was kept. Set before the handler starts.
 	outputSchema *jsonschema.Schema
+	// endedAt, under tasksMu, is the task's place in the server's
+	// endedTasks once it has ended, while it is kept.
+	endedAt *list.Element
+	// expiry, under tasksMu, is the timer that ends the task at its TTL; nil
+	// for a task with none.
+	expiry *time.Timer
 
 	completed bool // Whether the task has been completed (guards done channel closure)
 	// createdHookDone, under tasksMu, says the created hook has returned;
@@ -238,6 +245,12 @@ func (s *MCPServer) handleCancelTask(
 //
 // Task Management Methods
 //
+
+// maxEndedTasks is the most ended tasks a server keeps for polling, the
+// bound MemoryTasks keeps by default: past it, the task that ended first is
+// forgotten, its result with it. A task still working is not counted, and
+// never forgotten for it.
+const maxEndedTasks = defaultMemoryTasksMaxEnded
 
 // createTask creates a new task entry and returns it.
 // Returns an error if the max concurrent tasks limit is exceeded.
@@ -501,6 +514,7 @@ func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 	// Mark as completed and signal
 	entry.completed = true
 	close(entry.done)
+	s.taskEndedLocked(entry)
 
 	// The handler has returned: its slot is free.
 	s.releaseTaskSlotLocked(entry)
@@ -567,6 +581,7 @@ func (s *MCPServer) cancelTask(ctx context.Context, taskID string) error {
 	// Mark as completed and signal
 	entry.completed = true
 	close(entry.done)
+	s.taskEndedLocked(entry)
 
 	// The slot stays taken: the handler may not have noticed yet, and it
 	// gives the slot back when it returns.
@@ -599,10 +614,40 @@ func (s *MCPServer) cancelTask(ctx context.Context, taskID string) error {
 // scheduleTaskCleanup arranges for the task to be ended and removed from
 // storage once its TTL passes, so clients have the full TTL window to
 // retrieve results. A timer, not a goroutine: a server keeping many tasks
-// for a long time would park a stack each. It only performs cleanup if the
+// for a long time would park a stack each, and kept on the entry, so that a
+// task forgotten before its TTL stops it. It only performs cleanup if the
 // stored task entry still matches expected.
 func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlMs int64) {
-	time.AfterFunc(time.Duration(ttlMs)*time.Millisecond, func() { s.expireTask(taskID, expected) })
+	s.tasksMu.Lock()
+	defer s.tasksMu.Unlock()
+	expected.expiry = time.AfterFunc(time.Duration(ttlMs)*time.Millisecond, func() { s.expireTask(taskID, expected) })
+}
+
+// taskEndedLocked counts entry, which has just ended, against maxEndedTasks,
+// and forgets the tasks that ended first beyond it, as MemoryTasks does. A
+// task no longer stored, expired meanwhile, is not counted. Under tasksMu.
+func (s *MCPServer) taskEndedLocked(entry *taskEntry) {
+	if entry.endedAt != nil || s.tasks[entry.task.TaskId] != entry {
+		return
+	}
+	entry.endedAt = s.endedTasks.PushBack(entry)
+	for s.endedTasks.Len() > maxEndedTasks {
+		first := s.endedTasks.Front().Value.(*taskEntry)
+		s.forgetEndedTaskLocked(first)
+		delete(s.tasks, first.task.TaskId)
+		if first.expiry != nil {
+			first.expiry.Stop()
+		}
+	}
+}
+
+// forgetEndedTaskLocked takes entry out of the ended tasks counted against
+// maxEndedTasks. Under tasksMu.
+func (s *MCPServer) forgetEndedTaskLocked(entry *taskEntry) {
+	if entry.endedAt != nil {
+		s.endedTasks.Remove(entry.endedAt)
+		entry.endedAt = nil
+	}
 }
 
 // expireTask ends and removes a task whose TTL has passed, when the stored
@@ -620,6 +665,7 @@ func (s *MCPServer) expireTask(taskID string, expected *taskEntry) {
 		cancel = entry.cancelFunc
 	}
 	delete(s.tasks, taskID)
+	s.forgetEndedTaskLocked(entry)
 	s.expiredTasks[taskID] = entry.sessionID
 	s.tasksMu.Unlock()
 

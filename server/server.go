@@ -2,6 +2,7 @@
 package server
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -234,6 +235,7 @@ type MCPServer struct {
 	taskHooks                *TaskHooks
 	tasks                    map[string]*taskEntry
 	expiredTasks             map[string]string            // Recently expired task IDs, each with its session
+	endedTasks               list.List                    // *taskEntry ended and kept, the one that ended first at the front; see maxEndedTasks
 	maxConcurrentTasks       *int                         // Optional limit on concurrent running tasks
 	taskTTL                  time.Duration                // The longest a task is kept; see WithTaskTTL
 	taskKey                  []byte                       // The secret of WithTaskKey; nil for a random one

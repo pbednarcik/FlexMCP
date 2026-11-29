@@ -396,6 +396,7 @@ func (s *MCPServer) markTaskCancelled(ctx context.Context, entry *taskEntry) {
 			entry.task.LastUpdatedAt = cancelledAt.UTC().Format(time.RFC3339)
 			entry.completed = true
 			close(entry.done)
+			s.taskEndedLocked(entry)
 
 			s.releaseTaskSlotLocked(entry)
 			status = new(entry.task)

@@ -369,6 +369,11 @@ func WithMaxConcurrentTasks(limit int) ServerOption {
 // the other SDKs' stores keep theirs; zero or less says the same. That
 // includes a task that ended at once, its arguments failing validation or
 // a hook of its creation panicking: it is kept like any other.
+//
+// Whatever the TTL, a server keeps at most 1,000 ended tasks, as
+// [MemoryTasks] does by default: past that, the one that ended first is
+// forgotten, and a poll for it answers that it is not found. A task still
+// working is never forgotten for it.
 func WithTaskTTL(d time.Duration) ServerOption {
 	return func(s *MCPServer) {
 		s.taskTTL = d
