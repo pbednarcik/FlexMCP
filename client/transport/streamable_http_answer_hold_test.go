@@ -4,11 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pbednarcik/flexmcp/mcp"
@@ -267,4 +271,72 @@ func TestStreamableHTTP_AHeaderFunctionsRequestDoesNotSpareAnAnswerFromACut(t *t
 		t.Fatalf("Close's cut spared %d answer POSTs whose responses had not begun; want 0", n)
 	}
 	waitUntil(t, func() bool { return held.Load() == 0 }, func() string { return "the server still holds the answer's POST Close cut" })
+}
+
+// blockingHandler is a slog.Handler whose Handle of a message holding line
+// waits until until is closed, as a slow log handler would.
+type blockingHandler struct {
+	recordingHandler
+	line  string
+	until <-chan struct{}
+}
+
+func (h *blockingHandler) Handle(ctx context.Context, r slog.Record) error {
+	if strings.Contains(r.Message, h.line) {
+		<-h.until
+	}
+	return h.recordingHandler.Handle(ctx, r)
+}
+
+func (h *blockingHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *blockingHandler) WithGroup(string) slog.Handler      { return h }
+
+// The hold of the reader of an answer cut before its response ends once the
+// POST's round trip has returned, not once its failure is logged: else a slow
+// log handler holds the reader with it, on HTTP/2 the connection's. In the
+// bubble the hold's timer fires only once every goroutine waits, so a hold
+// that waits for the log line ends a tenth of closeAnswersTimeout late.
+func TestStreamableHTTP_TheHoldOfACutReaderEndsWithItsRoundTrip(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var roundTripped, released time.Time
+		hookReturned := make(chan struct{})
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			var msg map[string]any
+			if req.Body != nil {
+				_ = json.NewDecoder(req.Body).Decode(&msg)
+			}
+			switch {
+			case req.Method == http.MethodPost && msg["method"] == "tools/call":
+				stream := fmt.Sprintf("data: {\"jsonrpc\":\"2.0\",\"id\":\"m-1\",\"method\":5}\n\n"+
+					"data: {\"jsonrpc\":\"2.0\",\"id\":%v,\"result\":{}}\n\n", msg["id"])
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
+					Body: io.NopCloser(strings.NewReader(stream)), Request: req}, nil
+			case req.Method == http.MethodPost && msg["method"] == nil:
+				<-req.Context().Done() // Close's bound cuts the POST before its response
+				trace := httptrace.ContextClientTrace(req.Context())
+				roundTripped = time.Now()
+				go func() {
+					trace.GotFirstResponseByte()
+					released = time.Now()
+					close(hookReturned)
+				}()
+				return nil, context.Cause(req.Context())
+			default:
+				return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody, Request: req}, nil
+			}
+		})
+		logs := &blockingHandler{line: failedAnswerPOST, until: hookReturned}
+		client, err := NewStreamableHTTP("http://mcp.test", WithHTTPBasicClient(&http.Client{Transport: rt}), WithLogger(slog.New(logs)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sendCall(t.Context(), client, 1); err != nil {
+			t.Fatal(err)
+		}
+		_ = client.Close()
+		<-hookReturned
+		if d := released.Sub(roundTripped); d != 0 {
+			t.Fatalf("the reader of the cut answer's response was held %v past its round trip's return, until its failure was logged", d)
+		}
+	})
 }

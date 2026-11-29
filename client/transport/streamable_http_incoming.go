@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptrace"
 	"sync/atomic"
 	"time"
 
@@ -122,10 +121,11 @@ const maxReaderAnswersQueued = 8
 // a live stream's sender is bounded by the client's own requests.
 //
 // A cut spares a POST whose response has begun, as many again (cutPost), and
-// holds the reader of one cut before it (holdCutReader): else a cancel
-// net/http sees once it has pooled the HTTP/1 connection of a response with
-// no body fails the connection's next request with the cut's cause. Past
-// the spared bound a cut still can.
+// holds the reader of one cut before (holdCutReader): else a cancel net/http
+// sees after pooling the HTTP/1 connection of a response with no body fails
+// its next request with the cut's cause. A cut past the spared bound still
+// can, as can other cancels (answerTimeout, a caller's, Close's own), on the
+// default client to any request of the process on http.DefaultTransport.
 const maxLingeringSenders = 64
 
 // closeAnswersTimeout bounds Close's wait for the answers queued before it
@@ -337,12 +337,13 @@ func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResp
 // reads on: a server slow to take the POST would otherwise hold the stream
 // for up to answerTimeout. Each stream has a sender of its own, which posts
 // its answers in the order read, each for answerTimeout at most, and past the
-// stream's end (answerServer): a ping MUST be answered. With
-// maxReaderAnswersQueued queued, the reader waits for room until Close or its
+// stream's end (answerServer): a ping MUST be answered. With the queue full
+// (maxReaderAnswersQueued), the reader waits for room until Close or its
 // stream's context ends, which ends the stream (endStream). Close posts those
-// queued by then (awaitReaderAnswers); once it has begun, or the stream has
-// ended, nothing more is queued, and each answer dropped is logged (outside
-// queueMu: the logger may call Close), so Close posts a prefix of what was read.
+// queued by then (awaitReaderAnswers); then, or once the stream has ended,
+// nothing more is queued, and each answer dropped is logged (outside queueMu:
+// the logger may call Close), so Close posts a prefix of what was read, less
+// the POSTs that failed, each logged.
 func (c *StreamableHTTP) answerBesideReader(stream *serverStream, response *JSONRPCResponse) {
 	switch queued, ended := c.queueAnswer(stream, response); {
 	case ended:
@@ -505,9 +506,7 @@ func (c *StreamableHTTP) postReaderAnswer(s *answerSender, response *JSONRPCResp
 			c.logger.Error("panic posting an answer to the server", "panic", r)
 		}
 	}()
-	p := new(answerPost)
-	returned := make(chan struct{})
-	defer close(returned)
+	p := &answerPost{returned: make(chan struct{})}
 	ctx, cut := context.WithCancelCause(context.WithoutCancel(s.ctx))
 	defer cut(nil)
 	stop := context.AfterFunc(s.ctx, func() { c.cutPost(p, cut, context.Cause(s.ctx)) })
@@ -517,21 +516,23 @@ func (c *StreamableHTTP) postReaderAnswer(s *answerSender, response *JSONRPCResp
 			<-c.sparedSlots
 		}
 	}()
-	trace := &httptrace.ClientTrace{
-		GotFirstResponseByte: func() {
-			if !p.state.CompareAndSwap(postSending, postBegun) && p.state.Load() == postCut {
-				holdCutReader(returned)
-			}
-		},
-	}
 	ctx, cancel := context.WithTimeout(ctx, c.answerTimeout)
 	defer cancel()
-	return c.postAnswer(ctx, cancel, response, session, trace)
+	return c.postAnswer(ctx, cancel, response, session, p)
 }
 
 // answerPost is the state of an answer's POST, postSending to postDone, which
 // cutPost and its own first response byte move; a later hop's leaves it so.
-type answerPost struct{ state atomic.Int32 }
+type answerPost struct {
+	state    atomic.Int32
+	returned chan struct{} // closed as its round trip returns (sendHTTP)
+}
+
+func (p *answerPost) gotFirstResponseByte() {
+	if !p.state.CompareAndSwap(postSending, postBegun) && p.state.Load() == postCut {
+		holdCutReader(p.returned)
+	}
+}
 
 const (
 	postSending int32 = iota
@@ -561,10 +562,10 @@ func (c *StreamableHTTP) cutPost(p *answerPost, cut context.CancelCauseFunc, cau
 }
 
 // holdCutReader holds net/http's reader of a POST cut before its response
-// began until the POST has returned, which net/http's round trip does once
-// it has closed the connection, so that it is never pooled; for a tenth of
-// closeAnswersTimeout at most, as a RoundTripper may run the trace on the
-// round trip's own goroutine.
+// began until the round trip has returned, which net/http's does once it has
+// closed the connection, so it is never pooled; at most a tenth of
+// closeAnswersTimeout, as a RoundTripper may trace on the round trip's own
+// goroutine. One that returns before the round trip it wraps ends it early.
 func holdCutReader(returned <-chan struct{}) {
 	t := time.NewTimer(closeAnswersTimeout / 10)
 	defer t.Stop()
@@ -621,10 +622,10 @@ func (c *StreamableHTTP) sendAnswer(ctx context.Context, response *JSONRPCRespon
 // errSessionNotCurrent refuses an answer or a resume owed under another session.
 var errSessionNotCurrent = errors.New("the session the message is owed under is no longer current")
 
-// postAnswer posts response, owed under session, on ctx with trace (sendHTTP),
-// then calls cancel, and reports whether the server answered the POST; once
-// session is no longer current, it drops the answer with a log line.
-func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFunc, response *JSONRPCResponse, session string, trace *httptrace.ClientTrace) bool {
+// postAnswer posts response, owed under session, on ctx as post, if set
+// (sendHTTP), then calls cancel, and reports whether the server answered the
+// POST; once session is no longer current, it drops the answer, logged.
+func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFunc, response *JSONRPCResponse, session string, post *answerPost) bool {
 	if response == nil {
 		cancel()
 		c.logger.Error("cannot send nil response to server")
@@ -638,7 +639,7 @@ func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFu
 		return false
 	}
 
-	resp, _, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false, &session, trace)
+	resp, _, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false, &session, post)
 	if errors.Is(err, errSessionNotCurrent) {
 		cancel()
 		c.logger.Error("dropping an answer owed under a session that has ended", "id", response.ID.String())

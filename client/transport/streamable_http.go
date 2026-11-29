@@ -758,9 +758,9 @@ func (c *StreamableHTTP) sendRequest(
 //
 // A 404 that ends the session returns ErrSessionTerminated with the response,
 // its body still open: the caller ends the request's context and then closes
-// it, with releaseResponse, as for any other response. trace, if set, goes on
-// the request at Do, not on ctx, which the header function, an OAuth refresh
-// and the proxy check get; a redirect's later hops carry it (http.Client).
+// it, with releaseResponse, as for any other response. post, an answer's, is
+// traced from the request at Do, not on ctx, which the header function, an
+// OAuth refresh and the proxy check get; a redirect's later hops carry it.
 func (c *StreamableHTTP) sendHTTP(
 	ctx context.Context,
 	method string,
@@ -769,7 +769,7 @@ func (c *StreamableHTTP) sendHTTP(
 	header http.Header,
 	startsSession bool,
 	owedUnder *string,
-	trace *httptrace.ClientTrace,
+	post *answerPost,
 ) (resp *http.Response, session string, err error) {
 	sessionID, ended := c.currentSession()
 	if ended && !startsSession {
@@ -845,8 +845,9 @@ func (c *StreamableHTTP) sendHTTP(
 		}
 	}
 
-	if trace != nil {
-		req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
+	if post != nil {
+		req = req.WithContext(httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{GotFirstResponseByte: post.gotFirstResponseByte}))
+		defer close(post.returned)
 	}
 	resp, err = c.httpClient.Do(req)
 	if err != nil {
