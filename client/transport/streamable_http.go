@@ -219,6 +219,9 @@ type StreamableHTTP struct {
 	// answerTimeout bounds the POST of an answer to a server message:
 	// serverAnswerTimeout, shorter in tests.
 	answerTimeout time.Duration
+	// testHookSessionStarted, nil outside tests, runs when a new session
+	// has been published and before a GET stream on another is cancelled.
+	testHookSessionStarted func()
 
 	// closing ends when Close runs, and closed is its Done channel; a
 	// request's context watches closing through context.AfterFunc.
@@ -523,6 +526,9 @@ func (c *StreamableHTTP) startsConnection(request JSONRPCRequest) bool {
 func (c *StreamableHTTP) markSessionStarted(request JSONRPCRequest, response *JSONRPCResponse, session string) {
 	if !c.startsConnection(request) || response.Error != nil {
 		return
+	}
+	if c.testHookSessionStarted != nil {
+		c.testHookSessionStarted()
 	}
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
