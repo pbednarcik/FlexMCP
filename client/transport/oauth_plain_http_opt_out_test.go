@@ -182,6 +182,37 @@ func TestAllowPlainHTTPStillRefusesARedirectThroughAProxy(t *testing.T) {
 	}
 }
 
+// AllowPlainHTTP vouches for the origin the application named, not for a
+// redirect off it: another port, a subdomain (for which Go's client keeps
+// Authorization) or the https upgrade of the same host is refused, and its
+// target never sees the token.
+func TestAllowPlainHTTPStillRefusesARedirectOffTheOrigin(t *testing.T) {
+	for _, target := range []string{
+		"http://svc.ns:9090/elsewhere",
+		"http://api.svc.ns:8080/elsewhere",
+		"https://svc.ns:8080/elsewhere",
+	} {
+		for _, kind := range []string{"Streamable HTTP", "SSE"} {
+			t.Run(kind+" "+target, func(t *testing.T) {
+				got, client := meshRedirect(t, target, nil)
+				cfg := storedToken(t, meshBase)
+				cfg.AllowPlainHTTP = true
+
+				err := sendWithOAuth(t, kind, meshBase, client, cfg)
+
+				select {
+				case line := <-got:
+					t.Fatalf("the redirect target received %q (error %v); want the redirect refused", line, err)
+				default:
+				}
+				if !errors.Is(err, ErrRedirectLeavesOrigin) {
+					t.Fatalf("the send ended with %v; want ErrRedirectLeavesOrigin", err)
+				}
+			})
+		}
+	}
+}
+
 // GetAuthorizationHeader holds the token to the rule the transports hold it
 // to, for the URL the handler is bound to (SetBaseURL): no token for plain
 // http to a host that is not loopback unless AllowPlainHTTP says so. A
