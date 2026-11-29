@@ -26,9 +26,10 @@ const answerPanicChild = "FLEXMCP_ANSWER_PANIC_CHILD"
 const answerPanicSurvived = "the answer after the panic reached the server"
 
 // A caller's callback that panics while an answer to a server message is
-// posted, here the header function, is contained as on every goroutine that
-// runs the caller's code: the process lives on, and the stream's next answer
-// is still posted.
+// posted, here the header function, is contained as on each goroutine of the
+// transport's that runs a callback registered on it, NewIO's streams and the
+// stderr Writer aside (callContained): the process lives on, and the stream's
+// next answer is still posted.
 func TestAPanicInAnAnswersPostIsContained(t *testing.T) {
 	for _, kind := range []string{"Streamable HTTP", "SSE"} {
 		t.Run(kind, func(t *testing.T) {

@@ -62,11 +62,18 @@ func (h *OAuthHandler) startRefresh(ctx context.Context) *tokenRefresh {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), refreshTimeout)
 	go func() {
 		defer cancel()
+		defer func() {
+			// A panic in the caller's TokenStore fails the refresh, for every
+			// caller waiting on it, rather than end the process.
+			if r := recover(); r != nil {
+				refresh.token, refresh.err = nil, fmt.Errorf("panic refreshing the token: %v", r)
+			}
+			h.refreshMu.Lock()
+			h.refreshing = nil
+			h.refreshMu.Unlock()
+			close(refresh.done)
+		}()
 		refresh.token, refresh.err = h.refreshStoredToken(ctx)
-		h.refreshMu.Lock()
-		h.refreshing = nil
-		h.refreshMu.Unlock()
-		close(refresh.done)
 	}()
 	return refresh
 }

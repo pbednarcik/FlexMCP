@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"sync"
 
 	"github.com/pbednarcik/flexmcp/mcp"
@@ -132,7 +133,7 @@ func (c *InProcessTransport) forwardNotifications() {
 			handler := c.onNotification
 			c.notifyMu.RUnlock()
 			if handler != nil {
-				handler(notification)
+				callContained(slog.Default(), "panic in the notification handler", handler, notification)
 			}
 		}
 	}

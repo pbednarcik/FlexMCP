@@ -119,7 +119,7 @@ func (c *Stdio) readResponses(ready chan struct{}) {
 				handler := c.onNotification
 				c.notifyMu.RUnlock()
 				if handler != nil {
-					handler(notification)
+					callContained(c.logger, "panic in the notification handler", handler, notification)
 				}
 				continue
 			}

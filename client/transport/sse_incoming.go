@@ -127,7 +127,7 @@ func (c *SSE) settleStreamEnd(err error, attempt uint64) {
 	c.connectionLostMu.RUnlock()
 	if handler != nil {
 		// Notify that the connection will be closed due to an error
-		handler(err)
+		callContained(c.logger, "panic in the connection-lost handler", handler, err)
 	} else {
 		c.logger.Error("SSE stream error", "err", err)
 	}
@@ -259,7 +259,7 @@ func (c *SSE) handleSSEEvent(event string, data []byte, endpointChan chan struct
 			handler := c.onNotification
 			c.notifyMu.RUnlock()
 			if handler != nil {
-				handler(notification)
+				callContained(c.logger, "panic in the notification handler", handler, notification)
 			}
 			return
 		case envelope.Method.Present && !readableID:

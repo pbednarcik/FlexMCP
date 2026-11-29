@@ -466,7 +466,8 @@ func (s *serverStream) endStream() {
 // postReaderAnswer posts a queued answer, owed under session, for
 // answerTimeout at most, on ctx, and reports whether the server answered. A
 // panic in the caller's code the POST runs is logged, and the sender goes on,
-// as every goroutine that runs the caller's code recovers.
+// as on each goroutine of the transport's that runs a callback registered on
+// it (callContained); NewIO's streams and the stderr Writer are not.
 func (c *StreamableHTTP) postReaderAnswer(ctx context.Context, response *JSONRPCResponse, session string) (answered bool) {
 	defer func() {
 		if r := recover(); r != nil {

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"log/slog"
 
 	"github.com/pbednarcik/flexmcp/mcp"
 )
@@ -30,6 +31,19 @@ func (v *jsonrpcVersion) UnmarshalJSON(data []byte) error {
 // not "2.0".
 func invalidVersionResponse(id mcp.RequestId) *JSONRPCResponse {
 	return NewJSONRPCErrorResponse(id, mcp.INVALID_REQUEST, `Invalid request: jsonrpc must be "2.0"`, nil)
+}
+
+// callContained calls f(arg), a callback registered on the transport, on a
+// goroutine of the transport's own, and logs a panic in it as what: the
+// goroutine goes on. The caller's NewIO streams and stderr Writer run
+// unrecovered, as io.Copy runs its Reader and Writer.
+func callContained[T any](logger *slog.Logger, what string, f func(T), arg T) {
+	defer func() {
+		if r := recover(); r != nil {
+			logger.Error(what, "panic", r)
+		}
+	}()
+	f(arg)
 }
 
 // handlerErrorCode is the JSON-RPC code answering a server request whose
