@@ -43,8 +43,10 @@ func newRedirectPolicies(client *http.Client) (discovery, credential *http.Clien
 // stays on the request's origin, so neither reaches another server or a
 // downgraded connection (MCP authorization, Token Audience Binding). The
 // policy runs first, so a policy that rewrites the next request is checked
-// on the URL actually followed.
-func originBoundClient(client *http.Client) *http.Client {
+// on the URL actually followed. plainHTTP, the OAuth handler's
+// AllowPlainHTTP, says a token goes over plain http to the origin on purpose:
+// a redirect on the origin then keeps it, but never through a proxy.
+func originBoundClient(client *http.Client, plainHTTP bool) *http.Client {
 	bound := *client
 	follow := client.CheckRedirect
 	bound.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -62,8 +64,8 @@ func originBoundClient(client *http.Client) *http.Client {
 		// keeps the Authorization header across a redirect, but a token may
 		// travel to localhost only in lower case (tokenMayTravelTo), and never
 		// to a proxy, which a caller's Proxy may name for one path alone.
-		if req.Header.Get("Authorization") != "" && tokenMayTravelTo(via[0].URL.String()) &&
-			(!tokenMayTravelTo(req.URL.String()) || tokenProxiedInClear(client, req)) {
+		if req.Header.Get("Authorization") != "" && (plainHTTP || tokenMayTravelTo(via[0].URL.String())) &&
+			((!plainHTTP && !tokenMayTravelTo(req.URL.String())) || tokenProxiedInClear(client, req)) {
 			return fmt.Errorf("%w: redirect from %q to %q", ErrInsecureResource, via[len(via)-1].URL.Redacted(), req.URL.Redacted())
 		}
 		return nil

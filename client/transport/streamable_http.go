@@ -286,7 +286,7 @@ func NewStreamableHTTP(serverURL string, options ...StreamableHTTPCOption) (*Str
 	// OAuth its token, stay on its origin.
 	bound := smc.oauthHandler != nil || !smc.callerClient
 	if bound {
-		smc.httpClient = originBoundClient(smc.httpClient)
+		smc.httpClient = originBoundClient(smc.httpClient, smc.oauthHandler != nil && smc.oauthHandler.config.AllowPlainHTTP)
 	}
 	// The timeout goes on the transport's own client: the bound copy, or else
 	// a copy of the caller's, which may be shared and is not written into.

@@ -233,7 +233,7 @@ func NewSSE(baseURL string, options ...ClientOption) (*SSE, error) {
 	// The one binding site, after the options: a request's headers, and with
 	// OAuth its token, stay on its origin.
 	if smc.oauthHandler != nil || !smc.callerClient {
-		smc.httpClient = originBoundClient(smc.httpClient)
+		smc.httpClient = originBoundClient(smc.httpClient, smc.oauthHandler != nil && smc.oauthHandler.config.AllowPlainHTTP)
 	}
 
 	return smc, nil

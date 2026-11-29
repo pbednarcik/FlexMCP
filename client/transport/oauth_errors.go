@@ -62,7 +62,8 @@ var (
 	// http proxy the environment names. It is returned too when the Proxy of
 	// the caller's *http.Transport, as http.ProxyURL does for every host,
 	// names a proxy for a plain-http request; a RoundTripper of any other kind
-	// proxies unseen by this check.
+	// proxies unseen by this check. OAuthConfig.AllowPlainHTTP lifts the
+	// plain-http refusal, never the proxy one.
 	ErrInsecureResource = errors.New("an access token is sent only over https, or over http to a loopback host")
 
 	// ErrRedirectLeavesOrigin is returned when a Streamable HTTP or SSE

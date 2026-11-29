@@ -72,6 +72,13 @@ type OAuthConfig struct {
 	// security; it is meant only for authorization servers known to publish
 	// a mismatched issuer.
 	SkipIssuerMetadataValidation bool
+	// AllowPlainHTTP sends the access token over plain http to a host that is
+	// not loopback, for a hop a sidecar or proxy protects, as a service mesh
+	// does for http://svc.ns:8080 with an mTLS sidecar. Without it such a
+	// request is refused with ErrInsecureResource. It lifts that check only:
+	// a token still never goes to an http proxy the client's transport names,
+	// nor follows a redirect off the server's origin or through such a proxy.
+	AllowPlainHTTP bool
 	// HTTPClient is an optional HTTP client to use for requests.
 	// If nil, a default HTTP client with a 30 second timeout will be used.
 	HTTPClient *http.Client

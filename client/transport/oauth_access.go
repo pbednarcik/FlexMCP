@@ -45,20 +45,27 @@ func (h *OAuthHandler) tokenIsFor(token *Token, recipient string) bool {
 	return base != "" && resourceBindsToURL(token.Resource, base)
 }
 
-// GetAuthorizationHeader returns the Authorization header value for a request.
+// GetAuthorizationHeader returns the Authorization header value for a request
+// to the URL the handler is bound to (SetBaseURL). Over plain http to a host
+// that is not loopback it returns ErrInsecureResource, unless AllowPlainHTTP
+// is set; a handler bound to no URL is not checked.
 //
 // If the stored token has expired, it refreshes it, or waits for a refresh
 // another caller already started, and returns ctx's error if ctx ends first.
 func (h *OAuthHandler) GetAuthorizationHeader(ctx context.Context) (string, error) {
-	return h.authorizationHeader(ctx, "")
+	h.metadataMu.RLock()
+	base := h.baseURL
+	h.metadataMu.RUnlock()
+	return h.authorizationHeader(ctx, base)
 }
 
 // authorizationHeader is GetAuthorizationHeader for a request to recipient,
 // the base URL the transport sends it to (see tokenIsFor). A recipient over
 // plain http that is not loopback gets no token, and none is refreshed for
-// it: anyone on the path would read it (ErrInsecureResource).
+// it: anyone on the path would read it (ErrInsecureResource), unless
+// AllowPlainHTTP says a sidecar or proxy protects that hop.
 func (h *OAuthHandler) authorizationHeader(ctx context.Context, recipient string) (string, error) {
-	if recipient != "" && !tokenMayTravelTo(recipient) {
+	if recipient != "" && !h.config.AllowPlainHTTP && !tokenMayTravelTo(recipient) {
 		return "", fmt.Errorf("%w: %s", ErrInsecureResource, redactedURL(recipient))
 	}
 	token, err := h.getValidToken(ctx, recipient)
