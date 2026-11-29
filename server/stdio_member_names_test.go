@@ -48,18 +48,20 @@ func TestStdioCancelsOnlyOnACancellationSpelledAsDefined(t *testing.T) {
 				err = <-handlerErr
 			}
 			send(`{"jsonrpc":"2.0","id":8,"method":"ping"}`)
+			// Nothing orders the answers to 7 and 8: a request that goes on is
+			// waited for itself; a cancelled one has had until the ping's answer.
 			answered7 := false
-			for done := false; !done; {
+			for answered8 := false; !answered8 || (!cancels && !answered7); {
 				select {
 				case msg := <-out:
 					switch msg["id"] {
 					case float64(7):
 						answered7 = true
 					case float64(8):
-						done = true
+						answered8 = true
 					}
 				case <-time.After(5 * time.Second):
-					t.Fatal("no answer to the ping")
+					t.Fatalf("answered 7: %v, the ping: %v; want the ping's answer, and 7's unless it was cancelled", answered7, answered8)
 				}
 			}
 			if cancels {
