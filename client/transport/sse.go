@@ -64,8 +64,14 @@ type SSE struct {
 	// requests are failed, and cleared under it when an attempt begins.
 	endCause error
 	// answers bounds the answers to server requests; Close cancels it.
-	answers         context.Context
-	stopAnswers     context.CancelFunc
+	answers     context.Context
+	stopAnswers context.CancelFunc
+	// answerQueue queues up to maxReaderAnswersQueued answers the reader
+	// owes, for sendAnswers to post in order; startAnswers makes both on the
+	// first answer and sets answersStarted.
+	answerQueue     chan sseAnswer
+	startAnswers    sync.Once
+	answersStarted  atomic.Bool
 	cancelSSEStream context.CancelFunc
 	// stream is the current attempt's stream context: it ends when the
 	// stream does, or Close runs, and every POST ends with it. Set under mu,
@@ -666,6 +672,12 @@ func (c *SSE) SendRequest(
 // Close shuts down the SSE client connection and cleans up any pending responses.
 // Returns an error if the shutdown process fails.
 func (c *SSE) Close() error {
+	// The answers queued before Close are posted first, while the stream
+	// they are owed on still lives, for closeAnswersTimeout at most.
+	flush, cancel := context.WithTimeout(c.answers, closeAnswersTimeout)
+	c.flushAnswers(flush)
+	cancel()
+
 	// Synchronize the closed transition with Start's canceler publication so
 	// an in-flight start cannot escape shutdown with a live request context.
 	c.lifecycleMu.Lock()

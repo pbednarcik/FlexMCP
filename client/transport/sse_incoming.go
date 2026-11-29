@@ -78,6 +78,9 @@ func (c *SSE) settleStreamEnd(err error, attempt uint64) {
 	if c.closed.Load() {
 		return
 	}
+	// The answers read before the end go out before it is settled, which
+	// refuses every POST, as they did when the reader posted each in turn.
+	c.flushAnswers(c.answers)
 	// An event the stream ended before its blank line is unfinished,
 	// and SSE discards it.
 	if c.testHookStreamEnding != nil {
@@ -243,7 +246,7 @@ func (c *SSE) handleSSEEvent(event string, data []byte, endpointChan chan struct
 			if readableID {
 				answerID = id
 			}
-			c.answer(NewJSONRPCErrorResponse(answerID, mcp.INVALID_REQUEST, "Invalid request: method must be a string", nil))
+			c.answer(attempt, NewJSONRPCErrorResponse(answerID, mcp.INVALID_REQUEST, "Invalid request: method must be a string", nil))
 			return
 		case envelope.Method.Present && len(envelope.ID) == 0:
 			var notification mcp.JSONRPCNotification
@@ -261,21 +264,21 @@ func (c *SSE) handleSSEEvent(event string, data []byte, endpointChan chan struct
 			return
 		case envelope.Method.Present && !readableID:
 			// A request id is a string or an integer and never null.
-			c.answer(NewJSONRPCErrorResponse(mcp.NewRequestId(nil), mcp.INVALID_REQUEST, "Invalid request id", nil))
+			c.answer(attempt, NewJSONRPCErrorResponse(mcp.NewRequestId(nil), mcp.INVALID_REQUEST, "Invalid request id", nil))
 			return
 		case envelope.Method.Present && !envelope.JSONRPC.is20:
-			c.answer(invalidVersionResponse(id))
+			c.answer(attempt, invalidVersionResponse(id))
 			return
 		case envelope.Method.Name == string(mcp.MethodPing):
 			// The receiver of a ping MUST answer it on the earlier revisions.
-			c.answer(NewJSONRPCResultResponse(id, json.RawMessage(`{}`)))
+			c.answer(attempt, NewJSONRPCResultResponse(id, json.RawMessage(`{}`)))
 			return
 		case envelope.Method.Present:
 			// A request from the server is never a response, even when it
 			// carries the id of one the client is waiting on: request ids are
 			// per sender. This transport serves no other server request.
 			c.logger.Debug("Refusing a server request: the SSE transport serves none", "method", envelope.Method.Name)
-			c.answer(NewJSONRPCErrorResponse(id, mcp.METHOD_NOT_FOUND, "Method not found: the SSE transport serves no server requests", nil))
+			c.answer(attempt, NewJSONRPCErrorResponse(id, mcp.METHOD_NOT_FOUND, "Method not found: the SSE transport serves no server requests", nil))
 			return
 		case !readableID:
 			// A response without an id, an error to a request whose id the
@@ -319,11 +322,58 @@ func (c *SSE) handleSSEEvent(event string, data []byte, endpointChan chan struct
 	}
 }
 
-// answer sends the client's response to a server request. It runs on the
-// stream's reader, bounded by the time a server request may take there, and
-// Close abandons it.
-func (c *SSE) answer(response *JSONRPCResponse) {
-	body, err := json.Marshal(response)
+// sseAnswer is a queued answer and the attempt whose stream it is owed on,
+// or, with flushed set, a mark the sender closes once those ahead are posted.
+type sseAnswer struct {
+	response *JSONRPCResponse
+	attempt  uint64
+	flushed  chan struct{}
+}
+
+// answer hands the client's response to a message read on attempt's stream
+// to the answer sender, and the reader reads on: posted on the reader, an
+// answer the server is slow to take would hold the one stream every response
+// comes on. The sender posts the answers in order, each for 30 seconds at
+// most; with maxReaderAnswersQueued queued, the reader waits for room, so
+// none is dropped (a ping MUST be answered). Close and the stream's end
+// wait for those queued before them (flushAnswers).
+func (c *SSE) answer(attempt uint64, response *JSONRPCResponse) {
+	c.startAnswers.Do(func() {
+		c.answerQueue = make(chan sseAnswer, maxReaderAnswersQueued)
+		c.answersStarted.Store(true)
+		go c.sendAnswers()
+	})
+	select {
+	case c.answerQueue <- sseAnswer{response: response, attempt: attempt}:
+	case <-c.answers.Done():
+	}
+}
+
+// sendAnswers posts the queued answers in the order read, until Close.
+func (c *SSE) sendAnswers() {
+	for {
+		select {
+		case answer := <-c.answerQueue:
+			if answer.flushed != nil {
+				close(answer.flushed)
+				continue
+			}
+			c.postAnswer(answer)
+		case <-c.answers.Done():
+			return
+		}
+	}
+}
+
+// postAnswer posts a queued answer, for 30 seconds at most; Close abandons
+// it. One owed on a stream a later attempt replaced is dropped: the endpoint
+// is the later stream's now, where the server numbers its requests afresh.
+func (c *SSE) postAnswer(answer sseAnswer) {
+	if c.attempt.Load() != answer.attempt {
+		c.logger.Error("Dropping an answer owed on a stream that has been replaced", "id", answer.response.ID.String())
+		return
+	}
+	body, err := json.Marshal(answer.response)
 	if err != nil {
 		c.logger.Error("Error marshaling response", "err", err)
 		return
@@ -332,5 +382,26 @@ func (c *SSE) answer(response *JSONRPCResponse) {
 	defer cancel()
 	if err := c.post(ctx, body, "response"); err != nil {
 		c.logger.Error("Error answering a server request", "err", err)
+	}
+}
+
+// flushAnswers waits while the sender posts the answers queued before it, or
+// until ctx or the sender ends.
+func (c *SSE) flushAnswers(ctx context.Context) {
+	if !c.answersStarted.Load() {
+		return
+	}
+	flushed := make(chan struct{})
+	select {
+	case c.answerQueue <- sseAnswer{flushed: flushed}:
+	case <-ctx.Done():
+		return
+	case <-c.answers.Done():
+		return
+	}
+	select {
+	case <-flushed:
+	case <-ctx.Done():
+	case <-c.answers.Done():
 	}
 }

@@ -289,13 +289,13 @@ func labelGoroutines(t *testing.T) {
 	pprof.SetGoroutineLabels(pprof.WithLabels(t.Context(), pprof.Labels("test", t.Name())))
 }
 
-// goroutinesIn counts t's labelled goroutines (labelGoroutines) that are in
-// fn, a StreamableHTTP method, whether it was inlined or not.
-func goroutinesIn(t *testing.T, fn string) int {
+// framesIn counts t's labelled goroutines (labelGoroutines) whose stack
+// holds frame, a function's name with the "+" its offset follows, whether it
+// was inlined or not.
+func framesIn(t *testing.T, frame string) int {
 	var profile bytes.Buffer
 	_ = pprof.Lookup("goroutine").WriteTo(&profile, 1)
 	label := fmt.Sprintf("# labels: {%q:%q}", "test", t.Name())
-	frame := "(*StreamableHTTP)." + fn + "+"
 	n := 0
 	for group := range strings.SplitSeq(profile.String(), "\n\n") {
 		if !strings.Contains(group, label) || !strings.Contains(group, frame) {
@@ -327,13 +327,20 @@ func closeWithin(t *testing.T, client *StreamableHTTP, d time.Duration) {
 	}
 }
 
-// waitForGoroutines waits until want of t's goroutines are in fn.
+// waitForGoroutines waits until want of t's goroutines are in fn, a
+// StreamableHTTP method.
 func waitForGoroutines(t *testing.T, fn string, want int, why string) {
 	t.Helper()
+	waitForFrames(t, "(*StreamableHTTP)."+fn+"+", want, why)
+}
+
+// waitForFrames waits until want of t's goroutines are in frame (framesIn).
+func waitForFrames(t *testing.T, frame string, want int, why string) {
+	t.Helper()
 	deadline := time.Now().Add(readerHeldTimeout)
-	for goroutinesIn(t, fn) != want {
+	for framesIn(t, frame) != want {
 		if time.Now().After(deadline) {
-			t.Fatalf("%d goroutines are in %s; want %d: %s", goroutinesIn(t, fn), fn, want, why)
+			t.Fatalf("%d goroutines are in %s; want %d: %s", framesIn(t, frame), strings.TrimSuffix(frame, "+"), want, why)
 		}
 		time.Sleep(time.Millisecond)
 	}
