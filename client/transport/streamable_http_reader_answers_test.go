@@ -745,21 +745,21 @@ func TestStreamableHTTP_NoAnswerSenderStartsOnceCloseWaits(t *testing.T) {
 		t.Fatal(err)
 	}
 	closeWithin(t, client, readerHeldTimeout)
-	answers := make(chan *JSONRPCResponse)
-	defer close(answers)
-	if client.startAnswerSender(answers, "") {
+	if client.startAnswerSender(client.newAnswerSender(), "") {
 		t.Fatal("an answer sender started after Close had waited for the senders")
 	}
 }
 
 // A server that ends its streams with answers still owed, and takes none,
-// costs the transport no more than maxAnswerSenders senders, each holding
-// one POST, however often a stream ends: the listener's next stream, whose
-// first answer finds the bound reached, waits for a sender to end rather
-// than drop the answer, as a ping MUST be answered, and goes on once one has.
+// costs the transport no more than maxLingeringSenders senders past their
+// streams, each holding one POST, however often a stream ends: the listener
+// never waits for a sender, and a stream that ends with the bound reached
+// drops what it still owes with a log line. Once the server takes the
+// answers, the senders end.
 func TestStreamableHTTP_TheAnswerSendersAreBounded(t *testing.T) {
 	labelGoroutines(t)
 	var gets, held atomic.Int32
+	var quiet atomic.Bool
 	take := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {
@@ -768,6 +768,11 @@ func TestStreamableHTTP_TheAnswerSendersAreBounded(t *testing.T) {
 		case http.MethodGet:
 			n := gets.Add(1)
 			w.Header().Set("Content-Type", "text/event-stream")
+			if quiet.Load() {
+				w.(http.Flusher).Flush()
+				<-r.Context().Done() // a stream that owes nothing
+				return
+			}
 			fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":\"p-%d\",\"method\":\"ping\"}\n\n", n)
 			return // the stream ends with its ping's answer owed
 		}
@@ -776,6 +781,7 @@ func TestStreamableHTTP_TheAnswerSendersAreBounded(t *testing.T) {
 		switch body["method"] {
 		case nil:
 			held.Add(1)
+			defer held.Add(-1)
 			select {
 			case <-take:
 			case <-r.Context().Done():
@@ -792,7 +798,8 @@ func TestStreamableHTTP_TheAnswerSendersAreBounded(t *testing.T) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	client, err := NewStreamableHTTP(server.URL, WithContinuousListening())
+	logs := &recordingHandler{}
+	client, err := NewStreamableHTTP(server.URL, WithContinuousListening(), WithLogger(slog.New(logs)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -803,33 +810,21 @@ func TestStreamableHTTP_TheAnswerSendersAreBounded(t *testing.T) {
 	}
 	initializeOn(t, client)
 
-	deadline := time.Now().Add(readerHeldTimeout)
-	for framesIn(t, "answerBesideReader+") != 1 && held.Load() <= maxAnswerSenders {
-		if time.Now().After(deadline) {
-			t.Fatalf("after %d streams no stream waited for a sender, and %d answers are held", gets.Load(), held.Load())
-		}
-		time.Sleep(time.Millisecond)
-	}
-	streams := gets.Load()
-	time.Sleep(20 * client.retryInterval) // a listener not waiting reconnects meanwhile
-	if n := held.Load(); n > maxAnswerSenders {
-		t.Fatalf("the server holds %d answers' POSTs; want at most %d, one per sender", n, maxAnswerSenders)
-	}
-	if n := framesIn(t, "sendReaderAnswers+"); n > maxAnswerSenders {
-		t.Fatalf("%d answer senders are alive; want at most %d", n, maxAnswerSenders)
-	}
-	if n := gets.Load(); n != streams {
-		t.Fatalf("the listener opened %d streams while one waited for a sender; want none", n-streams)
-	}
+	waitUntil(t, func() bool { return countLogged(logs, droppedLingering) >= 8 }, func() string {
+		return fmt.Sprintf("after %d streams %d ended streams' answers were dropped, and %d answers are held; want the listener to read on past the bound",
+			gets.Load(), countLogged(logs, droppedLingering), held.Load())
+	})
+	quiet.Store(true)
+	waitUntil(t, func() bool {
+		return held.Load() == maxLingeringSenders && framesIn(t, "(*StreamableHTTP).sendReaderAnswers+") == maxLingeringSenders
+	}, func() string {
+		return fmt.Sprintf("once no stream owes more the server holds %d answers' POSTs and %d senders are alive; want %d of each",
+			held.Load(), framesIn(t, "(*StreamableHTTP).sendReaderAnswers+"), maxLingeringSenders)
+	})
 
-	// Once the server takes the answers, the senders end, and the stream that
-	// waited gets one: the listener reads on and opens the next stream.
 	close(take)
-	deadline = time.Now().Add(readerHeldTimeout)
-	for gets.Load() == streams {
-		if time.Now().After(deadline) {
-			t.Fatal("the stream that waited for a sender never got one once the others ended")
-		}
-		time.Sleep(time.Millisecond)
+	waitForGoroutines(t, "sendReaderAnswers", 0, "the senders outlived the answers they owed")
+	if n := len(client.lingerSlots); n != 0 {
+		t.Fatalf("%d slots for senders past their streams are still taken once every sender has ended", n)
 	}
 }

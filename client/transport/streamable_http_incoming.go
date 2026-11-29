@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/pbednarcik/flexmcp/mcp"
@@ -113,10 +114,12 @@ const serverAnswerTimeout = 30 * time.Second
 // and has queued for the stream's answer sender (answerBesideReader).
 const maxReaderAnswersQueued = 8
 
-// maxAnswerSenders bounds the answer senders a transport runs at once: a
-// sender outlives its stream while it posts what the stream left queued, so a
-// server that ends streams and takes no answer would cost one more per stream.
-const maxAnswerSenders = 8
+// maxLingeringSenders bounds the answer senders a transport runs past their
+// streams' end, to post what the streams still owe: a server that ends streams
+// and takes no answer would cost one more per stream. It leaves room for the
+// streams a burst of calls ends at once; a live stream's sender is bounded by
+// the client's own requests.
+const maxLingeringSenders = 64
 
 // closeAnswersTimeout bounds Close's wait for the answers queued before it
 // (awaitReaderAnswers): a server takes an answer at once.
@@ -167,15 +170,32 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 }
 
 // serverStream is what a stream's reader keeps: the session its messages
-// are owed under, the one its request went out under, and the answers it
-// owes itself. A server numbers its requests per session, so an answer under
-// another would answer some other request.
+// are owed under, the one its request went out under, and the sender of the
+// answers it owes itself, started on the first. A server numbers its requests
+// per session, so an answer under another would answer some other request.
 type serverStream struct {
 	session string
-	// answers queues up to maxReaderAnswersQueued answers for the stream's
-	// sender; made, and the sender started, on the first.
-	answers chan *JSONRPCResponse
+	sender  *answerSender
 }
+
+// answerSender posts one stream's answers, up to maxReaderAnswersQueued
+// queued, on ctx, a child of answering. owed counts those queued and not yet
+// posted. state is senderLive, senderLingering while it outlives its stream
+// in a slot of lingerSlots, then senderDone.
+type answerSender struct {
+	c       *StreamableHTTP
+	answers chan *JSONRPCResponse
+	owed    atomic.Int32
+	state   atomic.Int32
+	ctx     context.Context
+	cancel  context.CancelCauseFunc
+}
+
+const (
+	senderLive int32 = iota
+	senderLingering
+	senderDone
+)
 
 // openStream is a stream owed under the current session.
 func (c *StreamableHTTP) openStream() serverStream {
@@ -305,13 +325,11 @@ func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResp
 // answerBesideReader hands an answer the stream's reader owes the server, one
 // it makes without a handler, to the stream's answer sender, and the reader
 // reads on: a server slow to take the POST would otherwise hold the stream
-// for up to answerTimeout. The sender posts the stream's answers in the
-// order read, each for answerTimeout at most, and waits for no other
-// stream's. With maxReaderAnswersQueued queued, the reader waits for room,
-// watching Close but not its stream's context, as the answer outlives the
-// stream (answerServer): none is dropped, a ping MUST be answered, and the
-// wait is bounded by answerTimeout per answer ahead, as is a first answer's
-// wait for one of maxAnswerSenders. Close posts those queued by then
+// for up to answerTimeout. Each stream has a sender of its own, which posts
+// its answers in the order read, each for answerTimeout at most. With
+// maxReaderAnswersQueued queued, the reader waits for room, watching Close
+// but not its stream's context, as the answer outlives the stream
+// (answerServer): a ping MUST be answered. Close posts those queued by then
 // (awaitReaderAnswers); once it has begun nothing more is queued, and each
 // answer dropped is logged, so what it posts is a prefix of what was read.
 func (c *StreamableHTTP) answerBesideReader(stream *serverStream, response *JSONRPCResponse) {
@@ -321,24 +339,19 @@ func (c *StreamableHTTP) answerBesideReader(stream *serverStream, response *JSON
 		return
 	default:
 	}
-	if stream.answers == nil {
-		select {
-		case c.senderSlots <- struct{}{}:
-		case <-c.closed:
+	if stream.sender == nil {
+		sender := c.newAnswerSender()
+		if !c.startAnswerSender(sender, stream.session) {
 			c.dropAtClose(response)
 			return
 		}
-		answers := make(chan *JSONRPCResponse, maxReaderAnswersQueued)
-		if !c.startAnswerSender(answers, stream.session) {
-			<-c.senderSlots
-			c.dropAtClose(response)
-			return
-		}
-		stream.answers = answers
+		stream.sender = sender
 	}
+	stream.sender.owed.Add(1)
 	select {
-	case stream.answers <- response:
+	case stream.sender.answers <- response:
 	case <-c.closed:
+		stream.sender.owed.Add(-1)
 		c.dropAtClose(response)
 	}
 }
@@ -348,67 +361,104 @@ func (c *StreamableHTTP) dropAtClose(response *JSONRPCResponse) {
 	c.logger.Error("dropping an answer not queued before Close", "id", response.ID.String())
 }
 
-// startAnswerSender starts the sender of a stream's answers, owed under
-// session, in a slot of senderSlots the caller holds, unless Close waits for
-// the senders already (awaitReaderAnswers).
-func (c *StreamableHTTP) startAnswerSender(answers <-chan *JSONRPCResponse, session string) bool {
+func (c *StreamableHTTP) newAnswerSender() *answerSender {
+	s := &answerSender{c: c, answers: make(chan *JSONRPCResponse, maxReaderAnswersQueued)}
+	s.ctx, s.cancel = context.WithCancelCause(c.answering)
+	return s
+}
+
+// startAnswerSender starts s, the sender of a stream's answers owed under
+// session, unless Close waits for the senders already (awaitReaderAnswers).
+func (c *StreamableHTTP) startAnswerSender(s *answerSender, session string) bool {
 	c.sendersMu.Lock()
 	defer c.sendersMu.Unlock()
 	if c.sendersClosed {
+		s.cancel(nil)
 		return false
 	}
-	c.senders.Go(func() { c.sendReaderAnswers(answers, session) })
+	c.senders.Go(func() { c.sendReaderAnswers(s, session) })
 	return true
 }
 
+// errTooManyLingering ends the sender of a stream that ended with answers
+// owed while maxLingeringSenders senders of ended streams post theirs.
+var errTooManyLingering = errors.New("too many senders of ended streams")
+
 // sendReaderAnswers posts a stream's answers, owed under session, in order
-// until its stream ends; past Close's bound it logs and drops those left.
-func (c *StreamableHTTP) sendReaderAnswers(answers <-chan *JSONRPCResponse, session string) {
-	defer func() { <-c.senderSlots }()
+// until its stream ends. Once s.ctx ends, past Close's bound or as endStream
+// found no slot free, it logs and drops those left.
+func (c *StreamableHTTP) sendReaderAnswers(s *answerSender, session string) {
+	defer func() {
+		s.cancel(nil)
+		if s.state.Swap(senderDone) == senderLingering {
+			<-c.lingerSlots
+		}
+	}()
+	cut := 0
 	for {
 		var answer *JSONRPCResponse
 		ok := true
 		select {
-		case answer, ok = <-answers:
-		case <-c.answering.Done():
+		case answer, ok = <-s.answers:
+		case <-s.ctx.Done():
 		}
-		if !ok {
-			return
-		}
-		if c.answering.Err() != nil {
-			dropped := len(answers)
-			if answer != nil {
-				dropped++
+		if ok && s.ctx.Err() == nil {
+			if !c.postReaderAnswer(s.ctx, answer, session) && s.ctx.Err() != nil {
+				cut++
 			}
-			if dropped > 0 {
-				c.logger.Error("Close's wait has ended, dropping the answers still queued", "dropped", dropped)
-			}
-			return
+			s.owed.Add(-1)
+			continue
 		}
-		c.postReaderAnswer(answer, session)
+		dropped := len(s.answers)
+		if answer != nil {
+			dropped++
+		}
+		if errors.Is(context.Cause(s.ctx), errTooManyLingering) {
+			if dropped += cut; dropped > 0 {
+				c.logger.Error("dropping the answers an ended stream still owes: too many senders of ended streams",
+					"dropped", dropped, "lingering", maxLingeringSenders)
+			}
+		} else if dropped > 0 {
+			c.logger.Error("Close's wait has ended, dropping the answers still queued", "dropped", dropped)
+		}
+		return
 	}
 }
 
-// endStream ends s: its sender, if any, posts what is queued and ends.
+// endStream ends s. Its sender, with answers still owed, lingers to post them
+// in a slot of lingerSlots; with none free it drops them, the one in flight
+// too, so a server that ends streams and takes no answer costs no more.
 func (s *serverStream) endStream() {
-	if s.answers != nil {
-		close(s.answers)
+	a := s.sender
+	if a == nil {
+		return
 	}
+	if a.owed.Load() > 0 {
+		select {
+		case a.c.lingerSlots <- struct{}{}:
+			if !a.state.CompareAndSwap(senderLive, senderLingering) {
+				<-a.c.lingerSlots
+			}
+		default:
+			a.cancel(errTooManyLingering)
+		}
+	}
+	close(a.answers)
 }
 
 // postReaderAnswer posts a queued answer, owed under session, for
-// answerTimeout at most, on answering: Close ends it only past its bound. A
+// answerTimeout at most, on ctx, and reports whether the server answered. A
 // panic in the caller's code the POST runs is logged, and the sender goes on,
 // as every goroutine that runs the caller's code recovers.
-func (c *StreamableHTTP) postReaderAnswer(response *JSONRPCResponse, session string) {
+func (c *StreamableHTTP) postReaderAnswer(ctx context.Context, response *JSONRPCResponse, session string) (answered bool) {
 	defer func() {
 		if r := recover(); r != nil {
 			c.logger.Error("panic posting an answer to the server", "panic", r)
 		}
 	}()
-	ctx, cancel := context.WithTimeout(c.answering, c.answerTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.answerTimeout)
 	defer cancel()
-	c.postAnswer(ctx, cancel, response, session)
+	return c.postAnswer(ctx, cancel, response, session)
 }
 
 // awaitReaderAnswers waits, once Close has begun, while the senders post the
@@ -440,32 +490,33 @@ func (c *StreamableHTTP) sendAnswer(ctx context.Context, response *JSONRPCRespon
 // errSessionNotCurrent refuses an answer or a resume owed under another session.
 var errSessionNotCurrent = errors.New("the session the message is owed under is no longer current")
 
-// postAnswer posts response, owed under session, on ctx, then calls cancel;
-// once session is no longer current, it drops the answer with a log line.
-func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFunc, response *JSONRPCResponse, session string) {
+// postAnswer posts response, owed under session, on ctx, then calls cancel,
+// and reports whether the server answered the POST; once session is no
+// longer current, it drops the answer with a log line.
+func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFunc, response *JSONRPCResponse, session string) bool {
 	if response == nil {
 		cancel()
 		c.logger.Error("cannot send nil response to server")
-		return
+		return false
 	}
 
 	responseBody, err := json.Marshal(response)
 	if err != nil {
 		cancel()
 		c.logger.Error("failed to marshal response", "err", err)
-		return
+		return false
 	}
 
 	resp, _, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false, &session)
 	if errors.Is(err, errSessionNotCurrent) {
 		cancel()
 		c.logger.Error("dropping an answer owed under a session that has ended", "id", response.ID.String())
-		return
+		return false
 	}
 	if err != nil {
 		releaseResponse(cancel, resp)
 		c.logger.Error("failed to send response to server", "err", err)
-		return
+		return false
 	}
 	defer releaseResponse(cancel, resp)
 
@@ -473,4 +524,5 @@ func (c *StreamableHTTP) postAnswer(ctx context.Context, cancel context.CancelFu
 		body, _ := readErrorBody(resp.Body)
 		c.logger.Error("server rejected response", "status", resp.StatusCode, "body_len", len(body))
 	}
+	return true
 }
