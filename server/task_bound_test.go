@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pbednarcik/flexmcp/mcp"
@@ -32,20 +33,36 @@ func boundedTaskServer(opts ...ServerOption) *MCPServer {
 // the decoded answer.
 func postLegacyCall(t *testing.T, client *http.Client, url string, id int, params string) map[string]any {
 	t.Helper()
-	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":%s}`, id, params)
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, strings.NewReader(body))
+	message, err := tryLegacyCall(t.Context(), client, url, id, params)
 	require.NoError(t, err)
+	return message
+}
+
+// tryLegacyCall is postLegacyCall for a goroutine other than the test's,
+// which must not fail the test: it returns what went wrong instead.
+func tryLegacyCall(ctx context.Context, client *http.Client, url string, id int, params string) (map[string]any, error) {
+	body := fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":%s}`, id, params)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, strings.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("Mcp-Protocol-Version", mcp.ProtocolVersion20251125)
 	resp, err := client.Do(req)
-	require.NoError(t, err)
+	if err != nil {
+		return nil, err
+	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
+	if err != nil {
+		return nil, err
+	}
 	var message map[string]any
-	require.NoError(t, json.Unmarshal(raw, &message), "%s", raw)
-	return message
+	if err := json.Unmarshal(raw, &message); err != nil {
+		return nil, fmt.Errorf("%w: %s", err, raw)
+	}
+	return message, nil
 }
 
 // storedTasks is how many tasks s keeps, and how many of them run.
@@ -215,7 +232,8 @@ func TestTaskStore_ATaskExpiredWhileWorkingIsNotCounted(t *testing.T) {
 
 // A tasks/result blocked on a working task answers the task's result once
 // it ends, though the tasks that end after it push it out of the store
-// before the waiter runs: the waiter holds the task it found. On one P the
+// before the waiter runs: the waiter holds the task it found. Each run waits
+// until the waiter is blocked on the task before ending it. On one P the
 // waiter runs only once the others have ended; on every P, now and then.
 func TestTaskStore_AWaitingResultKeepsItsTask(t *testing.T) {
 	const bound = defaultMemoryTasksMaxEnded
@@ -231,28 +249,30 @@ func TestTaskStore_AWaitingResultKeepsItsTask(t *testing.T) {
 			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(tc.procs))
 			lost := 0
 			for range tc.runs {
-				s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true), WithMaxConcurrentTasks(0))
-				ctx := t.Context()
-				target, err := s.createTask(ctx, "target", "tool", nil, nil)
-				require.NoError(t, err)
-				others := make([]*taskEntry, bound)
-				for i := range others {
-					others[i], err = s.createTask(ctx, fmt.Sprintf("other %d", i), "tool", nil, nil)
+				synctest.Test(t, func(t *testing.T) {
+					s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true), WithMaxConcurrentTasks(0))
+					ctx := t.Context()
+					target, err := s.createTask(ctx, "target", "tool", nil, nil)
 					require.NoError(t, err)
-				}
-				answer := make(chan *requestError, 1)
-				go func() {
-					_, reqErr := s.handleTaskResult(ctx, 1, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: "target"}})
-					answer <- reqErr
-				}()
-				time.Sleep(5 * time.Millisecond) // the waiter blocks on the working task
-				s.completeTask(target, mcp.NewToolResultText("ok"), nil)
-				for _, other := range others {
-					s.completeTask(other, mcp.NewToolResultText("ok"), nil)
-				}
-				if reqErr := <-answer; reqErr != nil {
-					lost++
-				}
+					others := make([]*taskEntry, bound)
+					for i := range others {
+						others[i], err = s.createTask(ctx, fmt.Sprintf("other %d", i), "tool", nil, nil)
+						require.NoError(t, err)
+					}
+					answer := make(chan *requestError, 1)
+					go func() {
+						_, reqErr := s.handleTaskResult(ctx, 1, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: "target"}})
+						answer <- reqErr
+					}()
+					synctest.Wait() // the waiter is blocked on the working task
+					s.completeTask(target, mcp.NewToolResultText("ok"), nil)
+					for _, other := range others {
+						s.completeTask(other, mcp.NewToolResultText("ok"), nil)
+					}
+					if reqErr := <-answer; reqErr != nil {
+						lost++
+					}
+				})
 			}
 			assert.Zero(t, lost, "on %d P: of %d tasks/result waiting on a task that %d others pushed out as they ended, %d answered an error",
 				tc.procs, tc.runs, bound, lost)
@@ -264,22 +284,24 @@ func TestTaskStore_AWaitingResultKeepsItsTask(t *testing.T) {
 // answers what tasks/get answers for the task: that it has expired, not its
 // cancellation or a result.
 func TestTaskStore_AWaitingResultAnswersItsTaskExpired(t *testing.T) {
-	s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
-	ctx := t.Context()
-	entry, err := s.createTask(ctx, "expires", "tool", nil, nil)
-	require.NoError(t, err)
-	answer := make(chan *requestError, 1)
-	go func() {
-		_, reqErr := s.handleTaskResult(ctx, 1, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: "expires"}})
-		answer <- reqErr
-	}()
-	time.Sleep(5 * time.Millisecond) // the waiter blocks on the working task
-	s.expireTask("expires", entry)
-	s.markTaskCancelled(ctx, entry) // its handler saw its context end
-	reqErr := <-answer
-	require.NotNil(t, reqErr, "tasks/result for a task that expired as it waited")
-	assert.Equal(t, mcp.INVALID_PARAMS, reqErr.code)
-	assert.EqualError(t, reqErr.err, "task has expired")
-	_, _, err = s.getTask(ctx, "expires")
-	assert.EqualError(t, err, "task has expired", "tasks/get")
+	synctest.Test(t, func(t *testing.T) {
+		s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
+		ctx := t.Context()
+		entry, err := s.createTask(ctx, "expires", "tool", nil, nil)
+		require.NoError(t, err)
+		answer := make(chan *requestError, 1)
+		go func() {
+			_, reqErr := s.handleTaskResult(ctx, 1, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: "expires"}})
+			answer <- reqErr
+		}()
+		synctest.Wait() // the waiter is blocked on the working task
+		s.expireTask("expires", entry)
+		s.markTaskCancelled(ctx, entry) // its handler saw its context end
+		reqErr := <-answer
+		require.NotNil(t, reqErr, "tasks/result for a task that expired as it waited")
+		assert.Equal(t, mcp.INVALID_PARAMS, reqErr.code)
+		assert.EqualError(t, reqErr.err, "task has expired")
+		_, _, err = s.getTask(ctx, "expires")
+		assert.EqualError(t, err, "task has expired", "tasks/get")
+	})
 }

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -123,29 +124,46 @@ func TestTaskStore_KeepsAtMostTheBoundOfTombstonesOverHTTP(t *testing.T) {
 	s := boundedTaskServer()
 	srv := httptest.NewServer(NewStreamableHTTPServer(s))
 	defer srv.Close()
-	call := func(id int) string {
-		message := postLegacyCall(t, srv.Client(), srv.URL, id, `{"name":"quick","arguments":{"n":"1"},"task":{"ttl":1}}`)
+	// One idle connection kept per worker, so the workers reuse theirs rather
+	// than open hundreds and leave their ports waiting to close.
+	client := srv.Client()
+	client.Transport.(*http.Transport).MaxIdleConnsPerHost = workers
+	// call runs on the workers too, so it returns what went wrong rather than
+	// failing the test.
+	call := func(id int) (string, error) {
+		message, err := tryLegacyCall(t.Context(), client, srv.URL, id, `{"name":"quick","arguments":{"n":"1"},"task":{"ttl":1}}`)
+		if err != nil {
+			return "", fmt.Errorf("call %d: %w", id, err)
+		}
 		result, _ := message["result"].(map[string]any)
 		task, _ := result["task"].(map[string]any)
 		taskID, _ := task["taskId"].(string)
-		require.NotEmpty(t, taskID, "call %d: %v", id, message)
-		return taskID
+		if taskID == "" {
+			return "", fmt.Errorf("call %d: no task in %v", id, message)
+		}
+		return taskID, nil
 	}
 	allExpired := func() bool { kept, _ := storedTasks(s); return kept == 0 }
-	first := call(1)
+	first, err := call(1)
+	require.NoError(t, err)
 	require.Eventually(t, allExpired, 10*time.Second, time.Millisecond)
 	getFirst := fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"method":"tasks/get","params":{"taskId":%q}}`, first)
 	assert.Equal(t, `200 {"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"task has expired"}}`, postLegacyRequestRaw(t, srv.URL, getFirst))
 
 	var wg sync.WaitGroup
+	failed := make([]error, workers)
 	for w := range workers {
 		wg.Go(func() {
 			for i := range calls / workers {
-				call(2 + w*calls + i)
+				if _, err := call(2 + w*calls + i); err != nil {
+					failed[w] = err
+					return
+				}
 			}
 		})
 	}
 	wg.Wait()
+	require.NoError(t, errors.Join(failed...), "the workers' calls")
 	require.Eventually(t, allExpired, 10*time.Second, 5*time.Millisecond)
 	assert.Equal(t, bound, tombstones(s), "after %d calls asking a 1 ms TTL", calls+1)
 	assert.Equal(t, `200 {"jsonrpc":"2.0","id":7,"error":{"code":-32602,"message":"task not found"}}`, postLegacyRequestRaw(t, srv.URL, getFirst),
