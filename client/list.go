@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
+	"unicode/utf8"
 
 	"github.com/pbednarcik/flexmcp/mcp"
 )
@@ -50,7 +52,7 @@ type cursorSet struct {
 func noteListCursor(seen *cursorSet, next mcp.Cursor) error {
 	key := sha256.Sum256([]byte(next))
 	if _, dup := seen.digests[key]; dup {
-		return fmt.Errorf("%w: %q", ErrRepeatedListCursor, next)
+		return fmt.Errorf("%w: %s", ErrRepeatedListCursor, quotedCursor(next))
 	}
 	if seen.followed+1 >= maxListPages {
 		return fmt.Errorf("%w: %d requested", ErrTooManyListPages, maxListPages)
@@ -58,6 +60,20 @@ func noteListCursor(seen *cursorSet, next mcp.Cursor) error {
 	seen.digests[key] = struct{}{}
 	seen.followed++
 	return nil
+}
+
+// maxQuotedCursor is the most characters of a cursor an error quotes.
+const maxQuotedCursor = 64
+
+// quotedCursor is cursor quoted for an error: its first maxQuotedCursor
+// characters, saying it was cut, as a server picks its length, up to the size
+// of a message.
+func quotedCursor(cursor mcp.Cursor) string {
+	s := string(cursor)
+	if len(s) <= maxQuotedCursor || utf8.RuneCountInString(s) <= maxQuotedCursor {
+		return strconv.Quote(s)
+	}
+	return fmt.Sprintf("%.*q (cut from %d bytes)", maxQuotedCursor, s, len(s))
 }
 
 // seenCursors starts the set of cursors a walk has requested: the caller's

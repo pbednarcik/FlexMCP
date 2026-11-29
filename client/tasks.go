@@ -320,7 +320,7 @@ func (c *Client) ListTasks(
 	for result.NextCursor != nil {
 		if err := noteListCursor(seen, *result.NextCursor); err != nil {
 			if errors.Is(err, ErrRepeatedListCursor) {
-				return nil, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, *result.NextCursor)
+				return nil, fmt.Errorf("%w: %s", ErrRepeatedTaskListCursor, quotedCursor(*result.NextCursor))
 			}
 			return nil, err
 		}
