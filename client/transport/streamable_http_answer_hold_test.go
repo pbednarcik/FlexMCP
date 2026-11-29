@@ -9,6 +9,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +21,12 @@ import (
 	"github.com/pbednarcik/flexmcp/mcp"
 )
 
+// frameOf is fn's frame as framesIn matches it, named from the function
+// value, so that a rename of fn renames it too.
+func frameOf(fn any) string {
+	return runtime.FuncForPC(reflect.ValueOf(fn).Pointer()).Name() + "+"
+}
+
 // unheldUntil waits until done holds, failing t once one of t's goroutines
 // is held in holdCutReader meanwhile: no cut was made, so no reader of a
 // response may wait for its POST.
@@ -26,7 +34,7 @@ func unheldUntil(t *testing.T, done func() bool, why string) {
 	t.Helper()
 	deadline := time.Now().Add(readerHeldTimeout)
 	for !done() {
-		if n := framesIn(t, "holdCutReader+"); n != 0 {
+		if n := framesIn(t, frameOf(holdCutReader)); n != 0 {
 			t.Fatalf("%s: %d of net/http's readers were held for a cut no one made", why, n)
 		}
 		if time.Now().After(deadline) {
@@ -125,7 +133,7 @@ func TestStreamableHTTP_OnlyACutHoldsTheReaderOfAnAnswersResponse(t *testing.T) 
 				default:
 					return false
 				}
-				return taken.Load() == 1 && framesIn(t, "(*StreamableHTTP).sendReaderAnswers+") == 0
+				return taken.Load() == 1 && framesIn(t, frameOf((*StreamableHTTP).sendReaderAnswers)) == 0
 			}, "the answer's POST, redirected once")
 			if pingErr != nil {
 				t.Fatalf("the caller's ping failed: %v", pingErr)
@@ -170,7 +178,7 @@ func TestStreamableHTTP_OnlyACutHoldsTheReaderOfAnAnswersResponse(t *testing.T) 
 			t.Fatal(err)
 		}
 		unheldUntil(t, func() bool {
-			return taken.Load() == 1 && framesIn(t, "(*StreamableHTTP).sendReaderAnswers+") == 0
+			return taken.Load() == 1 && framesIn(t, frameOf((*StreamableHTTP).sendReaderAnswers)) == 0
 		}, "the answer's POST, its header function fetching with its context")
 	})
 
@@ -216,7 +224,7 @@ func TestStreamableHTTP_OnlyACutHoldsTheReaderOfAnAnswersResponse(t *testing.T) 
 			t.Fatal(err)
 		}
 		unheldUntil(t, func() bool {
-			return refreshed.Load() == 1 && framesIn(t, "(*StreamableHTTP).sendReaderAnswers+") == 0
+			return refreshed.Load() == 1 && framesIn(t, frameOf((*StreamableHTTP).sendReaderAnswers)) == 0
 		}, "the answer's POST, its token refreshed")
 		if n := as.refreshes.Load(); n != 1 {
 			t.Fatalf("the token endpoint got %d refresh requests; want 1", n)
@@ -231,6 +239,7 @@ func TestStreamableHTTP_OnlyACutHoldsTheReaderOfAnAnswersResponse(t *testing.T) 
 func TestStreamableHTTP_AHeaderFunctionsRequestDoesNotSpareAnAnswerFromACut(t *testing.T) {
 	labelGoroutines(t)
 	var held atomic.Int32
+	release := make(chan struct{})
 	other := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	t.Cleanup(other.Close)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -245,12 +254,16 @@ func TestStreamableHTTP_AHeaderFunctionsRequestDoesNotSpareAnAnswerFromACut(t *t
 		case nil:
 			held.Add(1)
 			defer held.Add(-1)
-			<-r.Context().Done()
+			select {
+			case <-r.Context().Done():
+			case <-release:
+			}
 		default:
 			w.WriteHeader(http.StatusAccepted)
 		}
 	}))
 	t.Cleanup(server.Close)
+	t.Cleanup(func() { close(release) }) // a POST spared in error ends before server.Close waits for it
 	fetch := &http.Client{Transport: &http.Transport{}}
 	t.Cleanup(fetch.CloseIdleConnections)
 	client, err := NewStreamableHTTP(server.URL, WithHTTPHeaderFunc(func(ctx context.Context) map[string]string {
@@ -480,7 +493,7 @@ func TestStreamableHTTP_TheHoldOfACutReaderEndsWithItsRoundTrip(t *testing.T) {
 		_ = client.Close()
 		<-hookReturned
 		if d := released.Sub(roundTripped); d != 0 {
-			t.Fatalf("the reader of the cut answer's response was held %v past its round trip's return, until its failure was logged", d)
+			t.Fatalf("the reader of the cut answer's response was held %v past its round trip's return; want 0", d)
 		}
 	})
 }
