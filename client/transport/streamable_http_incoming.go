@@ -331,28 +331,38 @@ func (c *StreamableHTTP) answerServer(ctx context.Context, response *JSONRPCResp
 // but not its stream's context, as the answer outlives the stream
 // (answerServer): a ping MUST be answered. Close posts those queued by then
 // (awaitReaderAnswers); once it has begun nothing more is queued, and each
-// answer dropped is logged, so what it posts is a prefix of what was read.
+// answer dropped is logged, outside queueMu as the logger may call Close, so
+// what it posts is a prefix of what was read.
 func (c *StreamableHTTP) answerBesideReader(stream *serverStream, response *JSONRPCResponse) {
+	if !c.queueAnswer(stream, response) {
+		c.dropAtClose(response)
+	}
+}
+
+// queueAnswer queues response for stream's sender under queueMu.RLock,
+// unless Close has begun; every wait in it watches closed.
+func (c *StreamableHTTP) queueAnswer(stream *serverStream, response *JSONRPCResponse) bool {
+	c.queueMu.RLock()
+	defer c.queueMu.RUnlock()
 	select {
 	case <-c.closed:
-		c.dropAtClose(response)
-		return
+		return false
 	default:
 	}
 	if stream.sender == nil {
 		sender := c.newAnswerSender()
 		if !c.startAnswerSender(sender, stream.session) {
-			c.dropAtClose(response)
-			return
+			return false
 		}
 		stream.sender = sender
 	}
 	stream.sender.owed.Add(1)
 	select {
 	case stream.sender.answers <- response:
+		return true
 	case <-c.closed:
 		stream.sender.owed.Add(-1)
-		c.dropAtClose(response)
+		return false
 	}
 }
 
@@ -385,8 +395,9 @@ func (c *StreamableHTTP) startAnswerSender(s *answerSender, session string) bool
 var errTooManyLingering = errors.New("too many senders of ended streams")
 
 // sendReaderAnswers posts a stream's answers, owed under session, in order
-// until its stream ends. Once s.ctx ends, past Close's bound or as endStream
-// found no slot free, it logs and drops those left.
+// until its stream ends, or until none is left once Close has drained the
+// readers. Once s.ctx ends, past Close's bound or as endStream found no slot
+// free, it logs and drops those left.
 func (c *StreamableHTTP) sendReaderAnswers(s *answerSender, session string) {
 	defer func() {
 		s.cancel(nil)
@@ -400,6 +411,12 @@ func (c *StreamableHTTP) sendReaderAnswers(s *answerSender, session string) {
 		ok := true
 		select {
 		case answer, ok = <-s.answers:
+		case <-c.drained:
+			select {
+			case answer, ok = <-s.answers:
+			default:
+				ok = false
+			}
 		case <-s.ctx.Done():
 		}
 		if ok && s.ctx.Err() == nil {
@@ -461,9 +478,9 @@ func (c *StreamableHTTP) postReaderAnswer(ctx context.Context, response *JSONRPC
 	return c.postAnswer(ctx, cancel, response, session)
 }
 
-// awaitReaderAnswers waits, once Close has begun, while the senders post the
-// answers queued before it, until their streams end, for closeAnswersTimeout
-// at most (answerTimeout if shorter); the rest is dropped, no sender starts.
+// awaitReaderAnswers waits, once Close has drained the readers, while the
+// senders post the answers queued before it, for closeAnswersTimeout at most
+// (answerTimeout if shorter); the rest is dropped, no sender starts.
 func (c *StreamableHTTP) awaitReaderAnswers() {
 	c.sendersMu.Lock()
 	c.sendersClosed = true

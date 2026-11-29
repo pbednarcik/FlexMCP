@@ -208,6 +208,11 @@ type StreamableHTTP struct {
 	// lingerSlots holds a slot per sender that outlives its stream, up to
 	// maxLingeringSenders (endStream).
 	lingerSlots chan struct{}
+	// queueMu is held for reading by a reader from its check of closed to its
+	// send (answerBesideReader). Close takes it once closed is, and closes
+	// drained: from then on a sender posts what is queued and ends.
+	queueMu sync.RWMutex
+	drained chan struct{}
 	// answering is the context queued answers are posted on; Close ends it.
 	answering     context.Context
 	stopAnswering context.CancelFunc
@@ -248,6 +253,7 @@ func NewStreamableHTTP(serverURL string, options ...StreamableHTTPCOption) (*Str
 		retryInterval:   retryInterval,
 		answerTimeout:   serverAnswerTimeout,
 		lingerSlots:     make(chan struct{}, maxLingeringSenders),
+		drained:         make(chan struct{}),
 		maxMessageBytes: DefaultMaxMessageBytes,
 	}
 	smc.closing, smc.closeTransport = context.WithCancel(context.Background())
@@ -352,6 +358,9 @@ func (c *StreamableHTTP) Close() error {
 	c.closeOnce.Do(func() {
 		// Cancel all in-flight requests
 		c.closeTransport()
+		c.queueMu.Lock()
+		close(c.drained)
+		c.queueMu.Unlock()
 		// The answers queued before Close go out before the session ends.
 		c.awaitReaderAnswers()
 
