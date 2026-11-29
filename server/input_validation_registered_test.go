@@ -222,9 +222,11 @@ func TestInputValidationReregistrationUsesTheNewRawSchema(t *testing.T) {
 // Calls validate while the tool is registered again and again, synchronous
 // calls to a tool and task-augmented calls to a task tool. Under -race this
 // shows the kept schema is read under the same lock it is written under;
-// every call is answered under one schema or the other.
+// every call is answered under one schema or the other. Its task calls are
+// not held to the running limit, which a slow machine's tasks can reach.
 func TestInputValidationCallsRaceReregistration(t *testing.T) {
-	srv := NewMCPServer("test", "1.0.0", WithInputSchemaValidation(), WithTaskCapabilities(true, true, true))
+	srv := NewMCPServer("test", "1.0.0", WithInputSchemaValidation(), WithTaskCapabilities(true, true, true),
+		WithMaxConcurrentTasks(0))
 	taskTool := func(tool mcp.Tool) mcp.Tool {
 		tool.Name = "kubernetes_list_task"
 		return withTasks(tool)
