@@ -480,14 +480,31 @@ func (c *StreamableHTTP) postReaderAnswer(ctx context.Context, response *JSONRPC
 
 // awaitReaderAnswers waits, once Close has drained the readers, while the
 // senders post the answers queued before it, for closeAnswersTimeout at most
-// (answerTimeout if shorter); the rest is dropped, no sender starts.
+// (answerTimeout if shorter); the rest is dropped, no sender starts. Past the
+// bound it waits a tenth as long again for the senders it cut, not until they
+// end: Close may run on a sender, in the caller's code the POST runs.
 func (c *StreamableHTTP) awaitReaderAnswers() {
 	c.sendersMu.Lock()
 	c.sendersClosed = true
 	c.sendersMu.Unlock()
-	bound := time.AfterFunc(min(closeAnswersTimeout, c.answerTimeout), c.stopAnswering)
-	c.senders.Wait()
-	bound.Stop()
+	done := make(chan struct{})
+	go func() {
+		c.senders.Wait()
+		close(done)
+	}()
+	bound := min(closeAnswersTimeout, c.answerTimeout)
+	timer := time.NewTimer(bound)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		c.stopAnswering()
+		timer.Reset(bound / 10)
+		select {
+		case <-done:
+		case <-timer.C:
+		}
+	}
 	c.stopAnswering()
 }
 
