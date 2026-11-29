@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
+	"io"
 	"math"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 // writeAnyValue encodes its value by writeAny, into the encoder json.Marshal
@@ -63,6 +66,10 @@ func writeAnyShapes() []struct {
 		{"unicode", "héllo wörld ✓"},
 		{"u2028", "a b c"},
 		{"invalid utf8", "bad\xff\xfeend"},
+		{"cesu surrogate", "a\xed\xa0\x80b"},
+		{"nul", "a\x00b"},
+		{"del", "\x7f"},
+		{"slash", "a/b</c>"},
 		{"empty", ""},
 		{"int", 42},
 		{"int neg", -7},
@@ -148,4 +155,17 @@ func TestWriteAnyWritesWhatMarshalWrites(t *testing.T) {
 // writeAny's hand-over at writeAnyDepth can move.
 func isCycleError(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "encountered a cycle")
+}
+
+// A string value is written as a token whatever it holds, so one that needs
+// escaping is not copied to the heap to be addressed, as MarshalEncode would
+// copy it.
+func TestWriteAnyStringAllocations(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector allocates")
+	}
+	v := &writeAnyValue{map[string]any{"html": "<b>a & b</b>", "unicode": "héllo ✓", "u2028": "a\u2028b", "invalid": "bad\xffend"}}
+	enc := json.NewEncoder(io.Discard)
+	allocs := testing.AllocsPerRun(1000, func() { _ = enc.Encode(v) })
+	assert.LessOrEqual(t, allocs, 0.0, "allocations per object of four strings that need escaping written")
 }

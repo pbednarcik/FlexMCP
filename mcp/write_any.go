@@ -16,7 +16,7 @@ const writeAnyDepth = 64
 // writeAny writes v into enc, which encodes as json.Marshal does
 // (encodesAsMarshal), as MarshalEncode would write it. The map[string]any
 // and []any trees of schemas and structured content are written as tokens,
-// with their plain strings, booleans, nulls, ints and finite floats:
+// with their strings, booleans, nulls, ints and finite floats:
 // MarshalEncode copies each such value to the heap to address it. Every
 // other value is written by MarshalEncode.
 func writeAny(enc *jsontext.Encoder, v any) error {
@@ -39,11 +39,10 @@ func writeAny(enc *jsontext.Encoder, v any) error {
 			return enc.WriteToken(jsontext.Float(v))
 		}
 	case string:
-		// Only a string no encoder escapes: the rest are escaped by enc's
-		// options, as MarshalEncode escapes them.
-		if plainMetaName(v) {
-			return enc.WriteToken(jsontext.String(v))
-		}
+		// A string token is escaped by enc's own options, HTML, U+2028 and
+		// U+2029 and invalid UTF-8 included; enc encodes as json.Marshal
+		// does, so those are the options MarshalEncode escapes it by.
+		return enc.WriteToken(jsontext.String(v))
 	case map[string]any:
 		return writeObjectAny(enc, v)
 	case []any:
