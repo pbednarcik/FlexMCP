@@ -248,8 +248,7 @@ func TestStreamableHTTP_TheAnswersReadersOweGoInOrderAndAreBounded(t *testing.T)
 
 // The answers the readers queued before Close are owed, so Close posts them
 // before it ends the session: an answer read just before the call's result
-// reaches the server though the caller closes the transport at once, as it
-// did when the reader posted it before it read on.
+// reaches the server though the caller closes the transport at once.
 func TestStreamableHTTP_CloseSendsTheAnswersQueuedBeforeIt(t *testing.T) {
 	const rounds = 100
 	var got atomic.Int32
@@ -640,13 +639,18 @@ func TestStreamableHTTP_AStreamsAnswersWaitForNoOtherStreams(t *testing.T) {
 // streams keeps no sender of one long gone.
 func TestStreamableHTTP_AStreamsAnswerSenderEndsWithIt(t *testing.T) {
 	labelGoroutines(t)
-	answered := make(chan struct{}, 1)
+	answered, release := make(chan struct{}, 1), make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		switch body["method"] {
 		case nil:
 			answered <- struct{}{}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
 			w.WriteHeader(http.StatusAccepted)
 		case "tools/call":
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -670,7 +674,82 @@ func TestStreamableHTTP_AStreamsAnswerSenderEndsWithIt(t *testing.T) {
 	case <-time.After(readerHeldTimeout):
 		t.Fatal("the stream's answer never reached the server")
 	}
+	// The sender is seen posting the answer the server holds, then gone once
+	// the server takes it.
+	waitForGoroutines(t, "sendReaderAnswers", 1, "the stream's answer sender was never seen")
+	close(release)
 	waitForGoroutines(t, "sendReaderAnswers", 0, "the sender of a stream that has ended outlived it")
+}
+
+// Once Close's wait for the answers queued has ended, a sender posts none
+// of those still queued: it drops them with one log line, and no POST
+// follows the one Close cut short.
+func TestStreamableHTTP_PastClosesWaitTheAnswersQueuedAreDropped(t *testing.T) {
+	labelGoroutines(t)
+	const queued = 3
+	messages := make([]string, queued)
+	for i := range messages {
+		messages[i] = fmt.Sprintf(`{"jsonrpc":"2.0","id":"srv-%d","method":5}`, i)
+	}
+	// The server holds the first answer and never takes it; the others queue
+	// behind it, and the notification after them says they have.
+	more, end, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	posted := make(chan map[string]any, queued)
+	server := heldAnswersServer(t, messages, nil, more, end, release, posted)
+	logs := &recordingHandler{}
+	client, err := NewStreamableHTTP(server.URL, WithLogger(slog.New(logs)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	notified := make(chan struct{}, 2)
+	client.SetNotificationHandler(func(mcp.JSONRPCNotification) { notified <- struct{}{} })
+	ctx, cancel := context.WithTimeout(t.Context(), readerHeldTimeout)
+	defer cancel()
+	callDone := callTool(ctx, t, client)
+	select {
+	case <-posted:
+	case <-ctx.Done():
+		t.Fatal("no answer reached the server")
+	}
+	select {
+	case <-notified:
+	case <-ctx.Done():
+		t.Fatal("the reader never read past the answers it owes")
+	}
+
+	closeWithin(t, client, readerHeldTimeout)
+	waitForGoroutines(t, "sendReaderAnswers", 0, "the sender outlived Close")
+	<-callDone
+	var failed, dropped int
+	for _, m := range logs.logged() {
+		switch {
+		case strings.Contains(m, "failed to send response to server"):
+			failed++
+		case strings.Contains(m, "Close's wait has ended, dropping the answers still queued"):
+			dropped++
+		}
+	}
+	if failed != 1 || dropped != 1 {
+		t.Fatalf("%d answers' POSTs failed and %d drop lines were logged; want the one POST Close cut short, then one line for the %d still queued: %v",
+			failed, dropped, queued-1, logs.logged())
+	}
+}
+
+// Once Close waits for the senders, none starts (awaitReaderAnswers): an
+// Add that lifted the WaitGroup from zero during the Wait would be a misuse,
+// and a sender started then would go unawaited.
+func TestStreamableHTTP_NoAnswerSenderStartsOnceCloseWaits(t *testing.T) {
+	labelGoroutines(t)
+	client, err := NewStreamableHTTP("http://127.0.0.1:1/mcp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeWithin(t, client, readerHeldTimeout)
+	answers := make(chan *JSONRPCResponse)
+	defer close(answers)
+	if client.startAnswerSender(answers, "") {
+		t.Fatal("an answer sender started after Close had waited for the senders")
+	}
 }
 
 // A server that ends its streams with answers still owed, and takes none,

@@ -224,9 +224,8 @@ func TestSSE_CloseSendsTheAnswersQueuedBeforeIt(t *testing.T) {
 	}
 }
 
-// The answers read before the stream's end are posted before the end is
-// settled, as they were when the reader posted each before it read on: the
-// end cuts short every POST still under way. The server here ends the
+// The answers read before the stream's end are owed, so they are posted
+// before the end is settled, which cuts short every POST still under way. The server here ends the
 // stream once the ping's answer is under way, and takes the answer only a
 // while after the end.
 func TestSSE_TheAnswersReadBeforeTheStreamsEndAreSent(t *testing.T) {

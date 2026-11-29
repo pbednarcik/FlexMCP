@@ -357,15 +357,13 @@ func (c *StreamableHTTP) startAnswerSender(answers <-chan *JSONRPCResponse, sess
 	if c.sendersClosed {
 		return false
 	}
-	c.senders.Add(1)
-	go c.sendReaderAnswers(answers, session)
+	c.senders.Go(func() { c.sendReaderAnswers(answers, session) })
 	return true
 }
 
 // sendReaderAnswers posts a stream's answers, owed under session, in order
 // until its stream ends; past Close's bound it logs and drops those left.
 func (c *StreamableHTTP) sendReaderAnswers(answers <-chan *JSONRPCResponse, session string) {
-	defer c.senders.Done()
 	defer func() { <-c.senderSlots }()
 	for {
 		var answer *JSONRPCResponse

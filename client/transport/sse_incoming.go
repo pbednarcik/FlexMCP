@@ -78,8 +78,8 @@ func (c *SSE) settleStreamEnd(err error, attempt uint64) {
 	if c.closed.Load() {
 		return
 	}
-	// The answers read before the end go out before it is settled, which
-	// refuses every POST, as they did when the reader posted each in turn.
+	// The answers read before the end are owed, so they go out before the
+	// end is settled, which refuses every POST.
 	c.flushAnswers(c.answers)
 	// An event the stream ended before its blank line is unfinished,
 	// and SSE discards it.

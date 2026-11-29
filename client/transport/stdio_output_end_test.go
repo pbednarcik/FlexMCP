@@ -14,7 +14,8 @@ import (
 // the transport over and writes nothing to the stdin of a server whose
 // output has ended: whether it fails on its context, returns a result after
 // the end, or panics after it, and whether the output ended on a line's end,
-// inside a line, or after a line with no newline.
+// inside a line, or after a line with no newline. The order is checked where
+// the handlers are stopped, too, so a swap shows with no gap between them.
 func TestStdio_NothingIsWrittenAfterTheServersOutputEnds(t *testing.T) {
 	for _, tail := range []string{"", `{"jsonrpc":"2.0","id":99,"met`, `{"jsonrpc":"2.0","id":99,"method":"ping"}`} {
 		for _, handler := range []string{"fails on its context", "answers after the end", "panics after the end"} {
@@ -45,6 +46,17 @@ func TestStdio_NothingIsWrittenAfterTheServersOutputEnds(t *testing.T) {
 				if err := client.Start(t.Context()); err != nil {
 					t.Fatal(err)
 				}
+				client.ctxMu.Lock()
+				stopHandlers := client.stopHandlers
+				client.stopHandlers = func() {
+					select {
+					case <-client.done:
+					default:
+						t.Error("the handlers were stopped before the transport was over")
+					}
+					stopHandlers()
+				}
+				client.ctxMu.Unlock()
 				started.Add(3)
 				running.Add(3)
 				for _, id := range []string{"1", "2", "3"} {

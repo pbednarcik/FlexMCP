@@ -3,6 +3,8 @@ package transport
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/pbednarcik/flexmcp/mcp"
@@ -50,8 +53,23 @@ func tokenTravelCommand(mode, proxy string, env ...string) *exec.Cmd {
 //     each transport on its default client, with a stored token for it.
 //   - dial: each line on stdin, a quoted URL, is answered with the quoted
 //     address the default proxy rule makes a request to it dial.
+//   - default-transport: http.DefaultTransport is replaced with one whose
+//     Proxy names the environment's proxy for every request, and each
+//     transport, on a client with no Transport of its own, sends a message
+//     with a stored token to a plain-http localhost server.
 func TestTokenTravelChildProcess(t *testing.T) {
 	switch os.Getenv(tokenTravelChild) {
+	case "default-transport":
+		proxyURL, err := url.Parse(os.Getenv("HTTP_PROXY"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		http.DefaultTransport = &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+		for _, kind := range []string{"Streamable HTTP", "SSE"} {
+			if err := sendWithToken(t, kind, "http://localhost:8080/mcp", &http.Client{}); !errors.Is(err, ErrInsecureResource) {
+				t.Errorf("%s: the send ended with %v; want ErrInsecureResource", kind, err)
+			}
+		}
 	case "send":
 		for base := range strings.SplitSeq(os.Getenv("FLEXMCP_TOKEN_TRAVEL_BASES"), " ") {
 			streamable, err := NewStreamableHTTP(base, WithHTTPOAuth(storedToken(t, base)))
@@ -320,6 +338,99 @@ func TestAnOAuthTokenIsNeverSentToAProxyTheCallersTransportNames(t *testing.T) {
 			}
 			if !errors.Is(err, ErrInsecureResource) {
 				t.Errorf("the request failed with %v; want ErrInsecureResource", err)
+			}
+		})
+	}
+}
+
+// A client with no Transport of its own goes through http.DefaultTransport,
+// which a caller may have replaced with one that proxies loopback hosts too:
+// its Proxy is asked as an explicit Transport's is. The child process
+// replaces it, so no other test sees the change.
+func TestAnOAuthTokenIsNeverSentToAProxyTheDefaultTransportNames(t *testing.T) {
+	var mu sync.Mutex
+	var proxied []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		proxied = append(proxied, r.Method+" "+r.URL.String()+" Authorization="+r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	defer proxy.Close()
+	out, err := tokenTravelCommand("default-transport", proxy.URL).CombinedOutput()
+	if err != nil {
+		t.Fatalf("the child process failed: %v\n%s", err, out)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for _, line := range proxied {
+		if strings.Contains(line, "Bearer") {
+			t.Errorf("the proxy received %s; an access token must never reach it", line)
+		}
+	}
+}
+
+// Over https a proxy only tunnels the connection (CONNECT), and the token
+// travels inside the TLS session it cannot read: a send through the
+// caller's proxy to an https server is not refused, and carries its token.
+func TestAnOAuthTokenGoesThroughAConnectTunnelToAnHTTPSServer(t *testing.T) {
+	for _, kind := range []string{"Streamable HTTP", "SSE"} {
+		t.Run(kind, func(t *testing.T) {
+			var gotAuth atomic.Value
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotAuth.Store(r.Header.Get("Authorization"))
+				if kind == "SSE" && r.Method == http.MethodGet {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "event: endpoint\ndata: /mcp\n\n")
+					w.(http.Flusher).Flush()
+					<-r.Context().Done()
+					return
+				}
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			t.Cleanup(server.Close)
+			var connects, plain atomic.Int32
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodConnect {
+					plain.Add(1)
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				connects.Add(1)
+				up, err := net.Dial("tcp", r.Host)
+				if err != nil {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				down, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					_ = up.Close()
+					return
+				}
+				go func() { _, _ = io.Copy(up, down); _ = up.Close() }()
+				go func() { _, _ = io.Copy(down, up); _ = down.Close() }()
+			}))
+			t.Cleanup(proxy.Close)
+			proxyURL, err := url.Parse(proxy.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pool := x509.NewCertPool()
+			pool.AddCert(server.Certificate())
+			client := &http.Client{Transport: &http.Transport{
+				Proxy:           http.ProxyURL(proxyURL),
+				TLSClientConfig: &tls.Config{RootCAs: pool},
+			}}
+
+			if err := sendWithToken(t, kind, server.URL+"/mcp", client); err != nil {
+				t.Fatalf("the send through a CONNECT tunnel failed: %v (CONNECTs %d, plain requests %d)", err, connects.Load(), plain.Load())
+			}
+			if connects.Load() == 0 || plain.Load() != 0 {
+				t.Errorf("the proxy got %d CONNECTs and %d plain requests; want the request tunnelled", connects.Load(), plain.Load())
+			}
+			if auth, _ := gotAuth.Load().(string); auth != "Bearer at-secret" {
+				t.Errorf("the server got Authorization %q; want the stored token", auth)
 			}
 		})
 	}
