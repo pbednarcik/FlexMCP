@@ -403,12 +403,16 @@ func TestAnOAuthTokenGoesThroughAConnectTunnelToAnHTTPSServer(t *testing.T) {
 					return
 				}
 				w.WriteHeader(http.StatusOK)
-				down, _, err := w.(http.Hijacker).Hijack()
+				// Hijack sends the 200 before it stops the server's read
+				// of the connection, so that read may already hold the
+				// first byte of the client's TLS handshake: it is in the
+				// returned reader, and the tunnel reads the client from it.
+				down, rw, err := w.(http.Hijacker).Hijack()
 				if err != nil {
 					_ = up.Close()
 					return
 				}
-				go func() { _, _ = io.Copy(up, down); _ = up.Close() }()
+				go func() { _, _ = io.Copy(up, rw.Reader); _ = up.Close() }()
 				go func() { _, _ = io.Copy(down, up); _ = down.Close() }()
 			}))
 			t.Cleanup(proxy.Close)
