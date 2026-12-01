@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/pbednarcik/flexmcp/internal/headervalue"
 )
 
 // Standard MCP HTTP header names.
@@ -801,6 +803,9 @@ func ValidateParamHeadersWithBindings(lookupHeader func(string) (string, bool), 
 			}
 		}
 
+		if !headervalue.IsPlain(headerValue) {
+			return HeaderMismatchError{Header: name, Reason: "invalid characters"}
+		}
 		decoded, ok := DecodeHeaderValue(headerValue)
 		if !ok {
 			return HeaderMismatchError{Header: name, Reason: "invalid Base64 encoding"}
@@ -865,6 +870,9 @@ func ValidateStandardHeadersWithName(getHeader func(string) string, protocolVers
 			Header: HeaderName,
 			Reason: fmt.Sprintf("missing required header for method %q", method),
 		}
+	}
+	if !headervalue.IsPlain(headerName) {
+		return HeaderMismatchError{Header: HeaderName, Reason: "invalid characters"}
 	}
 	decoded, ok := DecodeHeaderValue(headerName)
 	if !ok {

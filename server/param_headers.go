@@ -17,6 +17,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/pbednarcik/flexmcp/internal/headervalue"
 	"github.com/pbednarcik/flexmcp/mcp"
 )
 
@@ -396,6 +397,9 @@ func (w *paramHeaderWalker) compare(headers http.Header, bindings []headerBindin
 				Header: binding.name,
 				Reason: fmt.Sprintf("missing header for parameter %q", strings.Join(binding.Path, ".")),
 			}
+		}
+		if !headervalue.IsPlain(headerValue) {
+			return mcp.HeaderMismatchError{Header: binding.name, Reason: "invalid characters"}
 		}
 		decoded, ok := mcp.DecodeHeaderValue(headerValue)
 		if !ok {
