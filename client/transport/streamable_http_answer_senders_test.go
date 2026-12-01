@@ -207,10 +207,25 @@ func TestStreamableHTTP_CallsThatGiveUpLeaveNoMoreSendersThanTheBound(t *testing
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = client.Close() })
+	// Each call gives up once its stream's sender posts its answer, not after
+	// a time: one that gave up before its stream opened would leave no sender,
+	// and with no more than maxLingeringSenders senders every one finds a slot.
 	for i := 1; i <= calls; i++ {
-		ctx, cancel := context.WithTimeout(t.Context(), 40*time.Millisecond)
-		_ = sendCall(ctx, client, int64(i))
+		lingering := int32(min(i-1, maxLingeringSenders))
+		waitUntil(t, func() bool { return held.Load() == lingering }, func() string {
+			return fmt.Sprintf("before call %d the server holds %d answers' POSTs; want %d", i, held.Load(), lingering)
+		})
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			_ = sendCall(ctx, client, int64(i))
+		}()
+		waitUntil(t, func() bool { return held.Load() == lingering+1 }, func() string {
+			return fmt.Sprintf("call %d's answer POST is not held: the server holds %d; want %d", i, held.Load(), lingering+1)
+		})
 		cancel()
+		<-done
 	}
 	senders := func() int { return framesIn(t, "(*StreamableHTTP).sendReaderAnswers+") }
 	waiting := func() int { return framesIn(t, "(*StreamableHTTP).answerBesideReader+") }
@@ -266,17 +281,22 @@ func TestStreamableHTTP_CallsThatGiveUpOnAFullQueueLeaveNoMoreSendersThanTheBoun
 	}
 	client.answerTimeout = 2 * time.Second
 	t.Cleanup(func() { _ = client.Close() })
-	var wg sync.WaitGroup
-	for i := 1; i <= calls; i++ {
-		wg.Go(func() {
-			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
-			defer cancel()
-			_ = sendCall(ctx, client, int64(i))
-		})
-	}
-	wg.Wait()
 	senders := func() int { return framesIn(t, "(*StreamableHTTP).sendReaderAnswers+") }
 	waiting := func() int { return framesIn(t, "(*StreamableHTTP).queueAnswer+") }
+	// The calls give up once every reader waits for room, not after a time: a
+	// slow machine opens fewer streams in a given time, and with no more than
+	// maxLingeringSenders ended streams every sender finds a slot.
+	giveUp, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var wg sync.WaitGroup
+	for i := 1; i <= calls; i++ {
+		wg.Go(func() { _ = sendCall(giveUp, client, int64(i)) })
+	}
+	waitUntil(t, func() bool { return waiting() == calls }, func() string {
+		return fmt.Sprintf("%d of %d readers wait for room in their queues", waiting(), calls)
+	})
+	cancel()
+	wg.Wait()
 	waitUntil(t, func() bool {
 		return held.Load() <= maxLingeringSenders && senders() <= maxLingeringSenders && waiting() == 0 &&
 			framesIn(t, "") <= perPOST*maxLingeringSenders
