@@ -135,11 +135,12 @@ func (s *MCPServer) handleMessageRead(
 	// the context it came with: closing its stream is its cancel, and its
 	// handler's context ends when the HTTP request's does, not when the
 	// handler returns.
+	var inflight *inflightRequest
 	if key, ok := inflightKey(ctx, baseMessage.ID); ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(ctx)
 		defer cancel()
-		inflight := &inflightRequest{cancel: cancel}
+		inflight = &inflightRequest{cancel: cancel}
 		if _, taken := s.inflightCancels.LoadOrStore(key, inflight); taken {
 			if ClientSessionFromContext(ctx) != nil {
 				s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, message, ErrRequestIDInFlight)
@@ -195,7 +196,7 @@ func (s *MCPServer) handleMessageRead(
 	if protocolErr != nil {
 		return errorResponseForProtocolError(baseMessage.ID, protocolErr)
 	}
-	layers.protocol = protocolContext{Context: ctx, info: protocolInfo}
+	layers.protocol = protocolContext{Context: ctx, info: protocolInfo, inflight: inflight}
 	ctx = &layers.protocol
 
 	if protocolInfo.Modern {

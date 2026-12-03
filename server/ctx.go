@@ -34,16 +34,22 @@ func (c *serverContext) Value(key any) any {
 }
 
 // protocolContext carries the request's protocol info, as
-// [RequestProtocolInfoFromContext] finds it; every other value, and the
-// cancellation, are its parent's.
+// [RequestProtocolInfoFromContext] finds it, and the entry the request is
+// filed as for cancellation, nil for one that is not filed; every other
+// value, and the cancellation, are its parent's. The entry is never looked
+// up further: a request served from inside another's handler has its own.
 type protocolContext struct {
 	context.Context
-	info *RequestProtocolInfo
+	info     *RequestProtocolInfo
+	inflight *inflightRequest
 }
 
 func (c *protocolContext) Value(key any) any {
-	if _, ok := key.(requestProtocolKey); ok {
+	switch key.(type) {
+	case requestProtocolKey:
 		return c.info
+	case inflightRequestKey:
+		return c.inflight
 	}
 	return c.Context.Value(key)
 }

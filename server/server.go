@@ -224,8 +224,20 @@ type MCPServer struct {
 	listChanges         listChangeCounts
 	// testHookListen, nil outside tests, runs in subscriptions/listen at
 	// "gap", once the acknowledgement is queued and before the stream is
-	// recorded, and at "established", once any list change missed is sent.
+	// recorded, at "established", once any list change missed is sent, and
+	// at "ended", once the stream's request is over and before it returns.
 	testHookListen func(stage string)
+	// testHookCancel, nil outside tests, runs in a cancel by notification
+	// once it has found the request and before it cancels it.
+	testHookCancel func()
+	// streamsOwed holds the requests (*inflightRequest) that owe a session
+	// of a type that is not the server's own the close of a stream; see
+	// outsideStream.
+	streamsOwed sync.Map
+	// testHookSendToStream, nil outside tests, runs in sendToStream on one
+	// of the server's own sessions once the streams are read and before
+	// anything is sent.
+	testHookSendToStream func()
 	// testHookBroadcast, nil outside tests, runs in a broadcast, and in
 	// SendNotificationToSpecificClient, at "started", once a list change
 	// counts itself started and before the sessions are read, and at
@@ -661,10 +673,41 @@ func (s *MCPServer) cancelInflight(ctx context.Context, message json.RawMessage)
 	}
 	id, valid := requestIDValue(cancelled.Params.RequestID)
 	if key, ok := inflightKey(ctx, id); valid && ok {
-		if request, loaded := s.inflightCancels.LoadAndDelete(key); loaded {
-			request.(*inflightRequest).fire()
+		filed, loaded := s.inflightCancels.Load(key)
+		if !loaded {
+			return
+		}
+		if s.testHookCancel != nil {
+			s.testHookCancel()
+		}
+		// The request is cancelled, which closes what it opened, before its
+		// id is free: a request that took the id any earlier could open a
+		// stream on it that the cancelled one then replaces or closes. One
+		// that comes meanwhile is refused as in flight. The id is freed only
+		// if it is still this request's, and is left to the close the
+		// request owes while it owes one: this cancel did not wait for it.
+		// That is read after the cancel, not before: a request is noted as
+		// owing only while it is not cancelled, so none is missed.
+		request := filed.(*inflightRequest)
+		request.fire()
+		if _, owed := s.streamsOwed.Load(request); !owed {
+			s.inflightCancels.CompareAndDelete(key, request)
 		}
 	}
+}
+
+// unfile frees the id request is filed under, if it still is. The entry is
+// looked for by itself, not by the key its session would name now: no
+// session is asked, and the id filed is the id freed. It is for the close
+// of a cancelled request's stream, not for a request's return.
+func (s *MCPServer) unfile(request *inflightRequest) {
+	s.inflightCancels.Range(func(key, filed any) bool {
+		if filed != request {
+			return true
+		}
+		s.inflightCancels.CompareAndDelete(key, request)
+		return false
+	})
 }
 
 func (s *MCPServer) handleNotification(ctx context.Context, notification mcp.JSONRPCNotification) {

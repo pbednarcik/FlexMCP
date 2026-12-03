@@ -18,28 +18,87 @@ type inflightID struct {
 }
 
 // inflightRequest is a request in flight, filed under its inflightID. Its
-// cancel may be wrapped while it runs (closeStreamOnCancel), so the entry is
+// cancel may be added to while it runs (openUnlessFired), so the entry is
 // what is filed, not the func: the request's deferred removal takes out its
 // own entry and no other, which leaves a request that reused the id after a
 // cancel filed (CompareAndDelete).
 type inflightRequest struct {
 	mu     sync.Mutex
-	cancel context.CancelFunc
+	cancel context.CancelFunc // nil once the cancel by notification ran
 }
 
-// fire cancels the request.
+// fire cancels the request. Whatever the request does unlessFired has been
+// done whole by then, or is never done.
 func (r *inflightRequest) fire() {
 	r.mu.Lock()
 	cancel := r.cancel
+	r.cancel = nil
 	r.mu.Unlock()
-	cancel()
+	if cancel != nil {
+		cancel()
+	}
 }
 
-// wrapCancel makes wrap(cancel) the request's cancel.
-func (r *inflightRequest) wrapCancel(wrap func(context.CancelFunc) context.CancelFunc) {
+// fired reports whether the cancel by notification ran.
+func (r *inflightRequest) fired() bool {
 	r.mu.Lock()
-	r.cancel = wrap(r.cancel)
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	return r.cancel == nil
+}
+
+// testHookUnlessFired, nil outside tests, runs in unlessFired between the
+// check and act.
+var testHookUnlessFired func()
+
+// unlessFired runs act and reports true, unless the request was cancelled
+// by notification: act then does not run. A cancel waits for act, which
+// must not block, nor call into a session of a type that is not the
+// server's own: such code may wait on the cancel, or hand it to the server
+// from where it stands, and either would wait here for good.
+func (r *inflightRequest) unlessFired(act func()) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.cancel == nil {
+		return false
+	}
+	if testHookUnlessFired != nil {
+		testHookUnlessFired()
+	}
+	act()
+	return true
+}
+
+// openUnlessFired runs open and makes the cancel run closeIt first, as one
+// step a cancel either precedes, and then nothing is opened, or follows, and
+// then closes what was opened before anything else is served.
+func (r *inflightRequest) openUnlessFired(open, closeIt func()) bool {
+	return r.unlessFired(func() {
+		open()
+		r.closeFirst(closeIt)
+	})
+}
+
+// closeFirst makes the cancel run closeIt before it ends the request's
+// context, which it ends also when closeIt panics or ends its goroutine:
+// closeIt may be a session's code. The caller holds the request, not yet
+// cancelled.
+func (r *inflightRequest) closeFirst(closeIt func()) {
+	cancel := r.cancel
+	r.cancel = func() {
+		defer cancel()
+		closeIt()
+	}
+}
+
+// inflightRequestKey is the context key of the request's own entry.
+type inflightRequestKey struct{}
+
+// requestInFlight returns the entry the request ctx serves is filed as, or
+// nil for a request that is not filed: its own, never that of a request
+// which took its id since.
+func requestInFlight(ctx context.Context) *inflightRequest {
+	request, _ := ctx.Value(inflightRequestKey{}).(*inflightRequest)
+	return request
 }
 
 // inflightKey returns the key a request is filed under, scoped to its

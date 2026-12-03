@@ -99,6 +99,7 @@ type subscriptionStreams struct {
 	mu      sync.RWMutex
 	modern  bool
 	streams map[any]listenStream
+	opened  uint64 // streams opened so far; a stream's number tells it from a later one on its id
 	// open holds the streams as a broadcast reads them. It is built again
 	// whenever a stream opens or closes and never changed once built, so a
 	// broadcast reads it without a copy.
@@ -108,6 +109,7 @@ type subscriptionStreams struct {
 // listenStream is one stream subscriptionStreams holds.
 type listenStream struct {
 	id     any
+	number uint64 // see subscriptionStreams.opened
 	filter mcp.SubscriptionFilter
 	// tag is the _meta of a notification on the stream that carries none of
 	// its own, on a session that encodes its notifications before any other
@@ -117,27 +119,43 @@ type listenStream struct {
 }
 
 func (s *subscriptionStreams) OpenSubscriptionStream(id any, filter mcp.SubscriptionFilter) {
+	s.openStream(id, filter)
+}
+
+// openStream records a stream and returns its number, which closeStream
+// takes; 0 when none was recorded.
+func (s *subscriptionStreams) openStream(id any, filter mcp.SubscriptionFilter) (number uint64) {
 	// A JSON-RPC id is a number or a string; a malformed one that is not
 	// comparable cannot key the map and opens no stream.
 	if id == nil || !reflect.TypeOf(id).Comparable() {
-		return
+		return 0
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.streams == nil {
 		s.streams = make(map[any]listenStream)
 	}
-	s.streams[id] = listenStream{id: id, filter: filter, tag: map[string]any{mcp.MetaKeySubscriptionID: id}}
+	s.opened++
+	s.streams[id] = listenStream{id: id, number: s.opened, filter: filter, tag: map[string]any{mcp.MetaKeySubscriptionID: id}}
 	s.open = slices.Collect(maps.Values(s.streams))
+	return s.opened
 }
 
 func (s *subscriptionStreams) CloseSubscriptionStream(id any) {
+	s.closeStream(id, 0)
+}
+
+// closeStream forgets the stream on id when it is the one openStream
+// numbered so, and leaves a later stream on the id alone; number 0 forgets
+// whichever stream is on id.
+func (s *subscriptionStreams) closeStream(id any, number uint64) {
 	if id == nil || !reflect.TypeOf(id).Comparable() {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.streams[id]; !ok {
+	stream, ok := s.streams[id]
+	if !ok || number != 0 && stream.number != number {
 		return
 	}
 	delete(s.streams, id)
@@ -266,6 +284,12 @@ func (s *MCPServer) handleSubscriptionsListen(
 	// (Patterns.md row 15), and a broadcast reaches the subscription only
 	// once it is recorded. A list change a broadcast missed the subscription
 	// with meanwhile is sent once it is recorded; see listChangeCounts.
+	//
+	// A request cancelled already is neither acknowledged nor recorded:
+	// nothing more is sent for it (Transports.md row 6). The cancel by
+	// notification either precedes the acknowledgement, which is then not
+	// sent, or follows it.
+	inflight := requestInFlight(ctx)
 	finished := s.listChanges.finishedNow()
 	ack := mcp.JSONRPCNotification{
 		JSONRPC: mcp.JSONRPC_VERSION,
@@ -275,7 +299,17 @@ func (s *MCPServer) handleSubscriptionsListen(
 			AdditionalFields: map[string]any{"notifications": allowed},
 		},
 	}
-	if err := s.sendNotificationToSpecificClient(session, ack); err != nil {
+	var err error
+	var sent bool
+	if _, _, own := ownStreams(session); own || inflight == nil {
+		sent = unlessCancelled(ctx, inflight, func() { err = s.sendNotificationToSpecificClient(session, ack) })
+	} else {
+		sent, err = s.sendOutsideUnlessFired(ctx, inflight, session, ack)
+	}
+	if !sent {
+		return listenResult(id), nil
+	}
+	if err != nil {
 		return nil, &requestError{
 			id:   id,
 			code: mcp.INTERNAL_ERROR,
@@ -295,11 +329,64 @@ func (s *MCPServer) handleSubscriptionsListen(
 		defer filtered.SetSubscriptionFilter(mcp.SubscriptionFilter{})
 	}
 	if streams, ok := session.(SessionWithSubscriptionStreams); ok {
-		streams.OpenSubscriptionStream(id, allowed)
-		defer streams.CloseSubscriptionStream(id)
-		s.closeStreamOnCancel(ctx, id, streams)
+		// The stream is recorded unless the request was cancelled meanwhile,
+		// and closed by the cancel or by the request's return, whichever is
+		// first: a request that took the id after the cancel has a stream of
+		// its own by then, which this one must neither replace nor close.
+		stream := streamOf(streams, id, allowed)
+		switch {
+		case stream.own != nil:
+			// The later close of the two finds the stream gone: it is by
+			// the stream's number.
+			if !openStreamUnlessCancelled(ctx, inflight, stream.open, stream.close) {
+				return listenResult(id), nil
+			}
+			defer stream.close()
+		case inflight == nil:
+			// Nothing cancels the request but its context.
+			if ctx.Err() != nil {
+				return listenResult(id), nil
+			}
+			stream.open()
+			defer stream.close()
+		default:
+			outside := &outsideStream{owed: &s.streamsOwed, request: inflight, stream: stream, closed: make(chan struct{})}
+			outside.free = func() { s.unfile(inflight) }
+			if ctx.Err() != nil || !outside.begin() {
+				return listenResult(id), nil
+			}
+			defer outside.close(true)
+			stream.open()
+			if !outside.recorded() {
+				return listenResult(id), nil
+			}
+		}
+		if s.testHookListen != nil {
+			s.testHookListen("recorded")
+		}
+		// A list change missed is sent on the stream this request recorded
+		// and no other, and not once the request is cancelled: the stream on
+		// its id is then another request's, or soon is. On one of the
+		// server's own sessions the cancel precedes the send or waits for
+		// it. A session of another type is asked for its streams and its
+		// channel while the request is not held, and each copy is queued
+		// unless the request is cancelled; see resendOutsideUnlessFired. A
+		// broadcast that read a session's streams before a cancel may still
+		// deliver after it, on either kind of session: nothing here is
+		// between a broadcast and its delivery.
+		switch {
+		case stream.own != nil:
+			unlessCancelled(ctx, inflight, func() { s.resendListChanges(session, id, stream.number, allowed, finished) })
+		case inflight == nil:
+			if ctx.Err() == nil {
+				s.resendListChanges(session, id, 0, allowed, finished)
+			}
+		default:
+			s.resendOutsideUnlessFired(ctx, inflight, streams, id, allowed, finished)
+		}
+	} else {
+		s.resendListChanges(session, id, 0, allowed, finished)
 	}
-	s.resendListChanges(session, id, allowed, finished)
 	if s.testHookListen != nil {
 		s.testHookListen("established")
 	}
@@ -309,11 +396,217 @@ func (s *MCPServer) handleSubscriptionsListen(
 	if !allowed.IsEmpty() {
 		<-ctx.Done()
 	}
+	if s.testHookListen != nil {
+		s.testHookListen("ended")
+	}
 
+	return listenResult(id), nil
+}
+
+// listenResult is the result of a subscriptions/listen request that is over.
+func listenResult(id any) *mcp.SubscriptionsListenResult {
 	result := &mcp.SubscriptionsListenResult{}
 	meta := result.EnsureResultMeta()
 	meta.SetSubscriptionID(id)
-	return result, nil
+	return result
+}
+
+// unlessCancelled runs act and reports true unless the request's context
+// has ended: act then does not run. For a request filed for cancellation,
+// inflight its entry, a cancel by notification either precedes act or waits
+// for it.
+func unlessCancelled(ctx context.Context, inflight *inflightRequest, act func()) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if inflight == nil {
+		act()
+		return true
+	}
+	return inflight.unlessFired(act)
+}
+
+// sendOutsideUnlessFired is sendNotificationToSpecificClient unless the
+// request is cancelled, for a filed request on a session of a type that is
+// not the server's own. The session's methods are called while the request
+// is not held; only the queueing, which cannot block, is done unless fired.
+func (s *MCPServer) sendOutsideUnlessFired(ctx context.Context, inflight *inflightRequest, session ClientSession, notification mcp.JSONRPCNotification) (sent bool, err error) {
+	if ctx.Err() != nil {
+		return false, nil
+	}
+	if upgraded, ok := session.(SessionWithStreamableHTTPConfig); ok {
+		upgraded.UpgradeToSSEWhenReceiveNotification()
+	}
+	channel := session.NotificationChannel()
+	blocked := false
+	if !inflight.unlessFired(func() {
+		select {
+		case channel <- notification:
+		default:
+			blocked = true
+		}
+	}) {
+		return false, nil
+	}
+	if blocked {
+		s.reportBlocked(context.Background(), session.SessionID(), notification.Method)
+		return true, ErrNotificationChannelBlocked
+	}
+	return true, nil
+}
+
+// resendOutsideUnlessFired is resendListChanges for the stream id of a filed
+// request on a session of a type that is not the server's own. The session
+// is asked for its streams, and by sendOutsideUnlessFired for its channel,
+// while the request is not held; each copy is queued unless the request is
+// cancelled. So nothing of this request is sent once a later one may have a
+// stream on the id: streams read before the cancel hold none of a later
+// request, whose id was not free yet, and what is read after it is not sent.
+// A stream is sent what its own filter admits and no more.
+func (s *MCPServer) resendOutsideUnlessFired(ctx context.Context, inflight *inflightRequest, session SessionWithSubscriptionStreams, id any, filter mcp.SubscriptionFilter, finished [len(listChangeMethods)]uint64) {
+	for i, method := range listChangeMethods {
+		if !filterAllows(filter, method) || s.listChanges[i].started.Load() <= finished[i] {
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		notification := mcp.JSONRPCNotification{JSONRPC: mcp.JSONRPC_VERSION, Method: method}
+		open, modern := session.SubscriptionStreams()
+		if !modern {
+			// Sent as a broadcast reaches the session: it tells no streams apart.
+			if inflight.unlessFired(func() {}) {
+				s.broadcastToSession(session, notification)
+			}
+			continue
+		}
+		for _, stream := range open {
+			if stream.ID != id || !filterAllows(stream.Filter, method) {
+				continue
+			}
+			if sent, _ := s.sendOutsideUnlessFired(ctx, inflight, session, tagSubscription(notification, stream.ID)); !sent {
+				return
+			}
+		}
+	}
+}
+
+// openStreamUnlessCancelled is unlessCancelled for recording a stream on one
+// of the server's own sessions: a cancel by notification that follows closes
+// the stream before the notification is answered. The request's return would
+// close it too late: a broadcast between the cancel and the request's
+// goroutine waking would still go out tagged with the stream's id.
+func openStreamUnlessCancelled(ctx context.Context, inflight *inflightRequest, open, closeStream func()) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if inflight == nil {
+		open()
+		return true
+	}
+	return inflight.openUnlessFired(open, closeStream)
+}
+
+// outsideStream is the stream of a filed listen request on a session of a
+// type that is not the server's own. Such a session's code may block, or
+// hand the server the request's own cancel from inside any of its methods,
+// so none of it runs while the request is held, nor under any lock a cancel
+// takes: the stream is opened and closed with nothing held.
+//
+// The request is noted in owed instead, from before its stream is opened
+// until the stream is closed. A cancel that finds it there did not wait for
+// the close and leaves the request's id taken (see cancelInflight), so that
+// no later request on the id has a stream for that close, which is by id,
+// to take. The id of a cancelled request is freed here, right after the
+// close and no later; one that was not cancelled keeps its id to its
+// return, as any request does.
+type outsideStream struct {
+	owed    *sync.Map
+	request *inflightRequest
+	stream  *requestStream
+	free    func() // gives up the request's id, if it is still the request's; see unfile
+
+	mu      sync.Mutex    // never held across the session's code
+	closing bool          // a close has begun
+	closed  chan struct{} // closed once the stream is
+}
+
+// begin notes the request as owing a close and reports true, unless it is
+// cancelled. The note and the check are one step; no test tells that from
+// a note written before the check, which would outlive a request cancelled
+// just then.
+func (o *outsideStream) begin() bool {
+	return o.request.unlessFired(func() { o.owed.Store(o.request, struct{}{}) })
+}
+
+// recorded makes a cancel that follows close the stream first, and reports
+// true, unless the request was cancelled while the stream was opened: the
+// request then closes it itself, as it returns.
+func (o *outsideStream) recorded() bool {
+	return o.request.unlessFired(func() { o.request.closeFirst(func() { o.close(false) }) })
+}
+
+// close closes the stream, once. A caller that finds a close begun returns
+// at once, or with wait once that close is done: the request's return
+// waits, since its id is free after it; a cancel does not, since it may be
+// the session's own code, inside that very close, that sent it.
+func (o *outsideStream) close(wait bool) {
+	o.mu.Lock()
+	if o.closing {
+		o.mu.Unlock()
+		if wait {
+			<-o.closed
+		}
+		return
+	}
+	o.closing = true
+	o.mu.Unlock()
+	defer close(o.closed)
+	defer func() {
+		// Once the stream is closed, not before, and also when the
+		// session's close panics.
+		o.owed.Delete(o.request)
+		if o.request.fired() {
+			o.free()
+		}
+	}()
+	o.stream.close()
+}
+
+// requestStream is the stream of one listen request on its session. On one
+// of the server's own sessions it is told from a later stream on its id by
+// its number, and forgotten only while it is still the one recorded; a
+// session of another type is asked by id, as its interface has it.
+type requestStream struct {
+	streams SessionWithSubscriptionStreams
+	own     *subscriptionStreams // nil on a session of another type
+	id      any
+	filter  mcp.SubscriptionFilter
+	number  uint64 // of the stream recorded on an own session, 0 for none
+}
+
+// streamOf returns the stream of the listen request id on streams, not yet
+// recorded.
+func streamOf(streams SessionWithSubscriptionStreams, id any, filter mcp.SubscriptionFilter) *requestStream {
+	own, _, _ := ownStreams(streams)
+	return &requestStream{streams: streams, own: own, id: id, filter: filter}
+}
+
+func (r *requestStream) open() {
+	if r.own == nil {
+		r.streams.OpenSubscriptionStream(r.id, r.filter)
+		return
+	}
+	r.number = r.own.openStream(r.id, r.filter)
+}
+
+func (r *requestStream) close() {
+	switch {
+	case r.own == nil:
+		r.streams.CloseSubscriptionStream(r.id)
+	case r.number != 0:
+		r.own.closeStream(r.id, r.number)
+	}
 }
 
 // listChangeMethods are the notifications a subscriptions/listen stream
@@ -372,24 +665,30 @@ func (c *listChangeCounts) finishedNow() (finished [len(listChangeMethods)]uint6
 // and now recorded, a list change of each type filter admits that a
 // broadcast started since finished was read may have missed it with. Only
 // that stream is sent it: a stream recorded before the broadcast read the
-// sessions received it, and one recorded after sends its own.
-func (s *MCPServer) resendListChanges(session ClientSession, id any, filter mcp.SubscriptionFilter, finished [len(listChangeMethods)]uint64) {
+// sessions received it, and one recorded after sends its own. number is as
+// sendToStream takes it.
+func (s *MCPServer) resendListChanges(session ClientSession, id any, number uint64, filter mcp.SubscriptionFilter, finished [len(listChangeMethods)]uint64) {
 	for i, method := range listChangeMethods {
 		if filterAllows(filter, method) && s.listChanges[i].started.Load() > finished[i] {
-			s.sendToStream(session, id, mcp.JSONRPCNotification{JSONRPC: mcp.JSONRPC_VERSION, Method: method})
+			s.sendToStream(session, id, number, mcp.JSONRPCNotification{JSONRPC: mcp.JSONRPC_VERSION, Method: method})
 		}
 	}
 }
 
 // sendToStream queues notification, as a broadcast does, on the stream id of
 // session alone, tagged with its id, and nothing when the stream is no
-// longer open. A session that holds no streams of protocol version
-// 2026-07-28 is sent it as a broadcast reaches it.
-func (s *MCPServer) sendToStream(session ClientSession, id any, notification mcp.JSONRPCNotification) {
+// longer open. On one of the server's own sessions number, when not 0, names
+// the stream as it was recorded: a later stream on the id is not sent it. A
+// session that holds no streams of protocol version 2026-07-28 is sent it as
+// a broadcast reaches it.
+func (s *MCPServer) sendToStream(session ClientSession, id any, number uint64, notification mcp.JSONRPCNotification) {
 	if streams, shared, ok := ownStreams(session); ok {
 		if open, modern := streams.streamsToBroadcast(); modern {
+			if s.testHookSendToStream != nil {
+				s.testHookSendToStream()
+			}
 			for _, stream := range open {
-				if stream.id == id {
+				if stream.id == id && (number == 0 || stream.number == number) {
 					s.deliverBroadcast(session, stream.tagged(notification, shared))
 				}
 			}
@@ -398,7 +697,7 @@ func (s *MCPServer) sendToStream(session ClientSession, id any, notification mcp
 	} else if streams, ok := session.(SessionWithSubscriptionStreams); ok {
 		if open, modern := streams.SubscriptionStreams(); modern {
 			for _, stream := range open {
-				if stream.ID == id {
+				if stream.ID == id && filterAllows(stream.Filter, notification.Method) {
 					s.deliverBroadcast(session, tagSubscription(notification, stream.ID))
 				}
 			}
@@ -406,30 +705,6 @@ func (s *MCPServer) sendToStream(session ClientSession, id any, notification mcp
 		}
 	}
 	s.broadcastToSession(session, notification)
-}
-
-// closeStreamOnCancel arranges for a cancel by notification to close the
-// stream before the notification is answered, by wrapping the request's
-// in-flight cancel. Nothing more is sent for a cancelled request
-// (Transports.md row 6); left to the listen goroutine's deferred close, a
-// broadcast could still go out tagged with the stream's id between the
-// cancel and the goroutine waking, as a Windows CI run showed. The deferred
-// close covers every other way the stream ends.
-func (s *MCPServer) closeStreamOnCancel(ctx context.Context, id any, streams SessionWithSubscriptionStreams) {
-	key, ok := inflightKey(ctx, id)
-	if !ok {
-		return
-	}
-	stored, ok := s.inflightCancels.Load(key)
-	if !ok {
-		return
-	}
-	stored.(*inflightRequest).wrapCancel(func(cancel context.CancelFunc) context.CancelFunc {
-		return func() {
-			streams.CloseSubscriptionStream(id)
-			cancel()
-		}
-	})
 }
 
 // registerListenSession makes a session serving a subscriptions/listen stream
