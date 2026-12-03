@@ -24,6 +24,10 @@ func (s *MCPServer) handleMessageRead(
 	message json.RawMessage,
 	envelope *requestEnvelope,
 ) (resp mcp.JSONRPCMessage) {
+	// A request its transport filed for cancellation arrives in the context
+	// it was filed with.
+	filed, _ := ctx.(*filedRequest)
+
 	// Add server to context
 	layers := new(messageContext)
 	layers.server = serverContext{Context: ctx, srv: s}
@@ -134,9 +138,12 @@ func (s *MCPServer) handleMessageRead(
 	// with no session scope to file it under, a modern HTTP request, keeps
 	// the context it came with: closing its stream is its cancel, and its
 	// handler's context ends when the HTTP request's does, not when the
-	// handler returns.
+	// handler returns. A request its transport filed already is not filed
+	// again, nor is its key built again: the transport releases it.
 	var inflight *inflightRequest
-	if key, ok := inflightKey(ctx, baseMessage.ID); ok {
+	if filed != nil {
+		inflight = &filed.inflightRequest
+	} else if key, ok := inflightKey(ctx, baseMessage.ID); ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(ctx)
 		defer cancel()

@@ -46,6 +46,17 @@ func (r *inflightRequest) fired() bool {
 	return r.cancel == nil
 }
 
+// end ends the request's context, which a cancel by notification has done
+// already if one ran.
+func (r *inflightRequest) end() {
+	r.mu.Lock()
+	cancel := r.cancel
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 // testHookUnlessFired, nil outside tests, runs in unlessFired between the
 // check and act.
 var testHookUnlessFired func()
@@ -99,6 +110,47 @@ type inflightRequestKey struct{}
 func requestInFlight(ctx context.Context) *inflightRequest {
 	request, _ := ctx.Value(inflightRequestKey{}).(*inflightRequest)
 	return request
+}
+
+// filedRequest is a request its transport filed before handing it to the
+// core, and the context the core serves it in: one whose reader goes on to the
+// next message before the request's handler runs files it there, so that a
+// cancel which follows the request at once finds it. The core files no
+// request that arrives in one, which it tells by the context's type alone: a
+// handler's own call into the core, in a context made from this one, is
+// filed by the core as any other.
+type filedRequest struct {
+	context.Context
+	inflightRequest
+	key inflightID
+}
+
+// fileRequest files the request on id under ctx's session. It returns nil
+// when there is no session scope to file under or the key is taken: the
+// request is then served in ctx, and the core files or refuses it itself.
+func (s *MCPServer) fileRequest(ctx context.Context, id any) *filedRequest {
+	key, ok := inflightKey(ctx, id)
+	if !ok {
+		return nil
+	}
+	filed := &filedRequest{key: key}
+	filed.Context, filed.cancel = context.WithCancel(ctx)
+	if _, taken := s.inflightCancels.LoadOrStore(key, &filed.inflightRequest); taken {
+		filed.end()
+		return nil
+	}
+	return filed
+}
+
+// releaseRequest ends a filed request's context and removes its entry, and
+// no other: a request that took the id after a cancel stays filed. A nil
+// filed is one that was never filed.
+func (s *MCPServer) releaseRequest(filed *filedRequest) {
+	if filed == nil {
+		return
+	}
+	filed.end()
+	s.inflightCancels.CompareAndDelete(filed.key, &filed.inflightRequest)
 }
 
 // inflightKey returns the key a request is filed under, scoped to its

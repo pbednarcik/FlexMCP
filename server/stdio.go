@@ -192,6 +192,7 @@ type toolCallWork struct {
 	ctx     context.Context
 	id      any // JSON-RPC id, so a recovered panic stays correlatable
 	token   uint64
+	filed   *filedRequest // the call as the read loop filed it, released by whoever ends it; or nil
 	message json.RawMessage
 	read    *requestEnvelope // the message read for the core, or nil
 }
@@ -521,12 +522,16 @@ func (s *StdioServer) toolCallWorker(ctx context.Context) {
 			// cancellation stop through its context like any other; it does
 			// not make the handler's entry atomic with either.
 			if ctx.Err() != nil || s.cancelled.isCancelled(work.token) {
+				s.server.releaseRequest(work.filed)
 				s.cancelled.finish(work.id, work.token)
 				continue
 			}
 			// Process the tool call with panic recovery so a single
 			// panicking handler does not kill the worker permanently.
 			response := func() (resp mcp.JSONRPCMessage) {
+				// Deferred, so that a handler which ends its goroutine releases
+				// the call too; and before the answer, by which the id is free.
+				defer s.server.releaseRequest(work.filed)
 				defer func() {
 					if r := recover(); r != nil {
 						s.errLogger.Printf("panic recovered in stdio tool call worker: %v", r)
@@ -638,6 +643,11 @@ func (s *StdioServer) Listen(
 	cancelRequests()
 	close(s.toolCallQueue)
 	s.workerWg.Wait()
+	// A worker that saw the shutdown first left its queue as it was: the
+	// calls still in it are started by nobody.
+	for work := range s.toolCallQueue {
+		s.server.releaseRequest(work.filed)
+	}
 	s.requestWg.Wait()
 	close(s.responses)
 	select {
@@ -693,18 +703,36 @@ func (s *StdioServer) processMessage(ctx context.Context, line []byte) error {
 			return nil
 		}
 	}
+	// The request is filed for cancellation here too, before the next line
+	// is read, and served in the context it was filed with: a cancel that
+	// follows it at once finds it, queued or not yet started, and a request
+	// that reuses the id after the cancel finds the id free. Whoever ends
+	// the request releases it. An id that is free here and taken in the
+	// core is held by a request filed beside this loop, one a handler made
+	// of the core on that id from inside its own or one of another user of
+	// the session's id: it is left to the core, which refuses the request
+	// as in flight, or files it if the id is free by then.
+	requestCtx := ctx
+	var filed *filedRequest
+	if parsed && id != nil {
+		if filed = s.server.fileRequest(ctx, id); filed != nil {
+			requestCtx = filed
+		}
+	}
 	if parsed && baseMessage.Method == string(mcp.MethodToolsCall) {
 		// Queue tool calls for processing by workers
 		select {
 		case s.toolCallQueue <- &toolCallWork{
-			ctx:     ctx,
+			ctx:     requestCtx,
 			id:      id,
 			token:   token,
+			filed:   filed,
 			message: rawMessage,
 			read:    read,
 		}:
 			return nil
 		case <-ctx.Done():
+			s.server.releaseRequest(filed)
 			return ctx.Err()
 		default:
 			// The queue is full: the call is refused at once rather than run
@@ -713,6 +741,7 @@ func (s *StdioServer) processMessage(ctx context.Context, line []byte) error {
 			// The pool and the queue bound the tool calls in flight. A call
 			// without an id is a notification, dropped without a reply.
 			s.errLogger.Printf("Tool call queue full, refusing the call")
+			s.server.releaseRequest(filed)
 			if id != nil {
 				s.answer(id, token, createErrorResponse(id, mcp.INTERNAL_ERROR,
 					"server busy: the tool call queue is full, retry later"))
@@ -726,7 +755,7 @@ func (s *StdioServer) processMessage(ctx context.Context, line []byte) error {
 	// responses.
 	if parsed && id != nil {
 		s.requestWg.Go(func() {
-			s.handleRequest(ctx, id, token, rawMessage, read)
+			s.handleRequest(requestCtx, filed, id, token, rawMessage, read)
 		})
 		return nil
 	}
@@ -840,11 +869,17 @@ func (s *StdioServer) handleMessage(ctx context.Context, id any, rawMessage json
 	return s.server.handleMessageRead(ctx, rawMessage, read)
 }
 
-// handleRequest serves one JSON-RPC request and queues its response. id is
-// the request's JSON-RPC id, so a recovered panic stays correlatable by the
-// client.
-func (s *StdioServer) handleRequest(ctx context.Context, id any, token uint64, rawMessage json.RawMessage, read *requestEnvelope) {
-	s.answer(id, token, s.handleMessage(ctx, id, rawMessage, read))
+// handleRequest serves one JSON-RPC request, releases it as the read loop
+// filed it, and queues its response. id is the request's JSON-RPC id, so a
+// recovered panic stays correlatable by the client. The release is deferred,
+// so that a handler which ends its goroutine releases the request too, and
+// comes before the answer, by which the id is free.
+func (s *StdioServer) handleRequest(ctx context.Context, filed *filedRequest, id any, token uint64, rawMessage json.RawMessage, read *requestEnvelope) {
+	response := func() mcp.JSONRPCMessage {
+		defer s.server.releaseRequest(filed)
+		return s.handleMessage(ctx, id, rawMessage, read)
+	}()
+	s.answer(id, token, response)
 }
 
 // writeResponse marshals and writes a JSON-RPC response message followed by a newline.
