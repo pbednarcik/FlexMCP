@@ -17,6 +17,14 @@ func (s *MCPServer) HandleMessage(
 	return s.handleMessageRead(ctx, message, readByTransport(ctx, message))
 }
 
+// isJSONRPCVersion reports whether a message's jsonrpc member names the
+// version served. A message of any other is refused before anything acts on
+// it, a cancellation too: a transport that notes cancellations itself asks
+// here first, so that it notes none the core refuses.
+func isJSONRPCVersion(version string) bool {
+	return version == mcp.JSONRPC_VERSION
+}
+
 // handleMessageRead handles message; envelope is the transport's read of it,
 // or nil when there is none.
 func (s *MCPServer) handleMessageRead(
@@ -93,7 +101,7 @@ func (s *MCPServer) handleMessageRead(
 	}
 
 	// Check for valid JSONRPC version
-	if baseMessage.JSONRPC != mcp.JSONRPC_VERSION {
+	if !isJSONRPCVersion(baseMessage.JSONRPC) {
 		return createErrorResponse(
 			baseMessage.ID,
 			mcp.INVALID_REQUEST,

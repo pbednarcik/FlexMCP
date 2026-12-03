@@ -761,13 +761,14 @@ func (s *StdioServer) processMessage(ctx context.Context, line []byte) error {
 	}
 
 	// A cancellation is noted before the core acts on it, so the cancelled
-	// request's response is dropped whenever its handler returns. One whose
-	// member names only fold onto the defined ones is not: the core refuses
-	// it, and the request goes on.
-	if parsed && baseMessage.Method == string(mcp.MethodNotificationCancelled) &&
-		checkMemberNames(rawMessage, mcp.MethodNotificationCancelled).err() == nil {
-		cancelled, _ := requestIDValue(baseMessage.Params.RequestID)
-		s.cancelled.cancel(cancelled)
+	// request's response is dropped whenever its handler returns. One the
+	// core refuses is not, whether for member names that only fold onto the
+	// defined ones or for its JSON-RPC version: the request goes on, and is
+	// answered.
+	if parsed {
+		if cancelled, noted := stdioCancelNoted(rawMessage, baseMessage, read); noted {
+			s.cancelled.cancel(cancelled)
+		}
 	}
 
 	// Notifications carry no response and must not queue behind a request.
@@ -791,6 +792,36 @@ type stdioMembers struct {
 	Params struct {
 		RequestID json.RawMessage `json:"requestId"`
 	} `json:"params"`
+}
+
+// stdioCancelNoted reports whether message, a notification the read loop
+// could read, is a cancellation the core acts on, and the id of the request
+// it names: the read loop notes that one, and no other.
+func stdioCancelNoted(message json.RawMessage, members stdioMembers, read *requestEnvelope) (id any, noted bool) {
+	if members.Method != string(mcp.MethodNotificationCancelled) ||
+		!isJSONRPCVersion(stdioVersion(message, read)) ||
+		checkMemberNames(message, mcp.MethodNotificationCancelled).err() != nil {
+		return nil, false
+	}
+	id, _ = requestIDValue(members.Params.RequestID)
+	return id, true
+}
+
+// stdioVersion is the jsonrpc member of a message as the core will read it:
+// from the read it takes over, or, for a message that does not read whole,
+// decoded on its own as the core decodes it then. One that is no string is
+// no version: the core refuses the message.
+func stdioVersion(message json.RawMessage, read *requestEnvelope) string {
+	if read != nil {
+		return read.JSONRPC
+	}
+	var member struct {
+		JSONRPC string `json:"jsonrpc"`
+	}
+	if json.Unmarshal(message, &member) != nil {
+		return ""
+	}
+	return member.JSONRPC
 }
 
 // readStdioMessage reads a message once, for the read loop and the core; ok

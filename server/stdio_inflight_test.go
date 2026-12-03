@@ -499,3 +499,180 @@ func TestStdioFiling_ARequestMadeFromInsideAHandlerIsFiledByTheCore(t *testing.T
 	require.Equal(t, "7", string(queuedResponse(t, s).ID))
 	require.Zero(t, filedCount(mcpServer), "an entry was left behind")
 }
+
+// A cancellation the core refuses, for its JSON-RPC version, cancels nothing
+// on stdio either: the request it names runs on and is answered, and its id
+// stays taken until then. The two must agree: an answer dropped for a
+// request the core did not cancel is lost, and an id free on stdio while
+// the core holds it refuses the next request.
+func TestStdioServer_ACancellationTheCoreRefusesCancelsNothing(t *testing.T) {
+	cancels := map[string]string{
+		"another version": `{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":7}}`,
+		"no version":      `{"method":"notifications/cancelled","params":{"requestId":7}}`,
+		// One the core does not read whole: it reads the members on their own.
+		"another version, read member by member": `{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":7,"_meta":[]}}`,
+		"a version that is no string":            `{"jsonrpc":2,"method":"notifications/cancelled","params":{"requestId":7}}`,
+	}
+	for name, cancel := range cancels {
+		t.Run(name, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			release := make(chan struct{})
+			ended := make(chan error, 1)
+			mcpServer := NewMCPServer("test", "1.0.0", WithPromptCapabilities(true))
+			mcpServer.AddPrompt(mcp.NewPrompt("held"), func(ctx context.Context, _ mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				ended <- ctx.Err()
+				return &mcp.GetPromptResult{Description: "answered", Messages: []mcp.PromptMessage{}}, nil
+			})
+			send, out := stdioWithWorkers(t, mcpServer, 1, nil)
+
+			send(`{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"held"}}`)
+			awaitClosed(t, started, "the request to start")
+			send(cancel)
+			// The read loop has taken the cancel once the request behind it
+			// is answered.
+			send(pingLine(8))
+			awaitID(t, out, "8", "the ping read after the refused cancel")
+
+			// The id is still taken: a second request on it is refused.
+			send(pingLine(7))
+			refusal := awaitID(t, out, "7", "the answer to a second request on the id")
+			require.True(t, isInFlightRefusal(refusal), "a second request on the id of a request nothing cancelled: %s", refusal.raw)
+
+			close(release)
+			require.NoError(t, <-ended, "the request's context was ended by a cancel the core refused")
+			answer := awaitID(t, out, "7", "the answer of the request the refused cancel named")
+			require.Contains(t, string(answer.Result), "answered", "the request's answer: %s", answer.raw)
+		})
+	}
+}
+
+// A cancellation of the served version that does not read whole, so that the
+// core reads its members on their own, is still noted: the request's context
+// ends and its id is free for the next request.
+func TestStdioServer_ACancellationReadMemberByMemberIsNoted(t *testing.T) {
+	started := make(chan struct{}, 1)
+	ended := make(chan error, 1)
+	mcpServer := NewMCPServer("test", "1.0.0", WithPromptCapabilities(true))
+	mcpServer.AddPrompt(mcp.NewPrompt("held"), func(ctx context.Context, _ mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		started <- struct{}{}
+		select {
+		case <-ctx.Done():
+		case <-time.After(10 * time.Second):
+		}
+		ended <- ctx.Err()
+		return &mcp.GetPromptResult{Messages: []mcp.PromptMessage{}}, nil
+	})
+	send, out := stdioWithWorkers(t, mcpServer, 1, nil)
+
+	send(`{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"held"}}`)
+	awaitClosed(t, started, "the request to start")
+	send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7,"_meta":[]}}`)
+	send(pingLine(7))
+
+	reuse := awaitID(t, out, "7", "the answer to the ping reusing the cancelled id")
+	require.JSONEq(t, `{}`, string(reuse.Result), "the ping reusing the id: %s", reuse.raw)
+	require.ErrorIs(t, <-ended, context.Canceled, "the cancelled request's context")
+}
+
+// stdioCancelSeeds are cancellations and near-cancellations of the request
+// on "X" or on 1, on which the read loop and the core must agree.
+var stdioCancelSeeds = []string{
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":"2\u002e0","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":"\u0032.0","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"json\u0072pc":"2.0","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"\u0058"}}`,
+	`{"jsonrpc":"1.0","jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":"2.0","jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":"2.0","jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X"},"jsonrpc":"2.0"}`,
+	`{"jsonrpc":"2.0\u0000","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":" 2.0","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":"2.0 ","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"JSONRPC":"2.0","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"Jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":2.0,"method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":null,"method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"method":"notifications/cancelled","params":{"jsonrpc":"2.0","requestId":"X"}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X","_meta":{"jsonrpc":"1.0"}}}`,
+	"\xef\xbb\xbf" + `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	"  \t" + `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X"}}` + " \r",
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X"}} x`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1.0}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1e0}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"1"}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X","requestId":"Y"}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"RequestId":"X"}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X","RequestId":"Y"}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":[1]}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":null}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled"}`,
+	`{"jsonrpc":"2.0","method":"notifications\/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":"2.0","Method":"notifications/cancelled","params":{"requestId":"X"}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","id":null,"params":{"requestId":"X"}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","id":"Q","params":{"requestId":"X"}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","result":{},"params":{"requestId":"X"}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X","name":5}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X","_meta":5}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X","_meta":[]}}`,
+	`{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":"X","_meta":[]}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X","taskId":5}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X","uri":{}}}`,
+	`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"X"},"params":{"requestId":"Y"}}`,
+	"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"X\xff\"}}",
+	"{\"jsonrpc\":\"2.\xff0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"X\"}}",
+}
+
+// The read loop notes a cancellation exactly when the core acts on it,
+// whatever the line: with a request filed on "X" and one on 1, the loop
+// marks one cancelled if and only if the core ended that one's context.
+func FuzzStdioCancelNotedAsTheCoreActs(f *testing.F) {
+	for _, line := range stdioCancelSeeds {
+		f.Add(line)
+	}
+	mcpServer := NewMCPServer("test", "1.0.0")
+	s := NewStdioServer(mcpServer)
+	s.responses = make(chan stdioResponse, 4)
+	ctx := mcpServer.WithContext(f.Context(), s.session)
+	f.Fuzz(func(t *testing.T, line string) {
+		s.cancelled.reset()
+		ids := []any{"X", int64(1)}
+		var tokens [2]uint64
+		var filed [2]*filedRequest
+		for i, id := range ids {
+			tokens[i], _ = s.cancelled.start(id)
+			filed[i] = mcpServer.fileRequest(ctx, id)
+			require.NotNil(t, filed[i], "the request on %v was not filed", id)
+		}
+		// Whatever the line gets for an answer is taken off the queue.
+		drained := make(chan struct{})
+		go func() {
+			defer close(drained)
+			for range s.responses {
+			}
+		}()
+		require.NoError(t, s.processMessage(ctx, []byte(line)))
+		s.requestWg.Wait()
+		close(s.responses)
+		<-drained
+		s.responses = make(chan stdioResponse, 4)
+
+		// Both requests are released before either is judged: one left
+		// filed by a failed run would fail every run after it.
+		var noted, acted [2]bool
+		for i := range ids {
+			noted[i], acted[i] = s.cancelled.isCancelled(tokens[i]), filed[i].Err() != nil
+			mcpServer.releaseRequest(filed[i])
+		}
+		for i, id := range ids {
+			require.Equal(t, acted[i], noted[i], "the request on %v: the core cancelled it %v, the read loop noted it %v, for %q", id, acted[i], noted[i], line)
+		}
+	})
+}
