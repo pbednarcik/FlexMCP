@@ -154,7 +154,8 @@ type sseStreamEnd struct {
 
 // awaitSSEResponse waits for the response the stream's reader queues on
 // responses, or for ctx to end. A closed responses is a stream that ended
-// without one, end saying why.
+// without one, end saying why; when end says nothing, the reader may have
+// stopped because ctx ended, and that is the answer.
 //
 // A response already queued when ctx ends, by Close or the caller, is the
 // answer: it arrived. A select takes either of two ready cases at random, so
@@ -165,6 +166,9 @@ func awaitSSEResponse(ctx context.Context, responses <-chan *JSONRPCResponse, en
 		if response == nil {
 			if end.failure != nil || end.brokenOff {
 				return nil, end.failure
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
 			return nil, errors.New("unexpected nil response")
 		}

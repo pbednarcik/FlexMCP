@@ -673,7 +673,9 @@ func TestStreamableHTTP_AStreamsAnswersWaitForNoOtherStreams(t *testing.T) {
 		t.Fatal("the other call waited behind the held stream's answers")
 	}
 	cancel()
-	<-held //nolint:errcheck // Canceled, or "unexpected nil response" when awaitSSEResponse's select finds the stream's end ready too
+	if err := <-held; !errors.Is(err, context.Canceled) {
+		t.Fatalf("the cancelled held call returned %v; want context.Canceled", err)
+	}
 }
 
 // A stream's answer sender ends once its stream has ended and its answers

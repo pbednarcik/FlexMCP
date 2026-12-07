@@ -41,3 +41,53 @@ func TestAwaitSSEResponseWithNothingQueued(t *testing.T) {
 	_, err = awaitSSEResponse(t.Context(), closed, &sseStreamEnd{failure: assert.AnError})
 	require.ErrorIs(t, err, assert.AnError)
 }
+
+// A stream whose reader returned because the caller's context ended closes
+// its responses with nothing to say why: the end of the context is the
+// answer, whichever of the two ready cases the select takes.
+func TestAStreamEndedByTheCancelAnswersTheCancel(t *testing.T) {
+	for range 200 {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		ended := make(chan *JSONRPCResponse)
+		close(ended)
+
+		response, err := awaitSSEResponse(ctx, ended, &sseStreamEnd{})
+		require.Nil(t, response)
+		require.ErrorIs(t, err, context.Canceled)
+	}
+}
+
+// endedWithoutDone is a context that has ended but whose Done never fires,
+// so that a select on it takes only the other case.
+type endedWithoutDone struct{ context.Context }
+
+func (endedWithoutDone) Done() <-chan struct{} { return nil }
+func (endedWithoutDone) Err() error            { return context.Canceled }
+
+// A stream that ended for a reason of its own answers that reason, even
+// once the context has ended too: a read failure is the request's error, and
+// a listening stream that broke off answers nothing.
+func TestAStreamsOwnEndAnswersBeforeTheCancel(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		end  sseStreamEnd
+		want error
+	}{
+		{name: "a read failure", end: sseStreamEnd{failure: assert.AnError}, want: assert.AnError},
+		{name: "a listening stream that broke off", end: sseStreamEnd{brokenOff: true}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ended := make(chan *JSONRPCResponse)
+			close(ended)
+
+			response, err := awaitSSEResponse(endedWithoutDone{t.Context()}, ended, &tt.end)
+			require.Nil(t, response)
+			if tt.want == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, tt.want)
+		})
+	}
+}

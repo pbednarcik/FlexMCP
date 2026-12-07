@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -152,7 +153,9 @@ func TestStreamableHTTP_AnAnswerOwedUnderAnEndedSessionIsDropped(t *testing.T) {
 			// its call is ended after that; the others before.
 			if !tt.headersHeld {
 				cancel()
-				<-callDone //nolint:errcheck // Canceled, or "unexpected nil response" when awaitSSEResponse's select finds the stream's end ready too
+				if err := <-callDone; !errors.Is(err, context.Canceled) {
+					t.Fatalf("the cancelled call returned %v; want context.Canceled", err)
+				}
 			}
 			close(release)
 
@@ -176,7 +179,9 @@ func TestStreamableHTTP_AnAnswerOwedUnderAnEndedSessionIsDropped(t *testing.T) {
 			}
 			if tt.headersHeld {
 				cancel()
-				<-callDone //nolint:errcheck // Canceled, or "unexpected nil response" when awaitSSEResponse's select finds the stream's end ready too
+				if err := <-callDone; !errors.Is(err, context.Canceled) {
+					t.Fatalf("the cancelled call returned %v; want context.Canceled", err)
+				}
 			}
 		})
 	}
