@@ -837,7 +837,7 @@ func TestStdio_Close_KillsHungChildOnWindows(t *testing.T) {
 	}()
 
 	select {
-	case <-closeErrCh:
+	case <-closeErrCh: //nolint:errcheck // Close returns the killed child's exit error; the elapsed check below rules out ErrChildShutdownTimeout
 	case <-time.After(deadline):
 		t.Fatalf("Close() did not return within %s", deadline)
 	}

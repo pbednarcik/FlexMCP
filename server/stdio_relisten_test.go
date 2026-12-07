@@ -166,7 +166,10 @@ func TestStdioServer_ASecondListenWhileOneRunsIsRefused(t *testing.T) {
 
 	_ = firstIn.(io.Closer).Close()
 	select {
-	case <-firstDone:
+	case err := <-firstDone:
+		if err != nil {
+			t.Fatalf("the first Listen returned %v at the end of its input; want nil", err)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("the first Listen did not return at the end of its input")
 	}

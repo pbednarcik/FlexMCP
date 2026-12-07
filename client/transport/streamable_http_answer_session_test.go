@@ -152,7 +152,7 @@ func TestStreamableHTTP_AnAnswerOwedUnderAnEndedSessionIsDropped(t *testing.T) {
 			// its call is ended after that; the others before.
 			if !tt.headersHeld {
 				cancel()
-				<-callDone
+				<-callDone //nolint:errcheck // Canceled, or "unexpected nil response" when awaitSSEResponse's select finds the stream's end ready too
 			}
 			close(release)
 
@@ -176,7 +176,7 @@ func TestStreamableHTTP_AnAnswerOwedUnderAnEndedSessionIsDropped(t *testing.T) {
 			}
 			if tt.headersHeld {
 				cancel()
-				<-callDone
+				<-callDone //nolint:errcheck // Canceled, or "unexpected nil response" when awaitSSEResponse's select finds the stream's end ready too
 			}
 		})
 	}

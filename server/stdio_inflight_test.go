@@ -355,7 +355,8 @@ func TestStdioFiling_ToolCallsLeftInTheQueueAreReleasedWhenListenEnds(t *testing
 	cancel()
 	close(release)
 	select {
-	case <-listened:
+	case err := <-listened:
+		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(3 * time.Second):
 		t.Fatal("Listen did not return")
 	}

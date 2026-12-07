@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -82,7 +83,9 @@ func TestStreamableHTTP_CloseWaitsForNoSenderWithNothingQueued(t *testing.T) {
 				took = time.Since(start)
 			}
 			close(unblock)
-			<-call
+			if err := <-call; !errors.Is(err, ErrTransportClosed) {
+				t.Fatalf("the call Close cut returned %v; want ErrTransportClosed", err)
+			}
 			if took > closeAnswersTimeout/2 {
 				t.Fatalf("Close took %v with no answer queued; want it at once", took.Round(time.Millisecond))
 			}
@@ -191,7 +194,9 @@ func TestStreamableHTTP_ALoggerThatClosesFromADropLineReturns(t *testing.T) {
 	waitUntil(t, func() bool { return framesIn(t, "(*StreamableHTTP).answerBesideReader+") == 1 },
 		func() string { return "the reader never waited for room" })
 	closeWithin(t, client, 2*closeAnswersTimeout)
-	<-call
+	if err := <-call; !errors.Is(err, ErrTransportClosed) {
+		t.Fatalf("the call Close cut returned %v; want ErrTransportClosed", err)
+	}
 }
 
 // A reader that checked Close before it began, and queues after, is waited

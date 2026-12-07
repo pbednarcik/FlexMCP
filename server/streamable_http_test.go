@@ -223,7 +223,8 @@ func TestStreamableHTTP_LegacyIsStateless(t *testing.T) {
 
 		closeStream()
 		select {
-		case <-ended:
+		case err := <-ended:
+			require.ErrorIs(t, err, context.Canceled)
 		case <-time.After(2 * time.Second):
 			t.Fatal("the request did not end when its stream closed")
 		}

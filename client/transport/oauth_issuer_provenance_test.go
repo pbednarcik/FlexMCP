@@ -312,7 +312,7 @@ func TestOAuthHandler_ANewerAuthorizationOutlivesALateRefresh(t *testing.T) {
 	}
 	close(store.release)
 
-	<-refreshed
+	require.ErrorIs(t, <-refreshed, ErrOAuthAuthorizationRequired)
 	require.NoError(t, <-authorized)
 	stored, err := store.GetToken(t.Context())
 	require.NoError(t, err)
@@ -519,7 +519,7 @@ func TestOAuthHandler_ARefreshThatReadBeforeANewerAuthorizationIsNotSaved(t *tes
 			require.NoError(t, err)
 			require.NoError(t, handler.ProcessAuthorizationResponse(t.Context(), "code", "state", "verifier"))
 			close(store.release)
-			<-done
+			require.ErrorIs(t, <-done, ErrOAuthAuthorizationRequired)
 
 			stored, err := store.TokenStore.GetToken(t.Context())
 			require.NoError(t, err)

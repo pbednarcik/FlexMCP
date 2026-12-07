@@ -422,7 +422,9 @@ func TestStreamableHTTP_CloseEndsTheAnswerSender(t *testing.T) {
 
 	closeWithin(t, client, readerHeldTimeout)
 	waitForGoroutines(t, "sendReaderAnswers", 0, "the sender outlived Close")
-	<-callDone
+	if err := <-callDone; !errors.Is(err, ErrTransportClosed) {
+		t.Fatalf("the call Close cut returned %v; want ErrTransportClosed", err)
+	}
 }
 
 // Close ends a reader waiting for room in a full queue of answers the server
@@ -448,7 +450,9 @@ func TestStreamableHTTP_CloseEndsAReaderWaitingForRoom(t *testing.T) {
 	closeWithin(t, client, readerHeldTimeout)
 	waitForGoroutines(t, "answerBesideReader", 0, "the reader waiting for room outlived Close")
 	waitForGoroutines(t, "sendReaderAnswers", 0, "the sender outlived Close")
-	<-callDone
+	if err := <-callDone; !errors.Is(err, ErrTransportClosed) {
+		t.Fatalf("the call Close cut returned %v; want ErrTransportClosed", err)
+	}
 	if !slices.ContainsFunc(logs.logged(), func(m string) bool { return strings.Contains(m, droppedAtClose) }) {
 		t.Errorf("no answer was logged as dropped at Close; logged %v", logs.logged())
 	}
@@ -669,7 +673,7 @@ func TestStreamableHTTP_AStreamsAnswersWaitForNoOtherStreams(t *testing.T) {
 		t.Fatal("the other call waited behind the held stream's answers")
 	}
 	cancel()
-	<-held
+	<-held //nolint:errcheck // Canceled, or "unexpected nil response" when awaitSSEResponse's select finds the stream's end ready too
 }
 
 // A stream's answer sender ends once its stream has ended and its answers
@@ -757,7 +761,10 @@ func TestStreamableHTTP_PastClosesWaitTheAnswersQueuedAreDropped(t *testing.T) {
 
 	closeWithin(t, client, readerHeldTimeout)
 	waitForGoroutines(t, "sendReaderAnswers", 0, "the sender outlived Close")
-	<-callDone
+	// Close ends the call, unless the call's deadline came before Close began.
+	if err := <-callDone; !errors.Is(err, ErrTransportClosed) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the call Close cut returned %v; want ErrTransportClosed, or DeadlineExceeded", err)
+	}
 	var failed, dropped int
 	for _, m := range logs.logged() {
 		switch {

@@ -104,7 +104,11 @@ func TestStreamableHTTP_CloseReturnsOnceTheSendersItCutHaveEnded(t *testing.T) {
 	if n := framesIn(t, "(*StreamableHTTP).sendReaderAnswers+"); n != 0 {
 		t.Fatalf("%d answer senders Close cut were still running when it returned", n)
 	}
+	// A call's outcome is settled when Close begins: its result if the reader
+	// had queued it, else an error Close caused, which is ErrTransportClosed.
 	for range streams {
-		<-calls
+		if err := <-calls; err != nil && !errors.Is(err, ErrTransportClosed) {
+			t.Fatalf("a call Close ended returned %v; want its result or ErrTransportClosed", err)
+		}
 	}
 }

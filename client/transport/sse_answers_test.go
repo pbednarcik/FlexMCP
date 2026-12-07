@@ -185,8 +185,8 @@ func TestSSE_TheAnswersGoInOrderAndAreBounded(t *testing.T) {
 		t.Fatal("no ping was answered")
 	}
 	select {
-	case <-done:
-		t.Fatalf("the response was read past a full queue of %d answers", maxReaderAnswersQueued)
+	case err := <-done:
+		t.Fatalf("the response was read past a full queue of %d answers; the call returned %v", maxReaderAnswersQueued, err)
 	case <-time.After(100 * time.Millisecond):
 	}
 
