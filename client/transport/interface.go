@@ -72,6 +72,37 @@ type JSONRPCRequest struct {
 	Method  string        `json:"method"`
 	Params  any           `json:"params,omitempty"`
 	Header  http.Header   `json:"-"`
+	// RawSamplingParams holds the params of a server's sampling/createMessage
+	// request as the server sent them, beside Params, which holds them
+	// decoded as generic values: a number past float64's precision, as in a
+	// tool result's structured content, is exact only here. The stdio and
+	// Streamable HTTP transports set it on each such request they read; it is
+	// nil on any other request, and never sent. The client still reads the
+	// request from Params and takes from these bytes only each tool result's
+	// structured content, which is marshaled in their place only while they
+	// still decode to what the handler holds.
+	RawSamplingParams json.RawMessage `json:"-"`
+}
+
+// decodeServerRequest decodes data, a request the server sent, and keeps the
+// params of a sampling/createMessage request as sent in RawSamplingParams.
+// The params are read with the leniency of the request's own decode, so they
+// are the member Params was decoded from.
+func decodeServerRequest(data []byte) (JSONRPCRequest, error) {
+	var request JSONRPCRequest
+	if err := json.Unmarshal(data, &request); err != nil {
+		return request, err
+	}
+	if request.Method == string(mcp.MethodSamplingCreateMessage) {
+		var sent struct {
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.Unmarshal(data, &sent); err != nil {
+			return request, err
+		}
+		request.RawSamplingParams = sent.Params
+	}
+	return request, nil
 }
 
 // JSONRPCResponse represents a JSON-RPC 2.0 response message.

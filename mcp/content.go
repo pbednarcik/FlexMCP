@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"reflect"
 )
 
 type Annotations struct {
@@ -201,7 +203,9 @@ type ToolResultContent struct {
 	// If the tool defined an outputSchema, this SHOULD conform to that schema.
 	StructuredContent any `json:"structuredContent,omitempty"`
 	// RawStructuredContent preserves the original JSON bytes for structuredContent when
-	// unmarshaled from a wire message.
+	// unmarshaled from a wire message. They are marshaled in place of
+	// StructuredContent only while they still decode to it, read strictly: a
+	// name given twice or a string that is not UTF-8 never does.
 	RawStructuredContent json.RawMessage `json:"-"`
 	// Whether the tool use resulted in an error.
 	IsError bool `json:"isError,omitempty"`
@@ -210,17 +214,30 @@ type ToolResultContent struct {
 func (ToolResultContent) isContent() {}
 
 // MarshalJSON implements custom JSON marshaling for ToolResultContent.
-// structuredContent is written from RawStructuredContent when it is set.
+// structuredContent is written from RawStructuredContent while those bytes
+// still decode to StructuredContent, so its numbers go out as they were read;
+// once StructuredContent is changed or replaced, it is written instead.
 func (t ToolResultContent) MarshalJSON() ([]byte, error) {
 	type alias ToolResultContent
 	out := struct {
 		alias
 		StructuredContent any `json:"structuredContent,omitempty"`
 	}{alias: alias(t), StructuredContent: t.StructuredContent}
-	if len(t.RawStructuredContent) > 0 {
+	if len(t.RawStructuredContent) > 0 && rawStillHolds(t.RawStructuredContent, t.StructuredContent) {
 		out.StructuredContent = t.RawStructuredContent
 	}
 	return json.Marshal(out)
+}
+
+// rawStillHolds reports whether raw, structured content as it was read,
+// decodes to structured, as UnmarshalJSON decoded it: false once structured
+// was changed in place or replaced, whose value then goes out instead. raw is
+// read strictly, as encoding/json/v2 reads by default: the lenient read that
+// decoded structured keeps the last of a name given twice and replaces
+// invalid UTF-8, so such bytes may carry what a reader of structured never saw.
+func rawStillHolds(raw json.RawMessage, structured any) bool {
+	var decoded any
+	return jsonv2.Unmarshal(raw, &decoded) == nil && reflect.DeepEqual(decoded, structured)
 }
 
 // toolResultContentJSON is a helper type for unmarshaling ToolResultContent.

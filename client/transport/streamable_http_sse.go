@@ -93,8 +93,8 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 			case envelope.Method.Present && !envelope.JSONRPC.is20:
 				c.answerBesideReader(&stream, invalidVersionResponse(id))
 			case envelope.Method.Present:
-				var request JSONRPCRequest
-				if err := json.Unmarshal(data, &request); err != nil {
+				request, err := decodeServerRequest(data)
+				if err != nil {
 					c.logger.Error("failed to unmarshal server request", "err", err)
 					return
 				}

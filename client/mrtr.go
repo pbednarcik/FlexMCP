@@ -316,6 +316,9 @@ func (c *Client) callToolOnce(
 	if err != nil {
 		return nil, err
 	}
+	if result.NeedsInput() {
+		result.InputRequests = keepSamplingInputJSON(result.InputRequests, *response)
+	}
 	return result, c.checkToolResultType(result.ResultType)
 }
 
@@ -349,6 +352,9 @@ func (c *Client) getPromptOnce(
 	if err != nil {
 		return nil, err
 	}
+	if result.NeedsInput() {
+		result.InputRequests = keepSamplingInputJSON(result.InputRequests, *response)
+	}
 	return result, c.checkInputResultType(result.ResultType)
 }
 
@@ -369,6 +375,9 @@ func (c *Client) readResourceOnce(
 	result, err := mcp.ParseReadResourceResult(response)
 	if err != nil {
 		return nil, err
+	}
+	if result.NeedsInput() {
+		result.InputRequests = keepSamplingInputJSON(result.InputRequests, *response)
 	}
 	return result, c.checkInputResultType(result.ResultType)
 }

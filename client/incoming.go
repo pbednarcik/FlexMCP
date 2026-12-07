@@ -51,7 +51,9 @@ func (c *Client) handleSamplingRequestTransport(ctx context.Context, request tra
 		return nil, requestFailed(mcp.ErrMethodNotFound, "no sampling handler configured")
 	}
 
-	// Parse the request parameters
+	// Parse the request parameters from Params, which the stdio and
+	// Streamable HTTP transports decode generically: an integer such as
+	// maxTokens is read in any spelling JSON allows, 1000.0 and 1e3 too.
 	var params mcp.CreateMessageParams
 	if request.Params != nil {
 		paramsBytes, err := json.Marshal(request.Params)
@@ -71,6 +73,17 @@ func (c *Client) handleSamplingRequestTransport(ctx context.Context, request tra
 			return nil, requestFailed(mcp.ErrInvalidParams, "failed to parse content for message %d: %w", i, err)
 		}
 		params.Messages[i].Content = content
+	}
+	// The params as the server sent them, kept by the transport or handed on
+	// as Params by a custom one that passes the bytes it read, give each tool
+	// result its structured content as JSON, so a number past float64's
+	// precision stays exact. They are read for that alone.
+	sent := request.RawSamplingParams
+	if raw, ok := request.Params.(json.RawMessage); ok && sent == nil {
+		sent = raw
+	}
+	if len(sent) > 0 {
+		keepStructuredContentJSON(params.Messages, sent)
 	}
 
 	// Create the MCP request

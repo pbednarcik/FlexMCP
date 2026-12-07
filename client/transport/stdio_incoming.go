@@ -131,8 +131,8 @@ func (c *Stdio) readResponses(ready chan struct{}) {
 					c.sendResponse(*invalidVersionResponse(id))
 					continue
 				}
-				var request JSONRPCRequest
-				if err := json.Unmarshal(encoded, &request); err != nil {
+				request, err := decodeServerRequest(encoded)
+				if err != nil {
 					c.logger.Error("Dropping a server request that cannot be decoded", "err", err)
 					continue
 				}
