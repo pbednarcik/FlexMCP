@@ -79,18 +79,25 @@ func TestParseChallengesIsBoundedInParameters(t *testing.T) {
 }
 
 // Parsing is linear in the header: a scheme followed by a long run that is
-// no token68 is read once, not once per byte.
+// no token68, or by a long run of commas, is read once, not once per byte.
+// The commas run is 4 MiB, a size at which a rescan of the rest of the header
+// at every comma takes many times the bound, while one pass takes
+// milliseconds.
 func TestParseChallengesTimeIsLinear(t *testing.T) {
-	header := "Bearer " + strings.Repeat("/", 1<<20) + "!"
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		parseChallenges([]string{header})
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a 1 MiB header took more than 5 s to parse")
+	for name, header := range map[string]string{
+		"a run that is no token68": "Bearer " + strings.Repeat("/", 1<<20) + "!",
+		"a run of commas":          "Bearer " + strings.Repeat(",", 4<<20),
+	} {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			parseChallenges([]string{header})
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: a %d KiB header took more than 5 s to parse", name, len(header)>>10)
+		}
 	}
 }
 

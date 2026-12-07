@@ -1,7 +1,9 @@
 package transport
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"testing"
@@ -122,6 +124,59 @@ func TestStdio_SendsQueuedBehindABlockedWriteHonorTheirContext(t *testing.T) {
 		require.ErrorIs(t, err, ErrTransportClosed)
 	case <-time.After(2 * time.Second):
 		t.Fatal("the blocked write outlived Close")
+	}
+}
+
+// A send that gave up while it waited behind a blocked write is never
+// written: once the child reads again, stdin carries the blocked write and
+// nothing after it, not the request its caller was already told had failed.
+// The given-up send is the only one waiting for stdin, so had it been
+// written it would follow the blocked write at once.
+func TestStdio_ASendThatGaveUpBehindABlockedWriteIsNeverWritten(t *testing.T) {
+	serverOut, _ := io.Pipe()
+	stdinRead, stdinWrite := io.Pipe() // nobody reads yet: the first write blocks
+	t.Cleanup(func() { _ = stdinRead.Close() })
+	stdio := NewIO(serverOut, stdinWrite, nil)
+	require.NoError(t, stdio.Start(t.Context()))
+	t.Cleanup(func() { _ = stdio.Close() })
+
+	go func() {
+		_, _ = stdio.SendRequest(t.Context(), JSONRPCRequest{JSONRPC: "2.0", ID: mcp.NewRequestId(int64(1)), Method: "blocked"})
+	}()
+	require.Eventually(t, func() bool {
+		if stdio.stdinMu.TryLock() {
+			stdio.stdinMu.Unlock()
+			return false
+		}
+		return true
+	}, 2*time.Second, time.Millisecond, "the first send never reached the pipe")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	_, err := stdio.SendRequest(ctx, JSONRPCRequest{JSONRPC: "2.0", ID: mcp.NewRequestId(int64(2)), Method: "given-up"})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	methods := make(chan string, 4)
+	go func() {
+		scanner := bufio.NewScanner(stdinRead)
+		for scanner.Scan() {
+			var line struct {
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(scanner.Bytes(), &line)
+			methods <- line.Method
+		}
+	}()
+	select {
+	case method := <-methods:
+		require.Equal(t, "blocked", method, "the first line on stdin once the child read again")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the blocked write never reached the child")
+	}
+	select {
+	case method := <-methods:
+		t.Fatalf("stdin carried %q after the blocked write: the send its caller gave up on was written", method)
+	case <-time.After(300 * time.Millisecond):
 	}
 }
 

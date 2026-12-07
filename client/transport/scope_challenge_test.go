@@ -357,8 +357,9 @@ func TestParseChallenges(t *testing.T) {
 		`Basic realm="legacy, old", Bearer Scope="a b", error=invalid_token, realm="say \"hi\""`,
 		`Digest abc==, DPoP algs="ES256"`,
 		`Bearer resource_metadata="https://truncated`,
+		`Basic realm="C:\\", Bearer error="insufficient_scope", scope="files:write"`,
 	})
-	require.Len(t, challenges, 5)
+	require.Len(t, challenges, 7)
 	assert.Equal(t, "Basic", challenges[0].scheme)
 	assert.Equal(t, map[string]string{"realm": "legacy, old"}, challenges[0].params)
 	assert.Equal(t, "Bearer", challenges[1].scheme)
@@ -368,6 +369,12 @@ func TestParseChallenges(t *testing.T) {
 	assert.Equal(t, "DPoP", challenges[3].scheme)
 	assert.Equal(t, map[string]string{"algs": "ES256"}, challenges[3].params)
 	assert.Empty(t, challenges[4].params, "a truncated quoted-string is dropped, not read in part")
+	// The escaped backslash is a quoted-pair, so the quote after it closes
+	// the value and the Bearer challenge after it stays a challenge.
+	assert.Equal(t, "Basic", challenges[5].scheme)
+	assert.Equal(t, map[string]string{"realm": `C:\`}, challenges[5].params)
+	assert.Equal(t, "Bearer", challenges[6].scheme)
+	assert.Equal(t, map[string]string{"error": "insufficient_scope", "scope": "files:write"}, challenges[6].params)
 	assert.Empty(t, parseChallenges([]string{"", "   "}))
 }
 
