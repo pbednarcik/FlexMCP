@@ -381,7 +381,8 @@ type TaskResultResult struct {
 	StructuredContent any       `json:"structuredContent,omitempty"`
 	// RawStructuredContent is the structured content as JSON. When set,
 	// MarshalJSON writes it in place of StructuredContent, so numbers that a
-	// float64 cannot hold exactly pass through a parsed result unchanged.
+	// float64 cannot hold exactly pass through a parsed result unchanged; code
+	// that changes a decoded StructuredContent clears or sets it too.
 	RawStructuredContent json.RawMessage `json:"-"`
 	IsError              bool            `json:"isError,omitempty"`
 }

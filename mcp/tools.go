@@ -45,7 +45,9 @@ type CallToolResult struct {
 	// functionally equivalent unstructured content.
 	StructuredContent any `json:"structuredContent,omitempty"`
 	// RawStructuredContent preserves the original JSON bytes for structuredContent when
-	// unmarshaled from a wire message.
+	// unmarshaled from a wire message. Whenever it is set it is written in place of
+	// StructuredContent, so code that changes a decoded StructuredContent clears or
+	// sets RawStructuredContent too.
 	RawStructuredContent json.RawMessage `json:"-"`
 	// Whether the tool call ended in an error.
 	//
@@ -76,6 +78,8 @@ type CallToolParams struct {
 	MultiRoundTripParams
 	// RawArguments preserves the original JSON bytes for arguments when unmarshaled
 	// from a wire message. This avoids precision loss for integers above 2^53.
+	// Whenever it is set it is written in place of Arguments, so code that changes
+	// decoded Arguments clears or sets RawArguments too.
 	RawArguments json.RawMessage `json:"-"`
 
 	// onDemand, set by the server only while it decodes a call, reports
