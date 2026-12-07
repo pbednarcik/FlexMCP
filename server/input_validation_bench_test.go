@@ -80,49 +80,6 @@ func BenchmarkStreamableHTTPToolCallValidated(b *testing.B) {
 	}
 }
 
-// BenchmarkInputValidationArrayHook measures a validated tools/call whose
-// arguments are an array, with a before-call hook, to a tool that reads its
-// arguments at once and to one that opted in to ArgumentsOnDemand, for which
-// validation decodes them for itself alone.
-func BenchmarkInputValidationArrayHook(b *testing.B) {
-	for _, onDemand := range []bool{false, true} {
-		name := "eager"
-		if onDemand {
-			name = "ondemand"
-		}
-		b.Run(name, func(b *testing.B) {
-			hooks := &Hooks{}
-			hooks.AddBeforeCallTool(func(context.Context, any, *mcp.CallToolRequest) {})
-			srv := NewMCPServer("bench", "1.0.0", WithToolCapabilities(false), WithInputSchemaValidation(), WithHooks(hooks))
-			// argumentsNil is what the handler last saw of Params.Arguments.
-			var argumentsNil bool
-			srv.AddTools(ServerTool{
-				Tool: mcp.NewToolWithRawSchema("echo", "", json.RawMessage(`{"type":["array","object"],"items":{"type":"integer"}}`)),
-				Handler: func(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-					argumentsNil = request.Params.Arguments == nil
-					return mcp.NewToolResultText("ok"), nil
-				},
-				ArgumentsOnDemand: onDemand,
-			})
-			// One call outside the loop proves the leg is validated, and its
-			// handler is given Params.Arguments nil under the opt-in alone.
-			const arguments = `[1,2,3,4,5,6,7,8]`
-			if out := onDemandCall(b, srv, arguments); !strings.Contains(out, `"text":"ok"`) || strings.Contains(out, `"isError":true`) || argumentsNil != onDemand {
-				b.Fatalf("%s: Params.Arguments nil %v, %s", name, argumentsNil, out)
-			}
-			if out := onDemandCall(b, srv, `[1,"x"]`); !strings.Contains(out, `"isError":true`) {
-				b.Fatalf("%s: invalid arguments not refused: %s", name, out)
-			}
-			ctx := b.Context()
-			message := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":` + arguments + `}}`)
-			b.ReportAllocs()
-			for b.Loop() {
-				srv.HandleMessage(ctx, message)
-			}
-		})
-	}
-}
-
 // BenchmarkInputValidationRegister measures registering a tool on a server
 // that validates input, for bench/compare's complex schema and a flat 8 KB
 // one. compile registers, each iteration, the other of two tools whose

@@ -2,23 +2,49 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 
 	"github.com/pbednarcik/flexmcp/internal/argsdecode"
 	"github.com/pbednarcik/flexmcp/mcp"
 )
 
+// errArgumentsNotAnObject is the reason a tools/call whose arguments are sent
+// and are neither an object nor null is refused at its decode.
+var errArgumentsNotAnObject = errors.New("arguments is not an object")
+
 // decodeToolCall decodes message, a tools/call request, into request. A call
 // to a tool registered with ServerTool.ArgumentsOnDemand keeps its arguments
 // undecoded, for the getters; on a server none of whose tools ever did, the
 // call is decoded as json.Unmarshal decodes it, at the cost of an atomic load.
+//
+// Arguments sent that are neither an object nor null are refused here, as
+// params the decode cannot take: the CallToolRequest schema types them as an
+// object, so the call is a protocol error before any hook, middleware or
+// handler sees it. Null reads as arguments omitted.
 func (s *MCPServer) decodeToolCall(message json.RawMessage, request *mcp.CallToolRequest) error {
+	var err error
 	if !s.argumentsOnDemand.Load() {
-		return json.Unmarshal(message, request)
+		err = json.Unmarshal(message, request)
+	} else {
+		argsdecode.SetOnDemand(&request.Params, s.readsArgumentsOnDemand)
+		err = json.Unmarshal(message, request)
+		argsdecode.SetOnDemand(&request.Params, nil)
 	}
-	argsdecode.SetOnDemand(&request.Params, s.readsArgumentsOnDemand)
-	err := json.Unmarshal(message, request)
-	argsdecode.SetOnDemand(&request.Params, nil)
-	return err
+	if err != nil {
+		return err
+	}
+	return argumentsShape(request.Params.RawArguments)
+}
+
+// argumentsShape returns errArgumentsNotAnObject unless raw, the arguments a
+// decode read, are absent, null or an object. The decoder hands a value over
+// without the whitespace around it, and it accepted the value, so its first
+// byte names its kind.
+func argumentsShape(raw json.RawMessage) error {
+	if len(raw) == 0 || raw[0] == '{' || raw[0] == 'n' {
+		return nil
+	}
+	return errArgumentsNotAnObject
 }
 
 // mayLeaveArgumentsToTheGetters reports whether params, a call's, may carry

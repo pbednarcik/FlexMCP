@@ -925,7 +925,8 @@ func (a callArguments) pastCap(value any) bool {
 // The call of a tool that reads its arguments on demand (onDemand) carries
 // no Arguments unless a hook set them: validation reads the getters' map,
 // built here and shared with the handler, or, for arguments that are not an
-// object, their decode, as a call decoded at once carries it, so that it
+// object, which only a hook can have written since the decode refuses a
+// client's, their decode, as a call decoded at once carries it, so that it
 // reads what it reads without the opt-in.
 func (s *MCPServer) argumentsToValidate(request mcp.CallToolRequest, onDemand bool) callArguments {
 	return argumentsToValidateAs(request, onDemand, hooksSeeCallArguments(s.hooks))

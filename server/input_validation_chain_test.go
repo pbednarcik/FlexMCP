@@ -304,10 +304,9 @@ func TestInputValidationInsideMiddlewareLegacyTaskUnchanged(t *testing.T) {
 
 // Validation inside the middleware costs a passing validated call at most
 // one allocation, the link it adds to the chain, with an input validation
-// handler as without, whether the arguments are an object, an array or a
-// scalar: none of them is taken for a middleware's replacement and decoded
-// again. A server without the option builds no link, so the chain's
-// innermost handler is the tool's own.
+// handler as without: its arguments are not taken for a middleware's
+// replacement and decoded again. A server without the option builds no link,
+// so the chain's innermost handler is the tool's own.
 func TestInputValidationInsideMiddlewarePassingCallAllocations(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")
@@ -317,10 +316,6 @@ func TestInputValidationInsideMiddlewarePassingCallAllocations(t *testing.T) {
 	}
 	for _, leg := range []struct{ name, schema, args string }{
 		{"object", `{"type":"object","properties":{"limit":{"type":"integer","maximum":9007199254740992}}}`, `{"limit":5}`},
-		{"array", `{"type":"array","items":{"type":"integer","maximum":10}}`, `[1,2]`},
-		{"string", `{"type":"string","maxLength":4}`, `"x"`},
-		{"number", `{"type":"integer","maximum":10}`, `5`},
-		{"boolean", `{"type":"boolean"}`, `true`},
 	} {
 		t.Run(leg.name, func(t *testing.T) {
 			msg := json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"limited","arguments":` + leg.args + `}}`)

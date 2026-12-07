@@ -245,7 +245,7 @@ func TestInputValidationHandlerRefusesWithTheDefaultText(t *testing.T) {
 			"a nil hook":   {nilAnswer: true},
 		} {
 			hooked, runs := hookServer(t, setup)
-			for _, args := range []string{`{"n":11}`, `{"n":"x"}`, `[]`, `null`, ``} {
+			for _, args := range []string{`{"n":11}`, `{"n":"x"}`, `null`, ``} {
 				got, want := hookCall(t, hooked, args, task), hookCall(t, plain, args, task)
 				if !task {
 					assert.Equal(t, want, got, "%s, arguments %s", name, args)
@@ -401,18 +401,19 @@ func TestInputValidationHandlerNullArguments(t *testing.T) {
 	})
 }
 
-// Arguments that are no object reach the hook as the root type violation,
+// Arguments a before-call hook makes no object, the decode having refused a
+// client's, reach the input validation handler as the root type violation,
 // with no Effective and Raw as sent.
 func TestInputValidationHandlerArgumentsNotAnObject(t *testing.T) {
 	bothSites(t, func(t *testing.T, task bool) {
-		srv, runs := hookServer(t, hookSetup{answer: refuseWith(nil)})
-		_, isError := hookAnswer(t, hookCall(t, srv, `[]`, task))
+		srv, runs := hookServer(t, hookSetup{answer: refuseWith(nil), before: func(r *mcp.CallToolRequest) { r.Params.Arguments = []any{} }})
+		_, isError := hookAnswer(t, hookCall(t, srv, `{}`, task))
 		assert.True(t, isError)
 		runs.mu.Lock()
 		defer runs.mu.Unlock()
 		require.Len(t, runs.args, 1)
 		assert.Nil(t, runs.args[0].Effective)
-		assert.Equal(t, json.RawMessage(`[]`), runs.args[0].Raw)
+		assert.Equal(t, json.RawMessage(`{}`), runs.args[0].Raw)
 		require.Len(t, runs.failures[0].Violations, 1)
 		v := runs.failures[0].Violations[0]
 		assert.Equal(t, "", v.Pointer)

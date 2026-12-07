@@ -816,6 +816,8 @@ func handleHTTPRequest(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallT
 
 ## Argument Validation
 
+A call whose `arguments` is neither an object nor `null` is refused as invalid params before any hook, middleware or handler.
+
 ### Type-Safe Parameter Extraction
 
 MCP-Go provides helper methods for safe parameter extraction:

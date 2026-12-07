@@ -510,8 +510,9 @@ func TestInputSchemaValidation_MessagesAreSentences(t *testing.T) {
 
 // TestInputSchemaValidation_Edges pins the edges the matrix above leaves
 // open: a schema that is valid JSON but does not compile, arguments that
-// are not an object, arguments that are absent, and several violations in
-// one call.
+// are absent, and several violations in one call. Arguments that are not an
+// object are refused before validation
+// (TestToolCallArgumentsNotAnObjectAreInvalidParams).
 func TestInputSchemaValidation_Edges(t *testing.T) {
 	twoFieldTool := mcp.NewTool("two",
 		mcp.WithString("a", mcp.Required()),
@@ -525,18 +526,6 @@ func TestInputSchemaValidation_Edges(t *testing.T) {
 		wantErrContains   []string
 		wantHandlerCalled bool
 	}{
-		{
-			name:            "arguments that are an array are rejected at the root",
-			tool:            twoFieldTool,
-			args:            []any{"a", "b"},
-			wantErrContains: []string{"<root>: got array, want object"},
-		},
-		{
-			name:            "arguments that are a string are rejected at the root",
-			tool:            twoFieldTool,
-			args:            "a=1",
-			wantErrContains: []string{"<root>: got string, want object"},
-		},
 		{
 			name:            "absent arguments are an empty object, so required fails",
 			tool:            twoFieldTool,

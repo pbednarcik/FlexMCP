@@ -162,7 +162,9 @@ func TestParamHeaders_AbsentParameterNeedsNoHeader(t *testing.T) {
 // with a value is a mismatch, as it is beside an object without the parameter:
 // a gateway routing on the header would send the call where its body does not
 // (Transports.md rows 34 and 36). The walk of the message and the decoding
-// check it leaves the messages it cannot settle to are both held to it.
+// check it leaves the messages it cannot settle to are both held to it. The
+// header is checked before the decode, so arguments that are not an object
+// are refused for the header beside one, and as invalid params without it.
 func TestParamHeaders_HeaderWithoutArgumentsIsRejected(t *testing.T) {
 	srv := newHeaderToolServer(t)
 	meta, err := json.Marshal(modernMeta())
@@ -174,12 +176,14 @@ func TestParamHeaders_HeaderWithoutArgumentsIsRejected(t *testing.T) {
 	for _, tc := range []struct {
 		name, params string
 		settles      bool
+		// invalid is set when the call is invalid params without the header.
+		invalid bool
 	}{
-		{"arguments omitted", `{"name":"query","_meta":` + string(meta) + `}`, true},
-		{"arguments null", `{"name":"query","arguments":null,"_meta":` + string(meta) + `}`, true},
-		{"arguments a string", `{"name":"query","arguments":"eu-west-1","_meta":` + string(meta) + `}`, true},
+		{"arguments omitted", `{"name":"query","_meta":` + string(meta) + `}`, true, false},
+		{"arguments null", `{"name":"query","arguments":null,"_meta":` + string(meta) + `}`, true, false},
+		{"arguments a string", `{"name":"query","arguments":"eu-west-1","_meta":` + string(meta) + `}`, true, true},
 		// The walk leaves invalid UTF-8 to json.Unmarshal, which replaces it.
-		{"arguments omitted, invalid UTF-8 beside them", "{\"name\":\"query\",\"note\":\"\xff\",\"_meta\":" + string(meta) + "}", false},
+		{"arguments omitted, invalid UTF-8 beside them", "{\"name\":\"query\",\"note\":\"\xff\",\"_meta\":" + string(meta) + "}", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":` + tc.params + `}`)
@@ -193,6 +197,13 @@ func TestParamHeaders_HeaderWithoutArgumentsIsRejected(t *testing.T) {
 			assert.Equal(t, float64(mcp.HEADER_MISMATCH), message["error"].(map[string]any)["code"])
 
 			response = postRawWithHeaders(t, srv.URL, body, nil)
+			if tc.invalid {
+				require.Equal(t, http.StatusBadRequest, response.StatusCode, "without the header")
+				message = decodeJSONRPC(t, response)
+				require.Contains(t, message, "error", "served: %v", message)
+				assert.Equal(t, float64(mcp.INVALID_PARAMS), message["error"].(map[string]any)["code"])
+				return
+			}
 			require.Equal(t, http.StatusOK, response.StatusCode, "without the header")
 			assert.Contains(t, decodeJSONRPC(t, response), "result")
 		})
