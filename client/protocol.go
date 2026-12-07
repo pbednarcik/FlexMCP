@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/pbednarcik/flexmcp/client/transport"
 	"github.com/pbednarcik/flexmcp/mcp"
@@ -384,7 +385,7 @@ func (c *Client) applyStandardHeaders(e *era, header http.Header, method string,
 }
 
 // toolForCall returns the header bindings of the tool a tools/call request
-// names, and whether the client listed that tool.
+// names, and whether the cache keeps any for it.
 func (c *Client) toolForCall(params json.RawMessage) ([]mcp.ParamHeaderBinding, bool) {
 	var call struct {
 		Name string `json:"name"`
@@ -410,9 +411,9 @@ func toolCallName(method string, params any) (string, bool) {
 	return call.Name, true
 }
 
-// toolNamed returns the header bindings of the tool named name, nil for one
-// with none, and whether the client listed it. The bindings are shared and
-// must not be changed.
+// toolNamed returns the header bindings of the tool named name and whether
+// the cache keeps any for it. The bindings are shared and must not be
+// changed.
 func (c *Client) toolNamed(name string) ([]mcp.ParamHeaderBinding, bool) {
 	if name == "" {
 		return nil, false
@@ -487,7 +488,16 @@ func (c *Client) withoutInvalidHeaderTools(ctx context.Context, tools []mcp.Tool
 func (c *Client) forgetTool(name string) {
 	c.toolsMu.Lock()
 	defer c.toolsMu.Unlock()
-	delete(c.knownTools, name)
+	c.dropTool(name)
+}
+
+// dropTool deletes the tool called name from the cache, with its bytes;
+// toolsMu must be held for writing.
+func (c *Client) dropTool(name string) {
+	if bindings, known := c.knownTools[name]; known {
+		c.knownToolBytes -= toolBytes(name, bindings)
+		delete(c.knownTools, name)
+	}
 }
 
 // mirrorsHeaders reports whether this connection mirrors tool parameters
@@ -501,10 +511,44 @@ func (c *Client) mirrorsHeaders() bool {
 	return ok
 }
 
-// rememberTools keeps the header bindings of the tools of one page so that
-// subsequent tools/call requests can mirror x-mcp-header annotated parameters
-// into HTTP headers; a connection that mirrors none keeps none. Each schema
-// is read here, once per listing, rather than on every call.
+// maxKnownTools bounds the tool cache: a server picks the names it lists, and
+// the cache must not grow with whatever it sends.
+const maxKnownTools = 4096
+
+// maxKnownToolBytes bounds what the tool cache holds, as toolBytes counts it:
+// a server also picks how many bindings a tool has and how long they are.
+const maxKnownToolBytes = 8 << 20
+
+// toolBytes is what the cache holds for the tool called name: the name, and
+// each binding with its header and the elements of its path. It stops
+// counting once past maxKnownToolBytes and answers maxKnownToolBytes+1, so
+// that no count or sum of counts wraps on a 32-bit build, whatever a server
+// lists.
+func toolBytes(name string, bindings []mcp.ParamHeaderBinding) int {
+	n := len(name)
+	for _, binding := range bindings {
+		if n > maxKnownToolBytes {
+			return maxKnownToolBytes + 1
+		}
+		n += int(unsafe.Sizeof(binding)) + len(binding.Header)
+		for _, element := range binding.Path {
+			if n > maxKnownToolBytes {
+				return maxKnownToolBytes + 1
+			}
+			n += int(unsafe.Sizeof(element)) + len(element)
+		}
+	}
+	return min(n, maxKnownToolBytes+1)
+}
+
+// rememberTools merges the header bindings of the tools of one page into the
+// cache so that subsequent tools/call requests can mirror x-mcp-header
+// annotated parameters into HTTP headers; a connection that mirrors none
+// keeps none. Each schema is read here, once per listing, rather than on
+// every call. The page is the newest word on each tool it lists, so a tool
+// it lists that toolBindings keeps nothing for is dropped. The page wins the
+// bounds: when it would take the cache past maxKnownTools or
+// maxKnownToolBytes, entries it does not list are dropped to make room.
 func (c *Client) rememberTools(tools []mcp.Tool) {
 	if len(tools) == 0 || !c.mirrorsHeaders() {
 		return
@@ -512,31 +556,89 @@ func (c *Client) rememberTools(tools []mcp.Tool) {
 	bindings := toolBindings(tools)
 	c.toolsMu.Lock()
 	defer c.toolsMu.Unlock()
+	for i := range tools {
+		if _, kept := bindings[tools[i].Name]; !kept {
+			c.dropTool(tools[i].Name)
+		}
+	}
+	fresh, grows := 0, 0
+	for name, page := range bindings {
+		grows += toolBytes(name, page)
+		if known, ok := c.knownTools[name]; ok {
+			grows -= toolBytes(name, known)
+		} else {
+			fresh++
+		}
+	}
+	for name := range c.knownTools {
+		if len(c.knownTools)+fresh <= maxKnownTools && c.knownToolBytes+grows <= maxKnownToolBytes {
+			break
+		}
+		if _, listed := bindings[name]; !listed {
+			c.dropTool(name)
+		}
+	}
+	if len(bindings) == 0 {
+		return
+	}
 	if c.knownTools == nil {
-		c.knownTools = make(map[string][]mcp.ParamHeaderBinding, len(tools))
+		c.knownTools = make(map[string][]mcp.ParamHeaderBinding, len(bindings))
 	}
 	maps.Copy(c.knownTools, bindings)
+	c.knownToolBytes += grows
 }
 
-// toolBindings returns the header bindings of each tool, by name.
+// toolBindings returns, by name, the header bindings of the tools that have
+// any: a tool without bindings mirrors no header, so nothing is kept for it.
+// It stops at maxKnownTools distinct names, and skips a tool that would take
+// it past maxKnownToolBytes: the tools after it that fit are still kept. A
+// name listed twice keeps its last listing, or nothing when that one does
+// not fit.
 func toolBindings(tools []mcp.Tool) map[string][]mcp.ParamHeaderBinding {
-	bindings := make(map[string][]mcp.ParamHeaderBinding, len(tools))
+	var bindings map[string][]mcp.ParamHeaderBinding
+	size := 0
 	for i := range tools {
-		bindings[tools[i].Name] = mcp.ExtractParamHeaderBindings(&tools[i])
+		name := tools[i].Name
+		if earlier, listed := bindings[name]; listed {
+			size -= toolBytes(name, earlier)
+			delete(bindings, name)
+		}
+		tool := mcp.ExtractParamHeaderBindings(&tools[i])
+		if len(tool) == 0 {
+			continue
+		}
+		if len(bindings) >= maxKnownTools {
+			break
+		}
+		n := toolBytes(name, tool)
+		if size+n > maxKnownToolBytes {
+			continue
+		}
+		if bindings == nil {
+			bindings = make(map[string][]mcp.ParamHeaderBinding)
+		}
+		bindings[name] = tool
+		size += n
 	}
 	return bindings
 }
 
 // replaceTools makes the cache the server's whole list, as a complete walk
-// of tools/list gave it: definitions the server no longer lists go.
+// of tools/list gave it: definitions the server no longer lists go. A list
+// past the bounds keeps what toolBindings keeps of it.
 func (c *Client) replaceTools(tools []mcp.Tool) {
 	if !c.mirrorsHeaders() {
 		return
 	}
 	known := toolBindings(tools)
+	size := 0
+	for name, bindings := range known {
+		size += toolBytes(name, bindings)
+	}
 	c.toolsMu.Lock()
 	defer c.toolsMu.Unlock()
 	c.knownTools = known
+	c.knownToolBytes = size
 }
 
 // Discover asks the server which protocol versions it supports, what its

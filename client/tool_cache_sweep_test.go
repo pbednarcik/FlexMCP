@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -13,16 +14,23 @@ import (
 	"github.com/pbednarcik/flexmcp/server"
 )
 
-// listingScript answers tools/list with the tools named, one listing per
-// call, and the previous listing's definitions are the ones replaced.
+// boundTool is the definition of a tool called name with one parameter bound
+// to a header, so that the tool cache keeps it.
+func boundTool(name string) string {
+	return `{"name":` + strconv.Quote(name) + `,"inputSchema":{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}}`
+}
+
+// listingScript answers tools/list with the tools named, each bound to a
+// header, one listing per call, and the previous listing's definitions are
+// the ones replaced.
 func listingScript(listings ...[]string) func(context.Context, int, transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 	listed := 0
 	return modernScript(func(_ context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 		names := listings[min(listed, len(listings)-1)]
 		listed++
-		tools := make([]map[string]any, 0, len(names))
+		tools := make([]json.RawMessage, 0, len(names))
 		for _, name := range names {
-			tools = append(tools, map[string]any{"name": name, "inputSchema": map[string]any{"type": "object"}})
+			tools = append(tools, json.RawMessage(boundTool(name)))
 		}
 		encoded, err := json.Marshal(map[string]any{"tools": tools})
 		if err != nil {
@@ -58,15 +66,19 @@ func TestACompleteListingReplacesTheToolCache(t *testing.T) {
 	assert.True(t, knows(c, "b"))
 }
 
-// A connection that mirrors no headers keeps no tool cache.
+// A connection that mirrors no headers keeps no tool cache, not even of a
+// tool that binds a header, by a whole listing or by a page.
 func TestATransportWithoutHeadersKeepsNoToolCache(t *testing.T) {
 	s := server.NewMCPServer("test-server", "1.0.0", server.WithToolCapabilities(true))
-	s.AddTool(mcp.NewTool("a"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		return mcp.NewToolResultText("ok"), nil
-	})
+	s.AddTool(mcp.NewToolWithRawSchema("a", "", json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}`)),
+		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText("ok"), nil
+		})
 	c := connectInProcess(t, s, "")
 
 	_, err := c.ListTools(t.Context(), mcp.ListToolsRequest{})
+	require.NoError(t, err)
+	_, err = c.ListToolsByPage(t.Context(), mcp.ListToolsRequest{})
 	require.NoError(t, err)
 	c.toolsMu.RLock()
 	defer c.toolsMu.RUnlock()
@@ -96,8 +108,8 @@ func pagedListingScript(pages map[string]string) func(context.Context, int, tran
 // known.
 func TestAWalkFromACursorMergesIntoTheToolCache(t *testing.T) {
 	tr := &scriptedHTTPTransport{scriptedTransport{respond: pagedListingScript(map[string]string{
-		"":   `{"tools":[{"name":"a","inputSchema":{"type":"object"}}],"nextCursor":"p2"}`,
-		"p2": `{"tools":[{"name":"b","inputSchema":{"type":"object"}}]}`,
+		"":   `{"tools":[` + boundTool("a") + `],"nextCursor":"p2"}`,
+		"p2": `{"tools":[` + boundTool("b") + `]}`,
 	})}}
 	c := NewClient(tr)
 	require.NoError(t, c.Start(t.Context()))
@@ -121,8 +133,8 @@ func TestAWalkFromACursorMergesIntoTheToolCache(t *testing.T) {
 // tools of its pages, so a call to one of them mirrors its headers.
 func TestAWalkFromACursorKeepsItsTools(t *testing.T) {
 	tr := &scriptedHTTPTransport{scriptedTransport{respond: pagedListingScript(map[string]string{
-		"":   `{"tools":[{"name":"a","inputSchema":{"type":"object"}}],"nextCursor":"p2"}`,
-		"p2": `{"tools":[{"name":"b","inputSchema":{"type":"object"}}]}`,
+		"":   `{"tools":[` + boundTool("a") + `],"nextCursor":"p2"}`,
+		"p2": `{"tools":[` + boundTool("b") + `]}`,
 	})}}
 	c := NewClient(tr)
 	require.NoError(t, c.Start(t.Context()))

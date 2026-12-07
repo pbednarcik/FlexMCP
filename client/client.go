@@ -55,12 +55,15 @@ type Client struct {
 	logLevel   mcp.LoggingLevel
 	logLevelMu sync.RWMutex
 
-	// knownTools holds, for each tool the client listed, the bindings of its
-	// x-mcp-header annotated parameters, nil for a tool with none, so that a
-	// tools/call mirrors them into HTTP headers (SEP-2243) without reading
-	// the tool's schema again.
+	// knownTools holds, for each listed tool with x-mcp-header annotated
+	// parameters, their bindings, so that a tools/call mirrors them into HTTP
+	// headers (SEP-2243) without reading the tool's schema again. A tool
+	// without bindings has no entry. It holds at most maxKnownTools entries
+	// and maxKnownToolBytes bytes as toolBytes counts them.
 	knownTools map[string][]mcp.ParamHeaderBinding
-	toolsMu    sync.RWMutex
+	// knownToolBytes is the sum of toolBytes over knownTools.
+	knownToolBytes int
+	toolsMu        sync.RWMutex
 
 	// maxInputRoundTrips bounds the multi round-trip retry loop.
 	maxInputRoundTrips int

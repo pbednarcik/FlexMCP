@@ -205,25 +205,44 @@ func (c *Client) ListToolsByPage(
 	ctx context.Context,
 	request mcp.ListToolsRequest,
 ) (*mcp.ListToolsResult, error) {
+	result, err := c.listToolsPage(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	// Cache the definitions so that tools/call requests can mirror
+	// x-mcp-header annotated parameters into HTTP headers (SEP-2243). The
+	// caller holds this page and may call its tools before any walk ends.
+	c.rememberTools(result.Tools)
+	return result, nil
+}
+
+// listToolsPage requests one page of tools/list, without the tools whose
+// x-mcp-header annotations are invalid. It adds none of the page's tools to
+// the cache; a tool it excludes is forgotten.
+func (c *Client) listToolsPage(
+	ctx context.Context,
+	request mcp.ListToolsRequest,
+) (*mcp.ListToolsResult, error) {
 	result, err := listByPage[mcp.ListToolsResult](ctx, c, request.PaginatedRequest, request.Header, string(mcp.MethodToolsList))
 	if err != nil {
 		return nil, err
 	}
 	result.Tools = c.withoutInvalidHeaderTools(ctx, result.Tools)
-	// Cache the definitions so that tools/call requests can mirror
-	// x-mcp-header annotated parameters into HTTP headers (SEP-2243).
-	c.rememberTools(result.Tools)
 	return result, nil
 }
 
-// ListTools lists all tools by following paginated responses.
+// ListTools lists all tools by following paginated responses. Only a walk
+// that reaches the last page changes the tool cache: a walk from the first
+// page replaces it, one from a caller's cursor merges its tools in. A walk
+// that fails or is cancelled keeps none of its pages; the tools it excludes
+// for invalid x-mcp-header annotations are still forgotten.
 func (c *Client) ListTools(
 	ctx context.Context,
 	request mcp.ListToolsRequest,
 ) (*mcp.ListToolsResult, error) {
 	seen := seenCursors(request.Params.Cursor)
 	whole := request.Params.Cursor == nil
-	result, err := c.ListToolsByPage(ctx, request)
+	result, err := c.listToolsPage(ctx, request)
 	if err != nil {
 		return nil, err
 	}
@@ -236,7 +255,7 @@ func (c *Client) ListTools(
 			return nil, ctx.Err()
 		default:
 			request.Params.Cursor = result.NextCursor
-			newPageRes, err := c.ListToolsByPage(ctx, request)
+			newPageRes, err := c.listToolsPage(ctx, request)
 			if err != nil {
 				return nil, err
 			}
@@ -246,9 +265,11 @@ func (c *Client) ListTools(
 	}
 	// A walk from the first page is the server's whole list: the cache
 	// becomes it, and a tool the server stopped listing is forgotten. A walk
-	// from a caller's cursor is part of the list; its pages merged in.
+	// from a caller's cursor is part of the list; its tools merge in.
 	if whole {
 		c.replaceTools(result.Tools)
+	} else {
+		c.rememberTools(result.Tools)
 	}
 	return result, nil
 }
