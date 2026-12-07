@@ -445,7 +445,7 @@ func ExtractParamHeaderBindings(tool *Tool) []ParamHeaderBinding {
 	if (err != nil && !tolerated) || len(props) == 0 {
 		return nil
 	}
-	bindings := collectParamHeaderBindings(props, nil, nil, tolerated)
+	bindings := collectParamHeaderBindings(props, new([]string), nil, tolerated)
 	if tolerated {
 		bindings = withoutSharedHeaderNames(bindings)
 	}
@@ -460,20 +460,23 @@ func ExtractParamHeaderBindings(tool *Tool) []ParamHeaderBinding {
 // annotation the validator would accept binds: one on a property a header can
 // carry, whose value is a header-name token (Tools.md row 10). Uniqueness is
 // left to withoutSharedHeaderNames.
-func collectParamHeaderBindings(props map[string]headerSchemaProperty, prefix []string, out []ParamHeaderBinding, tolerated bool) []ParamHeaderBinding {
+//
+// *path is the walk's place, shared by every level so that a deep schema
+// costs memory linear in its size; a binding takes a copy of its own.
+func collectParamHeaderBindings(props map[string]headerSchemaProperty, path *[]string, out []ParamHeaderBinding, tolerated bool) []ParamHeaderBinding {
 	for name, prop := range props {
-		path := make([]string, len(prefix)+1)
-		copy(path, prefix)
-		path[len(prefix)] = name
-
+		*path = append(*path, name)
 		var header string
 		if json.Unmarshal(prop.XMCPHeader, &header) == nil && header != "" &&
 			(!tolerated || prop.isHeaderPrimitive() && validateHeaderToken(header) == nil) {
-			out = append(out, ParamHeaderBinding{Path: path, Header: header})
+			kept := make([]string, len(*path))
+			copy(kept, *path)
+			out = append(out, ParamHeaderBinding{Path: kept, Header: header})
 		}
 		if len(prop.Properties) > 0 {
 			out = collectParamHeaderBindings(prop.Properties, path, out, tolerated)
 		}
+		*path = (*path)[:len(*path)-1]
 	}
 	return out
 }
@@ -528,13 +531,13 @@ func ValidateParamHeaderAnnotations(tool *Tool) error {
 	if root, ok := schema.(map[string]any); ok {
 		dialect = schemaDialectOf(root["$schema"])
 	}
-	if at := misplacedParamHeader(schema, dialect, "#", true, false); at != "" {
+	if at := misplacedParamHeader(schema, dialect, &[]string{"#"}, true, false); at != "" {
 		return fmt.Errorf("x-mcp-header at %s: only a property reached from the root through properties alone may carry it", at)
 	}
 	if len(props) == 0 {
 		return nil
 	}
-	return validateParamHeadersIn(props, "", make(map[string]bool))
+	return validateParamHeadersIn(props, new([]string), make(map[string]bool))
 }
 
 // genericSchema decodes schema into maps and slices, numbers kept as
@@ -554,17 +557,19 @@ func genericSchema(data []byte) (any, error) {
 }
 
 // misplacedParamHeader returns the location of the first x-mcp-header in
-// schema at path, walked in dialect or in the one an embedded resource
+// schema at *path, walked in dialect or in the one an embedded resource
 // names (see embeddedResource), that is not on a property reached from the
 // root through properties keys alone (not through items, a composition keyword, $defs or
 // any other), or "" when there is none. chain says schema is reached that
 // way, property that it is a property. Only schemas are searched: a keyword
-// whose value holds none (see subschemaKeyword) holds data.
-func misplacedParamHeader(schema any, dialect schemaDialect, path string, chain, property bool) string {
+// whose value holds none (see subschemaKeyword) holds data. *path holds the
+// location's tokens, shared by every level and joined only when one is
+// found, so that a deep schema costs memory linear in its size.
+func misplacedParamHeader(schema any, dialect schemaDialect, path *[]string, chain, property bool) string {
 	switch v := schema.(type) {
 	case map[string]any:
 		if _, ok := v["x-mcp-header"]; ok && (!chain || !property) {
-			return path
+			return strings.Join(*path, "/")
 		}
 		_, dialect = embeddedResource(v, dialect)
 		for _, key := range slices.Sorted(maps.Keys(v)) {
@@ -573,57 +578,66 @@ func misplacedParamHeader(schema any, dialect schemaDialect, path string, chain,
 			case key == "properties":
 				if properties, ok := child.(map[string]any); ok {
 					for _, name := range slices.Sorted(maps.Keys(properties)) {
-						if at := misplacedParamHeader(properties[name], dialect, path+"/properties/"+name, chain, true); at != "" {
+						*path = append(*path, key, name)
+						if at := misplacedParamHeader(properties[name], dialect, path, chain, true); at != "" {
 							return at
 						}
+						*path = (*path)[:len(*path)-2]
 					}
 				}
 			case kind == namedSubschemas:
 				if schemas, ok := child.(map[string]any); ok {
 					for _, name := range slices.Sorted(maps.Keys(schemas)) {
-						if at := misplacedParamHeader(schemas[name], dialect, path+"/"+key+"/"+name, false, false); at != "" {
+						*path = append(*path, key, name)
+						if at := misplacedParamHeader(schemas[name], dialect, path, false, false); at != "" {
 							return at
 						}
+						*path = (*path)[:len(*path)-2]
 					}
 				}
 			case kind == subschemas:
-				if at := misplacedParamHeader(child, dialect, path+"/"+key, false, false); at != "" {
+				*path = append(*path, key)
+				if at := misplacedParamHeader(child, dialect, path, false, false); at != "" {
 					return at
 				}
+				*path = (*path)[:len(*path)-1]
 			}
 		}
 	case []any:
 		for i, child := range v {
-			if at := misplacedParamHeader(child, dialect, path+"/"+strconv.Itoa(i), false, false); at != "" {
+			*path = append(*path, strconv.Itoa(i))
+			if at := misplacedParamHeader(child, dialect, path, false, false); at != "" {
 				return at
 			}
+			*path = (*path)[:len(*path)-1]
 		}
 	}
 	return ""
 }
 
-func validateParamHeadersIn(props map[string]headerSchemaProperty, prefix string, seen map[string]bool) error {
+// validateParamHeadersIn checks the annotations of props, at *path, against
+// the header names seen so far. *path is shared by every level, and a
+// property's path spelled only when an error names it, so that a deep schema
+// costs memory linear in its size.
+func validateParamHeadersIn(props map[string]headerSchemaProperty, path *[]string, seen map[string]bool) error {
 	for name, prop := range props {
-		path := name
-		if prefix != "" {
-			path = prefix + "." + name
-		}
+		*path = append(*path, name)
 		if prop.XMCPHeader != nil {
 			if !prop.isHeaderPrimitive() {
 				return fmt.Errorf(
 					"property %q: x-mcp-header can only be applied to primitive types (integer, string, boolean), got %s",
-					path, describeSchemaType(prop))
+					dottedPath(*path), describeSchemaType(prop))
 			}
 			var header string
 			if err := json.Unmarshal(prop.XMCPHeader, &header); err != nil || header == "" {
-				return fmt.Errorf("property %q: x-mcp-header must be a non-empty string", path)
+				return fmt.Errorf("property %q: x-mcp-header must be a non-empty string", dottedPath(*path))
 			}
 			if err := validateHeaderToken(header); err != nil {
-				return fmt.Errorf("property %q: %w", path, err)
+				return fmt.Errorf("property %q: %w", dottedPath(*path), err)
 			}
 			lower := strings.ToLower(header)
 			if seen[lower] {
-				return fmt.Errorf("property %q: duplicate x-mcp-header value %q (case-insensitive)", path, header)
+				return fmt.Errorf("property %q: duplicate x-mcp-header value %q (case-insensitive)", dottedPath(*path), header)
 			}
 			seen[lower] = true
 		}
@@ -632,8 +646,19 @@ func validateParamHeadersIn(props map[string]headerSchemaProperty, prefix string
 				return err
 			}
 		}
+		*path = (*path)[:len(*path)-1]
 	}
 	return nil
+}
+
+// dottedPath spells a property's path as an error names it: its names joined
+// by dots, where a name is joined to the names before it only when they spell
+// something, so empty names before the first other one add no dots.
+func dottedPath(path []string) string {
+	for len(path) > 0 && path[0] == "" {
+		path = path[1:]
+	}
+	return strings.Join(path, ".")
 }
 
 // describeSchemaType renders a property's declared type for an error message.
