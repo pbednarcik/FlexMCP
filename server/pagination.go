@@ -60,14 +60,13 @@ func listByPagination[T mcp.Named](
 	if elementsToReturn == nil {
 		elementsToReturn = []T{}
 	}
-	// set the next cursor
-	nextCursor := func() *mcp.Cursor {
-		if s.paginationLimit != nil && *s.paginationLimit > 0 && len(elementsToReturn) >= *s.paginationLimit {
-			next := encodePageCursor(&elementsToReturn[len(elementsToReturn)-1])
-			return &next
-		}
-		return nil
-	}()
+	// A cursor only when elements remain past this page: a full final page
+	// ends the list, rather than send the client after an empty one.
+	var nextCursor *mcp.Cursor
+	if endPos < len(allElements) {
+		next := encodePageCursor(&allElements[endPos-1])
+		nextCursor = &next
+	}
 	return elementsToReturn, nextCursor, nil
 }
 

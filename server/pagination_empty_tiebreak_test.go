@@ -59,15 +59,15 @@ func TestPaginationEmptyResourceTieBreak(t *testing.T) {
 			// The first request sends an empty cursor, which means the start
 			// of the list.
 			var cursor mcp.Cursor
-			for pageNumber, expected := range [][]string{{""}, {tt.nextURI}, {}} {
+			for pageNumber, expected := range [][]string{{""}, {tt.nextURI}} {
 				response := s.HandleMessage(t.Context(), fmt.Appendf(nil,
 					`{"jsonrpc":"2.0","id":%d,"method":%q,"params":{"cursor":%q}}`, pageNumber+1, tt.method, cursor))
 				rpc, ok := response.(mcp.JSONRPCResponse)
 				require.True(t, ok, "unexpected response: %+v", response)
 				uris, next := tt.collect(rpc.Result)
 				assert.Equal(t, expected, uris)
-				if pageNumber == 2 {
-					assert.Nil(t, next)
+				if pageNumber == 1 {
+					assert.Nil(t, next, "a full final page ends the list")
 					continue
 				}
 				require.NotNil(t, next)

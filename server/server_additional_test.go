@@ -311,11 +311,13 @@ func TestMCPServer_PaginationEdgeCases(t *testing.T) {
 		result, ok := resp.Result.(mcp.ListPromptsResult)
 		require.True(t, ok)
 
-		// Should return all items with cursor pointing to last item
+		// A page that ends the list carries no cursor.
 		assert.Len(t, result.Prompts, limit)
-		require.NotNil(t, result.NextCursor, "Cursor should be set when exactly at limit")
+		assert.Nil(t, result.NextCursor, "a full final page ends the list")
 
-		// Request next page - should be empty
+		// The cursor an earlier server issued after that page still answers
+		// an empty page.
+		terminalCursor := encodePageCursor(&mcp.Prompt{Name: fmt.Sprintf("prompt-%d", limit-1)})
 		response = server.HandleMessage(t.Context(), fmt.Appendf(nil, `{
 			"jsonrpc": "2.0",
 			"id": 2,
@@ -323,7 +325,7 @@ func TestMCPServer_PaginationEdgeCases(t *testing.T) {
 			"params": {
 				"cursor": "%s"
 			}
-		}`, *result.NextCursor))
+		}`, terminalCursor))
 
 		resp, ok = response.(mcp.JSONRPCResponse)
 		require.True(t, ok)

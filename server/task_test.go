@@ -731,16 +731,18 @@ func TestMCPServer_TaskListPagination(t *testing.T) {
 		assert.Equal(t, "task-delta", result.Tasks[0].TaskId)
 		assert.Equal(t, "task-gamma", result.Tasks[1].TaskId)
 
-		// Should have nextCursor even though this is the last page (client will fetch empty third page)
-		require.NotNil(t, result.NextCursor)
+		// The last page carries no cursor.
+		assert.Nil(t, result.NextCursor, "a full final page ends the list")
 
-		// Fetch third page to confirm it's empty
+		// The cursor an earlier server issued after the last page still
+		// answers an empty page.
+		terminalCursor := encodePageCursor(&mcp.Task{TaskId: "task-gamma"})
 		requestJSON3 := `{
 			"jsonrpc": "2.0",
 			"id": 3,
 			"method": "tasks/list",
 			"params": {
-				"cursor": "` + string(*result.NextCursor) + `"
+				"cursor": "` + string(terminalCursor) + `"
 			}
 		}`
 
