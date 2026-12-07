@@ -34,17 +34,19 @@ type supportedProtocolVersionsKey struct{}
 
 // WithSupportedProtocolVersions returns a context advertising the protocol
 // versions the current transport can serve. Transports set this before
-// dispatching a request; server/discover reports it to the client.
+// dispatching a request; server/discover reports it to the client. A nil or
+// empty list advertises no version.
 func WithSupportedProtocolVersions(ctx context.Context, versions []string) context.Context {
 	return context.WithValue(ctx, supportedProtocolVersionsKey{}, versions)
 }
 
 // SupportedProtocolVersionsFromContext returns the protocol versions the
-// current transport can serve, defaulting to every version this SDK
-// implements. The slice is the caller's own to change.
+// current transport can serve. A context that carries no list defaults to
+// every version this SDK implements; one that carries a nil or empty list
+// gets an empty one, never nil. The slice is the caller's own to change.
 func SupportedProtocolVersionsFromContext(ctx context.Context) []string {
-	if versions, ok := ctx.Value(supportedProtocolVersionsKey{}).([]string); ok && len(versions) > 0 {
-		return slices.Clone(versions)
+	if versions, ok := ctx.Value(supportedProtocolVersionsKey{}).([]string); ok {
+		return append([]string{}, versions...)
 	}
 	return slices.Clone(mcp.ValidProtocolVersions)
 }
