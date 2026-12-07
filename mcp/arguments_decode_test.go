@@ -117,6 +117,7 @@ func callToolParamsBefore(data []byte) (CallToolParams, error) {
 		return p, nil
 	}
 	p.RawArguments = raw.Arguments
+	p.sent = raw.Arguments
 	return p, json.Unmarshal(raw.Arguments, &p.Arguments)
 }
 

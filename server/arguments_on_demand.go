@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 
@@ -33,7 +34,39 @@ func (s *MCPServer) decodeToolCall(message json.RawMessage, request *mcp.CallToo
 	if err != nil {
 		return err
 	}
-	return argumentsShape(request.Params.RawArguments)
+	if err := argumentsShape(request.Params.RawArguments); err != nil {
+		return err
+	}
+	if s.callArgumentsSeen() {
+		// request is on the heap already: json.Unmarshal took it.
+		argsdecode.MarkExposed(&request.Params)
+	}
+	return nil
+}
+
+// callArgumentsSeen reports whether a call's arguments can be changed between
+// its decode and its handler: by a hook before the call, a middleware the user
+// added, or an input validation handler, which may change the arguments it is
+// given and let the call run. BindArguments then binds what they left. A
+// server with an input validation handler has every call marked, not only
+// those the handler let run: such a server pays the comparison on every
+// typed call, which the mark cannot know in advance to spare.
+func (s *MCPServer) callArgumentsSeen() bool {
+	return hooksSeeCallArguments(s.hooks) || s.userToolMiddlewares.Load() > 0 || s.inputValidationHandler != nil
+}
+
+// beforeToolCall runs the hooks before a call on request. One that replaces
+// the request with one it built has it given the mark of the call again, as
+// a middleware has (rejoining), so that BindArguments binds what the hook
+// left; a server with no such hook pays nothing.
+func (s *MCPServer) beforeToolCall(ctx context.Context, id any, request *mcp.CallToolRequest) {
+	if !hooksSeeCallArguments(s.hooks) {
+		s.hooks.beforeCallTool(ctx, id, request)
+		return
+	}
+	call := callOf(request.Params)
+	s.hooks.beforeCallTool(ctx, id, request)
+	request.Params = rejoinCall(request.Params, call)
 }
 
 // argumentsShape returns errArgumentsNotAnObject unless raw, the arguments a

@@ -714,6 +714,11 @@ func (s *MCPServer) handleToolCallChecked(
 	s.toolMiddlewareMu.RLock()
 	mw := s.toolHandlerMiddlewares
 	s.toolMiddlewareMu.RUnlock()
+	// A middleware is counted before it is added, so the count read after the
+	// chain covers every middleware in it.
+	if s.userToolMiddlewares.Load() > 0 {
+		finalHandler = rejoining(request.Params, finalHandler)
+	}
 	for _, m := range slices.Backward(mw) {
 		finalHandler = m(finalHandler)
 	}

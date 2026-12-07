@@ -214,6 +214,9 @@ func (s *MCPServer) executeTaskTool(
 	middlewares := slices.Clone(s.taskToolHandlerMiddlewares)
 	s.toolMiddlewareMu.RUnlock()
 	finalHandler := taskTool.Handler
+	if s.userToolMiddlewares.Load() > 0 {
+		finalHandler = rejoining(request.Params, finalHandler)
+	}
 	for _, m := range slices.Backward(middlewares) {
 		finalHandler = m(finalHandler)
 	}
@@ -305,6 +308,9 @@ func (s *MCPServer) executeRegularToolAsTask(
 	s.toolMiddlewareMu.RLock()
 	mw := s.toolHandlerMiddlewares
 	s.toolMiddlewareMu.RUnlock()
+	if s.userToolMiddlewares.Load() > 0 {
+		finalHandler = rejoining(request.Params, finalHandler)
+	}
 	for _, m := range slices.Backward(mw) {
 		finalHandler = m(finalHandler)
 	}

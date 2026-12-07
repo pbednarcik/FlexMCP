@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"reflect"
 	"strconv"
 )
@@ -34,28 +35,113 @@ func (r CallToolRequest) GetRawArguments() any {
 	return r.Params.Arguments
 }
 
-// BindArguments unmarshals the Arguments into the provided struct
-// This is useful for working with strongly-typed arguments
+// BindArguments unmarshals the arguments into target, a pointer, for working
+// with strongly-typed arguments. A call no hook or middleware changed is
+// bound from RawArguments, the bytes the client sent, numbers past 2^53
+// exact. A typed handler binds the arguments a before-hook or middleware
+// left, new map or changed in place, in the request a middleware was handed
+// or in one it built; a replacement of RawArguments alone is read as the new
+// bytes, and when both changed, the map is bound. Bytes rewritten where they
+// lie, in RawArguments' own array, are bound as they stand, even when the
+// map changed too; in a request a middleware decoded itself they go
+// unnoticed and the map it decoded is bound, so replace RawArguments rather
+// than write into it. A request a middleware built around the bytes sent,
+// with no Arguments, reads as the call's own.
+// Arguments that name a member twice are bound from their decode, which
+// keeps the last of each whole and every number as written, as validation
+// and the getters read them. Only the server's hooks, middlewares and input
+// validation handler are followed: a tool's own handler that changes the
+// arguments before it calls a typed one must hand it Arguments holding the
+// changed map and RawArguments nil, or the new bytes.
 func (r CallToolRequest) BindArguments(target any) error {
 	if target == nil || reflect.ValueOf(target).Kind() != reflect.Pointer {
 		return errors.New("target must be a non-nil pointer")
 	}
 
 	if len(r.Params.RawArguments) > 0 {
-		return json.Unmarshal(r.Params.RawArguments, target)
+		changed, ok := r.Params.changedArguments()
+		if !ok {
+			return bindJSON(r.Params.RawArguments, target)
+		}
+		if raw, isRaw := changed.(json.RawMessage); isRaw {
+			return bindJSON(raw, target)
+		}
+		return bindValue(changed, target)
 	}
 
 	// Fast-path: already raw JSON
 	if raw, ok := r.Params.Arguments.(json.RawMessage); ok {
-		return json.Unmarshal(raw, target)
+		return bindJSON(raw, target)
 	}
+	return bindValue(r.Params.Arguments, target)
+}
 
-	data, err := json.Marshal(r.Params.Arguments)
+// bindJSON binds data, JSON text, into target. When an object in data names a
+// member twice it binds data's decode instead (decodeLast), so that a repeated
+// member whose value is an object is not merged into one field from both.
+func bindJSON(data []byte, target any) error {
+	if namesRepeat(data) {
+		decoded, err := decodeLast(data)
+		if err != nil {
+			return err
+		}
+		return bindValue(decoded, target)
+	}
+	return json.Unmarshal(data, target)
+}
+
+// bindValue binds v, arguments as the getters read them, into target.
+func bindValue(v, target any) error {
+	data, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("failed to marshal arguments: %w", err)
 	}
-
 	return json.Unmarshal(data, target)
+}
+
+// changedArguments returns the arguments the getters read and true when a
+// hook or middleware may have seen the call and they no longer hold what its
+// decode read from the bytes the client sent (sent): a new value, nil for a
+// tool that reads its arguments at once, or the map changed in place. The
+// getters' map of a tool that reads its arguments on demand counts only once
+// a getter built it, and nil there means as sent. A request built in process
+// carries no sent bytes, and its RawArguments are bound as they are; so are
+// bytes a hook or middleware rewrote in their own array, which the sum taken
+// before any of them ran tells (one more pass over sent, no allocation, and
+// only for a call they may have seen that has a map to compare).
+func (p CallToolParams) changedArguments() (any, bool) {
+	if !p.exposed || len(p.sent) == 0 {
+		return nil, false
+	}
+	current := p.Arguments
+	if current == nil && p.lazy != nil {
+		if !p.lazy.built.Load() {
+			return nil, false
+		}
+		current = p.lazy.get()
+	}
+	// sent shares RawArguments' array: bytes rewritten where they lie are
+	// no longer what the map was decoded from, and are bound as new bytes.
+	if maphash.Bytes(holdSeed, p.sent) != p.sentSum {
+		return nil, false
+	}
+	walk := holdWalk{data: p.sent}
+	if walk.holds(current) {
+		return nil, false
+	}
+	// A false that is no difference found is settled by the decode: taken
+	// for a change, it would bind the map's float64s where validation judged
+	// the numbers as written.
+	if (walk.doubt || namesRepeat(p.sent)) && decodesTo(p.sent, current) {
+		return nil, false
+	}
+	return current, true
+}
+
+// decodesTo reports whether sent decodes to v, by decoding it.
+func decodesTo(sent []byte, v any) bool {
+	var decoded any
+	return json.Unmarshal(sent, &decoded) == nil && reflect.DeepEqual(decoded, v)
 }
 
 // GetString returns a string argument by key, or the default value if not found

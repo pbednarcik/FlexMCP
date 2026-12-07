@@ -101,10 +101,16 @@ func WithToolHandlerMiddleware(
 	toolHandlerMiddleware ToolHandlerMiddleware,
 ) ServerOption {
 	return func(s *MCPServer) {
-		s.toolMiddlewareMu.Lock()
-		s.toolHandlerMiddlewares = append(s.toolHandlerMiddlewares, toolHandlerMiddleware)
-		s.toolMiddlewareMu.Unlock()
+		s.userToolMiddlewares.Add(1)
+		s.appendToolMiddleware(toolHandlerMiddleware)
 	}
+}
+
+// appendToolMiddleware adds mw to the tool handler call chain.
+func (s *MCPServer) appendToolMiddleware(mw ToolHandlerMiddleware) {
+	s.toolMiddlewareMu.Lock()
+	s.toolHandlerMiddlewares = append(s.toolHandlerMiddlewares, mw)
+	s.toolMiddlewareMu.Unlock()
 }
 
 // Use adds one or more tool handler middlewares to the server.
@@ -112,6 +118,7 @@ func WithToolHandlerMiddleware(
 // A task tool registered with AddTaskTools is not wrapped by these: it has
 // a chain of its own, see UseForTaskTools.
 func (s *MCPServer) Use(mw ...ToolHandlerMiddleware) {
+	s.userToolMiddlewares.Add(int32(len(mw)))
 	s.toolMiddlewareMu.Lock()
 	s.toolHandlerMiddlewares = append(s.toolHandlerMiddlewares, mw...)
 	s.toolMiddlewareMu.Unlock()
@@ -132,6 +139,7 @@ func WithTaskToolHandlerMiddleware(mw TaskToolHandlerMiddleware) ServerOption {
 // tools: their chain carries a CallToolResult, a task tool's handler returns
 // task creation info.
 func (s *MCPServer) UseForTaskTools(mw ...TaskToolHandlerMiddleware) {
+	s.userToolMiddlewares.Add(int32(len(mw)))
 	s.toolMiddlewareMu.Lock()
 	s.taskToolHandlerMiddlewares = append(s.taskToolHandlerMiddlewares, mw...)
 	s.toolMiddlewareMu.Unlock()
@@ -212,20 +220,22 @@ func WithPromptFilter(
 
 // WithRecovery adds a middleware that recovers from panics in tool handlers.
 func WithRecovery() ServerOption {
-	return WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
-		return func(ctx context.Context, request mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
-			defer func() {
-				if r := recover(); r != nil {
-					err = fmt.Errorf(
-						"panic recovered in %s tool handler: %v",
-						request.Params.Name,
-						r,
-					)
-				}
-			}()
-			return next(ctx, request)
-		}
-	})
+	return func(s *MCPServer) {
+		s.appendToolMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+			return func(ctx context.Context, request mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
+				defer func() {
+					if r := recover(); r != nil {
+						err = fmt.Errorf(
+							"panic recovered in %s tool handler: %v",
+							request.Params.Name,
+							r,
+						)
+					}
+				}()
+				return next(ctx, request)
+			}
+		})
+	}
 }
 
 // WithInputSchemaValidation enables server-side validation of tool call

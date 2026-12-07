@@ -12,6 +12,9 @@ type MCPRequestType struct {
 	// Decode, when set, is the server method that decodes the request in
 	// place of json.Unmarshal(message, &request).
 	Decode string
+	// Before, when set, is the server method that runs the hooks before the
+	// request, instead of the hooks' own.
+	Before string
 	// Settle, when set, is the server method run on the request once the
 	// handler returns, before the hooks after the request see it.
 	Settle string
@@ -140,6 +143,7 @@ var MCPRequestTypes = []MCPRequestType{
 		HeaderCheck: true,
 		ResultIsAny: true, // Returns 'any' to support both CallToolResult and CreateTaskResult
 		Decode:      "decodeToolCall",
+		Before:      "beforeToolCall",
 		Settle:      "settleToolCall",
 		Final:       "guardToolCallResult",
 	}, {

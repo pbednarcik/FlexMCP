@@ -306,7 +306,10 @@ func TestInputValidationInsideMiddlewareLegacyTaskUnchanged(t *testing.T) {
 // one allocation, the link it adds to the chain, with an input validation
 // handler as without: its arguments are not taken for a middleware's
 // replacement and decoded again. A server without the option builds no link,
-// so the chain's innermost handler is the tool's own.
+// so the chain's innermost handler is the tool's own. The middleware that
+// looks is added as the server adds its own, since behind a user's the chain
+// ends in a link of its own (rejoining), which costs either placement one
+// allocation more and no other.
 func TestInputValidationInsideMiddlewarePassingCallAllocations(t *testing.T) {
 	if raceEnabled {
 		t.Skip("the race detector allocates")
@@ -323,10 +326,12 @@ func TestInputValidationInsideMiddlewarePassingCallAllocations(t *testing.T) {
 				innermost := false
 				srv := NewMCPServer("test", "1.0.0", append([]ServerOption{
 					WithToolCapabilities(false),
-					WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
-						innermost = reflect.ValueOf(next).Pointer() == reflect.ValueOf(handler).Pointer()
-						return next
-					}),
+					func(s *MCPServer) {
+						s.appendToolMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+							innermost = reflect.ValueOf(next).Pointer() == reflect.ValueOf(handler).Pointer()
+							return next
+						})
+					},
 				}, opts...)...)
 				srv.AddTool(mcp.NewToolWithRawSchema("limited", "", json.RawMessage(leg.schema)), handler)
 				ctx := t.Context()
@@ -340,6 +345,9 @@ func TestInputValidationInsideMiddlewarePassingCallAllocations(t *testing.T) {
 			plain, plainDirect := measure(WithInputSchemaValidation())
 			inside, insideDirect := measure(WithInputValidationInsideMiddleware())
 			hooked, _ := measure(WithInputValidationInsideMiddleware(), WithInputValidationHandler(refuseWith(nil)))
+			pass := WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc { return next })
+			plainBehindUser, _ := measure(WithInputSchemaValidation(), pass)
+			insideBehindUser, _ := measure(WithInputValidationInsideMiddleware(), pass)
 			t.Logf("allocations per passing tools/call: %v unvalidated, %v validated before the middleware, %v inside, %v inside with a hook", none, plain, inside, hooked)
 
 			assert.True(t, noneDirect, "an unvalidated server built a validation link")
@@ -347,6 +355,8 @@ func TestInputValidationInsideMiddlewarePassingCallAllocations(t *testing.T) {
 			assert.False(t, insideDirect, "the option built no validation link")
 			assert.LessOrEqual(t, inside, plain+1, "validation inside the middleware costs a passing call more than one allocation")
 			assert.Equal(t, inside, hooked, "a hook costs a passing call")
+			assert.Equal(t, plain+1, plainBehindUser, "a user's middleware costs a call validated before it other than its one link")          //nolint:testifylint // whole counts
+			assert.Equal(t, inside+1, insideBehindUser, "a user's middleware costs a call validated inside the chain other than its one link") //nolint:testifylint // whole counts
 		})
 	}
 }

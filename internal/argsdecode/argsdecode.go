@@ -42,3 +42,39 @@ var Decoded func(params any) any
 // process, or decoded again, carries no mark. Package mcp sets it when it is
 // initialised.
 var MarkRoundTrip func(params any)
+
+// MarkExposed marks params, a *mcp.CallToolParams, as one a hook or a
+// middleware of the server can see: BindArguments then binds the arguments
+// they left when these no longer hold what the client sent. It takes the sum
+// of the bytes sent, so it is called before any of them runs. Package mcp
+// sets it when it is initialised.
+var MarkExposed func(params any)
+
+// Call is what a tools/call's params hold of their call that a request built
+// from their fields does not: Sent, the bytes of the arguments the decode
+// read, which stay the client's whatever a hook made of RawArguments since;
+// Raw and Arguments, the params' RawArguments and Arguments when it was
+// taken; Getters, what the decode left to the getters, nil for a call decoded
+// at once; RoundTrip, the mark MarkRoundTrip sets; SentSum, the hash of
+// Sent's bytes MarkExposed took, which tells bytes rewritten in their own
+// array since; and Exposed, whether MarkExposed marked the params, without
+// which SentSum is not set. It is small enough for a closure to hold by
+// value.
+type Call struct {
+	Sent, Raw          []byte
+	Arguments, Getters any
+	SentSum            uint64
+	RoundTrip, Exposed bool
+}
+
+// CallOf holds a func(mcp.CallToolParams) Call, the Call of params. Rejoin
+// holds a func(handed mcp.CallToolParams, call Call) mcp.CallToolParams:
+// handed, the params of the request a middleware handed down, with the marks
+// of the call they belong to when the middleware built them, so that they
+// lost those of the call's own; built without Arguments around the call's
+// bytes, they are given the call's too. Both take and return the params by
+// value, which keeps a request on its caller's stack where a pointer handed
+// to a func variable would move it to the heap; the type cannot be named
+// here, so the server asserts each once. Package mcp sets them when it is
+// initialised.
+var CallOf, Rejoin any

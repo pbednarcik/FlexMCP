@@ -95,3 +95,55 @@ func BenchmarkStreamableHTTPToolCallOnDemand(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkStreamableHTTPToolCallTypedExposed drives ServeHTTP with
+// bench/compare's complex call to a typed handler: alone, behind a before-call
+// hook that only reads, behind a tool middleware that only passes the call
+// on, and behind a hook that changes one argument in place, with validation
+// off and on. Every leg but the first is a call whose typed handler compares
+// the arguments with what was sent; the last binds the changed map.
+func BenchmarkStreamableHTTPToolCallTypedExposed(b *testing.B) {
+	for _, leg := range []string{"plain", "hook-reads", "middleware-passes", "hook-in-place"} {
+		for _, validate := range []bool{false, true} {
+			name := leg + "/novalidate"
+			if validate {
+				name = leg + "/validate"
+			}
+			b.Run(name, func(b *testing.B) {
+				opts := []ServerOption{WithToolCapabilities(false)}
+				if validate {
+					opts = append(opts, WithInputSchemaValidation())
+				}
+				switch leg {
+				case "hook-reads", "hook-in-place":
+					hooks := &Hooks{}
+					inPlace := leg == "hook-in-place"
+					hooks.AddBeforeCallTool(func(_ context.Context, _ any, r *mcp.CallToolRequest) {
+						if inPlace {
+							r.GetArguments()["changed"] = true
+						} else {
+							_ = r.GetString("region", "")
+						}
+					})
+					opts = append(opts, WithHooks(hooks))
+				case "middleware-passes":
+					opts = append(opts, WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc { return next }))
+				}
+				srv := NewMCPServer("bench", "1.0.0", opts...)
+				srv.AddTool(mcp.NewToolWithRawSchema("echo", "echoes region", complexRawSchema()),
+					mcp.NewTypedToolHandler(func(_ context.Context, _ mcp.CallToolRequest, a complexTypedArgs) (*mcp.CallToolResult, error) {
+						return mcp.NewToolResultText(a.Region + complexResultFiller), nil
+					}))
+				httpSrv := NewStreamableHTTPServer(srv)
+				body, header := modernToolCall(b, complexArguments())
+				if w := serveOne(httpSrv, body, header); w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), []byte(`"text":"us-east-1`)) {
+					b.Fatalf("leg %s: status %d body %.300s", name, w.Code, w.Body.String())
+				}
+				b.ReportAllocs()
+				for b.Loop() {
+					serveOne(httpSrv, body, header)
+				}
+			})
+		}
+	}
+}

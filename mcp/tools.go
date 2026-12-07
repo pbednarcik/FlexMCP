@@ -79,7 +79,9 @@ type CallToolParams struct {
 	// RawArguments preserves the original JSON bytes for arguments when unmarshaled
 	// from a wire message. This avoids precision loss for integers above 2^53.
 	// Whenever it is set it is written in place of Arguments, so code that changes
-	// decoded Arguments clears or sets RawArguments too.
+	// decoded Arguments clears or sets RawArguments too. BindArguments reads it
+	// unless a hook or middleware changed the decoded arguments (BindArguments
+	// says which wins when both changed).
 	RawArguments json.RawMessage `json:"-"`
 
 	// onDemand, set by the server only while it decodes a call, reports
@@ -93,6 +95,20 @@ type CallToolParams struct {
 	// stand for several of the literals the client sent (see
 	// CallToolRequest.RequireWholeInt). A decode clears it.
 	roundTrip bool
+	// sent is RawArguments as the decode set it, sharing its bytes: what the
+	// map the getters read is compared against to tell whether a hook or
+	// middleware changed it, whatever became of RawArguments since.
+	sent json.RawMessage
+	// sentSum is the hash of sent's bytes as the decode left them, taken
+	// when the call is marked exposed, before any hook runs: sent shares
+	// RawArguments' array, so a hook or middleware that writes the bytes
+	// where they lie changes sent too, and only the sum tells. Set whenever
+	// exposed is.
+	sentSum uint64
+	// exposed is set by the server when a hook or a middleware of its own can
+	// see the call, so that BindArguments makes that comparison. A decode
+	// clears it.
+	exposed bool
 }
 
 // UnmarshalJSON preserves the original arguments JSON while also populating
@@ -124,6 +140,8 @@ func (p *CallToolParams) UnmarshalJSON(data []byte) error {
 	p.RawArguments = nil
 	p.lazy = nil
 	p.roundTrip = false
+	p.sent = nil
+	p.exposed = false
 
 	if len(raw.Arguments) == 0 {
 		return nil
@@ -131,6 +149,7 @@ func (p *CallToolParams) UnmarshalJSON(data []byte) error {
 
 	// The decoder gave raw.Arguments its own copy of the bytes.
 	p.RawArguments = raw.Arguments
+	p.sent = raw.Arguments
 	// The arguments of a tool that reads them on demand are decoded by the
 	// getters; a number out of range fails the decode now, as it does for
 	// any other tool.

@@ -186,8 +186,14 @@ type MCPServer struct {
 	// ServerTool.ArgumentsOnDemand: until then a tools/call is decoded as
 	// json.Unmarshal decodes it, with no tool lookup. readsArgumentsOnDemand
 	// is set, under toolsMu, before it.
-	argumentsOnDemand          atomic.Bool
-	readsArgumentsOnDemand     func(name string) bool
+	argumentsOnDemand      atomic.Bool
+	readsArgumentsOnDemand func(name string) bool
+	// userToolMiddlewares counts the tool and task tool middlewares added
+	// by the user, which can see a call's arguments and change them
+	// (callArgumentsSeen), or hand down a request they built (rejoining); the
+	// server's own, WithRecovery, WithLogger and WithTracer, change nothing
+	// and are not counted.
+	userToolMiddlewares        atomic.Int32
 	toolHandlerMiddlewares     []ToolHandlerMiddleware
 	taskToolHandlerMiddlewares []TaskToolHandlerMiddleware
 	resourceHandlerMiddlewares []ResourceHandlerMiddleware

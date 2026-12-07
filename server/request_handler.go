@@ -346,7 +346,7 @@ func (s *MCPServer) dispatchRequest(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeCallTool(ctx, baseMessage.ID, &request)
+			s.beforeToolCall(ctx, baseMessage.ID, &request)
 			result, err = s.handleToolCallChecked(ctx, baseMessage.ID, request, headersChecked)
 			s.settleToolCall(&request)
 		}

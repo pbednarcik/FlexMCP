@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"hash/maphash"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,17 @@ func init() {
 	argsdecode.MarkRoundTrip = func(params any) {
 		params.(*CallToolParams).roundTrip = true
 	}
+	argsdecode.MarkExposed = func(params any) {
+		p := params.(*CallToolParams)
+		p.exposed = true
+		p.sentSum = maphash.Bytes(holdSeed, p.sent)
+	}
+	argsdecode.CallOf = func(p CallToolParams) argsdecode.Call {
+		return argsdecode.Call{Sent: p.sent, Raw: p.RawArguments, Arguments: p.Arguments, Getters: p.lazy, RoundTrip: p.roundTrip, SentSum: p.sentSum, Exposed: p.exposed}
+	}
+	argsdecode.Rejoin = func(handed CallToolParams, call argsdecode.Call) CallToolParams {
+		return handed.rejoined(call)
+	}
 	argsdecode.Settle = func(params any) {
 		p := params.(*CallToolParams)
 		if p.Arguments == nil && p.lazy != nil && p.lazy.atOnce.Load() {
@@ -38,6 +50,50 @@ func init() {
 			p.lazy = nil
 		}
 	}
+}
+
+// rejoined returns p, the params of the request a middleware handed down,
+// with the marks of call, the call they belong to. Params that still carry
+// its mark are the call's own, or a copy, and stay as they are, a nil a
+// middleware set in Arguments too. Params built field by field lost it:
+// BindArguments would bind their bytes whatever became of the map. They are
+// marked, and unless a decode of their own gave them bytes to compare
+// against, given the bytes the call's decode read with their sum, not the
+// RawArguments a hook may have set since, which are bound when the map still
+// holds what was sent, and the call's round-trip mark. The mark is given
+// whatever map they carry, one the middleware built itself too, whose
+// numbers validation never judged: RequireWholeInt is then stricter than it
+// need be, never laxer. A call no one marked, its middleware added once it
+// was decoded, has its bytes summed here; so have params a decode of their
+// own gave bytes, as they stand, so that bytes a middleware wrote into its
+// own decode before it handed the request down go unnoticed. Built around
+// the call's RawArguments without Arguments, they mean the arguments as
+// they stand, and are first given the call's, so that the getters read them
+// and a change made in place is bound. Params with no Arguments and other
+// bytes, or none, are bound as they are.
+func (p CallToolParams) rejoined(call argsdecode.Call) CallToolParams {
+	if p.exposed {
+		return p
+	}
+	if p.Arguments == nil && p.lazy == nil {
+		if len(call.Raw) == 0 || len(p.RawArguments) != len(call.Raw) || &p.RawArguments[0] != &call.Raw[0] {
+			return p
+		}
+		p.Arguments = call.Arguments
+		p.lazy, _ = call.Getters.(*lazyArguments)
+	}
+	p.exposed = true
+	if len(p.sent) == 0 {
+		p.sent = call.Sent
+		p.sentSum = call.SentSum
+		if !call.Exposed {
+			p.sentSum = maphash.Bytes(holdSeed, p.sent)
+		}
+		p.roundTrip = call.RoundTrip
+	} else {
+		p.sentSum = maphash.Bytes(holdSeed, p.sent)
+	}
+	return p
 }
 
 // lazyArguments holds the arguments of a call whose tool reads them on
@@ -51,6 +107,9 @@ type lazyArguments struct {
 	// atOnce records that a copy of the request was given its Arguments at
 	// once (argsdecode.AtOnce), for argsdecode.Settle to give every other.
 	atOnce atomic.Bool
+	// built is set once value holds the decode, so that a reader that only
+	// compares the map never builds one no getter asked for.
+	built atomic.Bool
 }
 
 // get returns the arguments decoded, decoding them on the first call.
@@ -65,6 +124,7 @@ func (l *lazyArguments) get() any {
 		// (argumentNumbersInRange).
 		_ = json.Unmarshal(l.raw, &l.value)
 	})
+	l.built.Store(true)
 	return l.value
 }
 

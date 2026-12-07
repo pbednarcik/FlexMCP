@@ -99,7 +99,7 @@ func (s *MCPServer) dispatchRequest(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.before{{.HookName}}(ctx, baseMessage.ID, &request)
+			{{ if .Before }}s.{{.Before}}(ctx, baseMessage.ID, &request){{ else }}s.hooks.before{{.HookName}}(ctx, baseMessage.ID, &request){{ end }}
 			result, err = s.{{.HandlerFunc}}(ctx, baseMessage.ID, request{{ if .HeaderCheck }}, headersChecked{{ end }}){{ if .Settle }}
 			s.{{.Settle}}(&request){{ end }}
 		}
