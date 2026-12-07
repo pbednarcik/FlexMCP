@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"reflect"
 	"runtime"
 	"strings"
@@ -424,4 +425,186 @@ func TestStreamableHTTP_AnInitializeCutByCloseHasItsSessionEnded(t *testing.T) {
 		require.NoError(t, trans.Close())
 		assert.Empty(t, deletes.all(), "the DELETEs after Close")
 	})
+}
+
+// The session DELETE carries what every other request of the session
+// carries: the static headers, the header func's and the OAuth token. A
+// server that authorizes each request would otherwise refuse it, and keep
+// the session open.
+func TestStreamableHTTP_TheSessionDeleteCarriesTheSessionsHeaders(t *testing.T) {
+	const target = "https://mcp.example/mcp"
+	var mu sync.Mutex
+	seen := map[string]http.Header{}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		seen[r.Method] = r.Header.Clone()
+		mu.Unlock()
+		if r.Method == http.MethodDelete {
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
+		}
+		return &http.Response{
+			StatusCode:    http.StatusOK,
+			Header:        http.Header{"Content-Type": {"application/json"}, HeaderKeySessionID: {"sess-1"}},
+			Body:          io.NopCloser(strings.NewReader(legacyInitializeBody)),
+			ContentLength: -1,
+			Request:       r,
+		}, nil
+	})}
+	store := NewMemoryTokenStore()
+	require.NoError(t, store.SaveToken(t.Context(), &Token{AccessToken: "tok", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour), Resource: target}))
+	trans, err := NewStreamableHTTP(target,
+		WithHTTPBasicClient(client),
+		WithHTTPHeaders(map[string]string{"X-Static": "static"}),
+		WithHTTPHeaderFunc(func(context.Context) map[string]string { return map[string]string{"X-Func": "func"} }),
+		WithHTTPOAuth(OAuthConfig{TokenStore: store}),
+	)
+	require.NoError(t, err)
+	_, err = trans.SendRequest(t.Context(), JSONRPCRequest{JSONRPC: mcp.JSONRPC_VERSION, ID: mcp.NewRequestId(int64(1)), Method: string(mcp.MethodInitialize)})
+	require.NoError(t, err)
+	require.Equal(t, "sess-1", trans.GetSessionId())
+	require.NoError(t, trans.Close())
+
+	mu.Lock()
+	defer mu.Unlock()
+	post, del := seen[http.MethodPost], seen[http.MethodDelete]
+	require.NotNil(t, post)
+	require.NotNil(t, del, "no DELETE was sent")
+	assert.Equal(t, "sess-1", del.Get(HeaderKeySessionID), "the DELETE's session")
+	for _, h := range []string{"X-Static", "X-Func", "Authorization"} {
+		require.NotEmpty(t, post.Get(h), "the initialize lacks %s", h)
+		assert.Equal(t, post.Get(h), del.Get(h), "the DELETE's %s", h)
+	}
+}
+
+// The session DELETE never sends the token through a proxy that reads it in
+// clear, as no other request does; it goes out without it, so the session is
+// still ended.
+func TestStreamableHTTP_TheSessionDeleteSendsNoTokenThroughAProxyInClear(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(HeaderKeySessionID, "sess-1")
+		_, _ = io.WriteString(w, legacyInitializeBody)
+	}))
+	t.Cleanup(server.Close)
+	var mu sync.Mutex
+	var proxied []string
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		proxied = append(proxied, r.Method+" Authorization="+r.Header.Get("Authorization"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(proxy.Close)
+	proxyURL, err := url.Parse(proxy.URL)
+	require.NoError(t, err)
+	// Only the DELETE goes through the proxy, so the initialize carries the
+	// token and opens the session.
+	client := &http.Client{Transport: &http.Transport{Proxy: func(r *http.Request) (*url.URL, error) {
+		if r.Method == http.MethodDelete {
+			return proxyURL, nil
+		}
+		return nil, nil
+	}}}
+	target := server.URL + "/mcp"
+	store := NewMemoryTokenStore()
+	require.NoError(t, store.SaveToken(t.Context(), &Token{AccessToken: "tok", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour), Resource: target}))
+	trans, err := NewStreamableHTTP(target, WithHTTPBasicClient(client), WithHTTPOAuth(OAuthConfig{TokenStore: store}))
+	require.NoError(t, err)
+	_, err = trans.SendRequest(t.Context(), JSONRPCRequest{JSONRPC: mcp.JSONRPC_VERSION, ID: mcp.NewRequestId(int64(1)), Method: string(mcp.MethodInitialize)})
+	require.NoError(t, err)
+	require.Equal(t, "sess-1", trans.GetSessionId())
+	require.NoError(t, trans.Close())
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"DELETE Authorization="}, proxied, "the requests the proxy received")
+}
+
+// stallingTokenStore holds every token lookup until its context ends.
+type stallingTokenStore struct{}
+
+func (stallingTokenStore) GetToken(ctx context.Context) (*Token, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stallingTokenStore) SaveToken(context.Context, *Token) error { return nil }
+
+// closeWithSession opens a legacy transport on a session it was given, closes
+// it, and returns the headers of the DELETE the server received, or nil.
+func closeWithSession(t *testing.T, opts func(target string) []StreamableHTTPCOption) http.Header {
+	t.Helper()
+	deletes := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			deletes <- r.Header.Clone()
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+	target := server.URL + "/mcp"
+	trans, err := NewStreamableHTTP(target, append([]StreamableHTTPCOption{WithSession("sess-1")}, opts(target)...)...)
+	require.NoError(t, err)
+	trans.SetProtocolVersion(mcp.LATEST_LEGACY_PROTOCOL_VERSION)
+	require.NoError(t, trans.Close())
+	select {
+	case h := <-deletes:
+		return h
+	default:
+		return nil
+	}
+}
+
+// The session DELETE sets its headers in the order every request does: the
+// static headers, then the OAuth token, then the header func's, each
+// replacing what came before under the same name. A token lookup that fails
+// leaves the DELETE without a token, and it still goes out.
+func TestStreamableHTTP_TheSessionDeleteSetsItsHeadersInRequestOrder(t *testing.T) {
+	staticAuth := WithHTTPHeaders(map[string]string{"Authorization": "Bearer static"})
+	funcAuth := WithHTTPHeaderFunc(func(context.Context) map[string]string {
+		return map[string]string{"Authorization": "Bearer func"}
+	})
+	oauth := func(t *testing.T, target string, withToken bool) StreamableHTTPCOption {
+		store := NewMemoryTokenStore()
+		if withToken {
+			require.NoError(t, store.SaveToken(t.Context(), &Token{AccessToken: "tok", TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour), Resource: target}))
+		}
+		return WithHTTPOAuth(OAuthConfig{TokenStore: store})
+	}
+	tests := []struct {
+		name     string
+		opts     func(t *testing.T, target string) []StreamableHTTPCOption
+		wantAuth string
+	}{
+		{"the token replaces a static header", func(t *testing.T, target string) []StreamableHTTPCOption {
+			return []StreamableHTTPCOption{staticAuth, oauth(t, target, true)}
+		}, "Bearer tok"},
+		{"the header func replaces the token", func(t *testing.T, target string) []StreamableHTTPCOption {
+			return []StreamableHTTPCOption{oauth(t, target, true), funcAuth}
+		}, "Bearer func"},
+		{"a failed token lookup still sends the DELETE", func(t *testing.T, target string) []StreamableHTTPCOption {
+			return []StreamableHTTPCOption{oauth(t, target, false)}
+		}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := closeWithSession(t, func(target string) []StreamableHTTPCOption { return tt.opts(t, target) })
+			require.NotNil(t, h, "Close sent no DELETE")
+			assert.Equal(t, "sess-1", h.Get(HeaderKeySessionID))
+			assert.Equal(t, tt.wantAuth, h.Get("Authorization"))
+		})
+	}
+}
+
+// A token lookup that stalls is cut at its own bound, inside the DELETE's,
+// so the DELETE still goes out, without a token, and Close returns early.
+func TestStreamableHTTP_TheSessionDeleteOutlastsAStalledTokenLookup(t *testing.T) {
+	start := time.Now()
+	h := closeWithSession(t, func(string) []StreamableHTTPCOption {
+		return []StreamableHTTPCOption{WithHTTPOAuth(OAuthConfig{TokenStore: stallingTokenStore{}})}
+	})
+	require.NotNil(t, h, "Close sent no DELETE")
+	assert.Equal(t, "sess-1", h.Get(HeaderKeySessionID))
+	assert.Empty(t, h.Get("Authorization"))
+	assert.Less(t, time.Since(start), 4*time.Second, "Close waited past the lookup's bound")
 }

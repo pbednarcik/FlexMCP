@@ -62,6 +62,8 @@ func WithHTTPHeaders(headers map[string]string) StreamableHTTPCOption {
 }
 
 // WithHTTPHeaderFunc sets a function that returns headers for StreamableHTTP requests.
+// It also runs inside Close, for the session DELETE, with a context that
+// DELETE bounds; it must not wait on a lock held while Close is called.
 func WithHTTPHeaderFunc(headerFunc HTTPHeaderFunc) StreamableHTTPCOption {
 	return func(sc *StreamableHTTP) {
 		sc.headerFunc = headerFunc
@@ -385,6 +387,10 @@ func (c *StreamableHTTP) Close() error {
 	return nil
 }
 
+// closeAuthLookupTimeout bounds the token lookup of the session DELETE,
+// within the DELETE's own budget.
+const closeAuthLookupTimeout = 2 * time.Second
+
 // deleteSession ends sessionID on the server with a DELETE, best effort: a
 // failure is logged. It does nothing for an empty ID, or on protocol version
 // 2026-07-28, which removed protocol-level sessions and DELETE with them.
@@ -407,10 +413,34 @@ func (c *StreamableHTTP) deleteSession(sessionID string) {
 			req.Header.Set(HeaderKeyProtocolVersion, version)
 		}
 	}
+	// The DELETE carries what every other request of the session carries, in
+	// the same order: a server that authorizes each request would refuse it
+	// otherwise, and leave the session open.
+	for k, v := range c.headers {
+		req.Header.Set(k, v)
+	}
 
 	// Set custom Host header if provided
 	if c.host != "" {
 		req.Host = c.host
+	}
+	// The token goes as on any request, never to a proxy that reads it in
+	// clear; its lookup, which may refresh it, is bounded so Close is not
+	// held by a token endpoint. Without a token the DELETE goes out anyway.
+	if c.oauthHandler != nil && !tokenProxiedInClear(c.httpClient, req) {
+		lookupCtx, cancelLookup := context.WithTimeout(ctx, closeAuthLookupTimeout)
+		authHeader, err := c.oauthHandler.authorizationHeader(lookupCtx, c.oauthRecipient)
+		cancelLookup()
+		if err != nil {
+			c.logger.Error("failed to get authorization header for close request", "err", err)
+		} else {
+			req.Header.Set("Authorization", authHeader)
+		}
+	}
+	if c.headerFunc != nil {
+		for k, v := range c.headerFunc(ctx) {
+			req.Header.Set(k, v)
+		}
 	}
 	res, err := c.httpClient.Do(req)
 	if err != nil {
