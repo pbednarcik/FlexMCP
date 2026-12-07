@@ -59,7 +59,7 @@ func (s *StreamableHTTPServer) supportedProtocolVersions() []string {
 // requestEra describes which protocol era an incoming HTTP request belongs to.
 type requestEra struct {
 	// modern reports whether the request declared protocol version 2026-07-28
-	// or later.
+	// or later, or named in _meta a version this SDK does not know.
 	modern bool
 	// metaVersion is the version declared in the body's _meta, if any.
 	metaVersion string
@@ -70,8 +70,9 @@ type requestEra struct {
 // detectRequestEra determines the protocol era of a POST request from the
 // version declared in the body's _meta and in the Mcp-Protocol-Version header.
 //
-// A request is modern when either source names 2026-07-28 or later; naming it
-// in only one of the two is a header mismatch, reported separately by
+// A request is modern when either source names 2026-07-28 or later, or its
+// _meta names a version this SDK does not know; naming it in only one of the
+// two is a header mismatch, reported separately by
 // [StreamableHTTPServer.validateModernRequest].
 func detectRequestEra(header http.Header, body []byte) requestEra {
 	// Only the version is read, typed, so no generic _meta map is built for

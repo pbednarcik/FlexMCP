@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -394,6 +395,126 @@ func TestModernProtocol_UnsupportedVersionNegotiation(t *testing.T) {
 	supported := data["supported"].([]any)
 	assert.Equal(t, mcp.LATEST_LEGACY_PROTOCOL_VERSION, supported[0])
 	assert.NotContains(t, supported, mcp.ProtocolVersion20260728)
+}
+
+// postVersioned posts a JSON-RPC request of method whose _meta names
+// metaVersion, with headerVersion in the protocol version header when it is
+// set, and answers the status, the decoded body and the body as sent.
+func postVersioned(t *testing.T, url string, method mcp.MCPMethod, metaVersion, headerVersion string) (int, map[string]any, string) {
+	t.Helper()
+	meta := modernMeta()
+	meta[mcp.MetaKeyProtocolVersion] = metaVersion
+	body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": map[string]any{"_meta": meta}})
+	require.NoError(t, err)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, bytes.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set(mcp.HeaderMethod, string(method))
+	if headerVersion != "" {
+		req.Header.Set(mcp.HeaderProtocolVersion, headerVersion)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	var message map[string]any
+	_ = json.Unmarshal(raw, &message)
+	return resp.StatusCode, message, string(raw)
+}
+
+// A version no revision has, named in _meta and in the header alike, is
+// answered with -32022 and the versions the server supports (Lifecycle.md
+// row 2), wherever it sorts.
+func TestModernProtocol_AnUnknownVersionNamedTwiceIsUnsupported(t *testing.T) {
+	srv := newModernTestServer(t)
+	for _, version := range []string{"v999.0.0", "invalid", "2026-99-99", "1.0.0", "2025-99-99", "0"} {
+		t.Run(version, func(t *testing.T) {
+			status, message, raw := postVersioned(t, srv.URL, mcp.MethodServerDiscover, version, version)
+			require.Equal(t, http.StatusBadRequest, status, "%s", raw)
+			errDetails, _ := message["error"].(map[string]any)
+			require.NotNil(t, errDetails, "%s", raw)
+			assert.Equal(t, float64(mcp.UNSUPPORTED_PROTOCOL_VERSION), errDetails["code"], "%s", raw)
+			data, _ := errDetails["data"].(map[string]any)
+			assert.Equal(t, version, data["requested"], "%s", raw)
+			assert.Contains(t, data["supported"], mcp.ProtocolVersion20260728, "%s", raw)
+		})
+	}
+}
+
+// Only a client on 2026-07-28 or later names a version in _meta, so one no
+// revision has is never served as a legacy request, wherever it sorts: over
+// HTTP it is a header mismatch (-32020) unless the header names it too, and on
+// HandleMessage it is unsupported (-32022). A known legacy version there is
+// still served.
+func TestModernProtocol_AnUnknownMetaVersionIsNeverServed(t *testing.T) {
+	mcpServer := NewMCPServer("modern-test", "1.0.0", WithToolCapabilities(true))
+	mcpServer.AddTool(mcp.NewTool("t"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ran"), nil
+	})
+	srv := httptest.NewServer(NewStreamableHTTPServer(mcpServer))
+	t.Cleanup(srv.Close)
+
+	for _, version := range []string{"1.0.0", "2025-99-99", "2024-13-01", "0", "invalid", "v999.0.0"} {
+		for _, header := range []string{"", mcp.ProtocolVersion20251125, mcp.ProtocolVersion20260728} {
+			t.Run(version+"/header="+header, func(t *testing.T) {
+				status, message, raw := postVersioned(t, srv.URL, mcp.MethodToolsList, version, header)
+				errDetails, _ := message["error"].(map[string]any)
+				require.NotNil(t, errDetails, "served: %d %s", status, raw)
+				assert.Equal(t, float64(mcp.HEADER_MISMATCH), errDetails["code"], "%s", raw)
+				assert.Equal(t, http.StatusBadRequest, status, "%s", raw)
+			})
+		}
+		t.Run(version+"/HandleMessage", func(t *testing.T) {
+			meta := modernMeta()
+			meta[mcp.MetaKeyProtocolVersion] = version
+			body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": mcp.MethodToolsList, "params": map[string]any{"_meta": meta}})
+			require.NoError(t, err)
+			response := mcpServer.HandleMessage(t.Context(), body)
+			out, _ := json.Marshal(response)
+			refusal, ok := response.(mcp.JSONRPCError)
+			require.True(t, ok, "served: %s", out)
+			assert.Equal(t, mcp.UNSUPPORTED_PROTOCOL_VERSION, refusal.Error.Code, "%s", out)
+		})
+	}
+
+	for _, version := range mcp.LegacyProtocolVersions() {
+		t.Run("known "+version, func(t *testing.T) {
+			status, message, raw := postVersioned(t, srv.URL, mcp.MethodToolsList, version, "")
+			require.Equal(t, http.StatusOK, status, "%s", raw)
+			assert.Contains(t, message, "result", "%s", raw)
+		})
+	}
+}
+
+// On HandleMessage, as over HTTP, a version no revision has is refused as
+// unsupported (-32022, Lifecycle.md row 2) before the rest of _meta is
+// checked: a request that also lacks its capabilities, or sends a field of
+// the wrong shape, learns the versions it can use rather than a -32602.
+func TestModernProtocol_AnUnknownVersionIsUnsupportedBeforeItsFieldsAreChecked(t *testing.T) {
+	mcpServer := NewMCPServer("modern-test", "1.0.0", WithToolCapabilities(true))
+	fields := map[string]map[string]any{
+		"no capabilities":            {},
+		"capabilities not an object": {mcp.MetaKeyClientCapabilities: "none"},
+		"an invalid log level":       {mcp.MetaKeyClientCapabilities: map[string]any{}, mcp.MetaKeyLogLevel: "loud"},
+	}
+	for _, version := range []string{"1.0.0", "2025-99-99", "2099-01-01"} {
+		for name, meta := range fields {
+			t.Run(version+"/"+name, func(t *testing.T) {
+				meta := maps.Clone(meta)
+				meta[mcp.MetaKeyProtocolVersion] = version
+				body, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": mcp.MethodToolsList, "params": map[string]any{"_meta": meta}})
+				require.NoError(t, err)
+				response := mcpServer.HandleMessage(t.Context(), body)
+				out, _ := json.Marshal(response)
+				refusal, ok := response.(mcp.JSONRPCError)
+				require.True(t, ok, "served: %s", out)
+				assert.Equal(t, mcp.UNSUPPORTED_PROTOCOL_VERSION, refusal.Error.Code, "%s", out)
+				assert.Contains(t, string(out), `"requested":"`+version+`"`)
+			})
+		}
+	}
 }
 
 func TestModernProtocol_LegacyClientsUnaffected(t *testing.T) {

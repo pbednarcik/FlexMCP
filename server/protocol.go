@@ -18,7 +18,7 @@ import (
 // information so the rest of the server can treat both eras uniformly.
 type RequestProtocolInfo struct {
 	// Modern reports whether the request declared a protocol version of
-	// 2026-07-28 or later in its _meta.
+	// 2026-07-28 or later in its _meta, or a version this SDK does not know.
 	Modern bool
 
 	// ProtocolVersion is the version declared in _meta. It is empty for legacy
@@ -106,12 +106,13 @@ type SessionWithProtocolVersion interface {
 // to.
 //
 // A request belongs to the modern era only when it declares a protocol version
-// of 2026-07-28 or later. Anything else - including a request with no _meta at
-// all - is legacy; both eras are served by the same handlers.
+// of 2026-07-28 or later, or a version this SDK does not know. Anything else -
+// including a request with no _meta at all - is legacy; both eras are served
+// by the same handlers.
 //
-// The returned error is non-nil only when a modern request is malformed: the
-// required client capabilities are missing, or a well-known key holds a value
-// of the wrong shape.
+// The returned error is non-nil only when a modern request in a version this
+// SDK knows is malformed: the required client capabilities are missing, or a
+// well-known key holds a value of the wrong shape.
 func extractRequestProtocolInfo(message json.RawMessage) (*RequestProtocolInfo, error) {
 	// Each key stays raw and is decoded on its own, so a malformed optional
 	// one is ignored.
@@ -189,12 +190,13 @@ func protocolInfoFromMeta(meta requestMeta) (*RequestProtocolInfo, error) {
 }
 
 // readsAsModern reports whether a request whose _meta names version is read
-// as a modern one: version sorts at or after 2026-07-28. That is the order of
-// strings, not [mcp.IsModernProtocol]: a version that is no date but sorts
-// there is read as modern too, and refused as one no revision has (-32022),
-// rather than served as a legacy request.
+// as a modern one: version sorts at or after 2026-07-28, or is one this SDK
+// does not know. Only a client on 2026-07-28 or later names a version there,
+// so a version no revision has is refused as one (-32022, or -32020 over HTTP
+// when the header does not name it too), rather than served as a legacy
+// request, wherever it sorts.
 func readsAsModern(version string) bool {
-	return version >= mcp.ProtocolVersion20260728
+	return version >= mcp.ProtocolVersion20260728 || (version != "" && !mcp.IsValidProtocolVersion(version))
 }
 
 // readProtocolInfo reads the era and protocol info of a request from its
@@ -210,6 +212,12 @@ func readProtocolInfo(meta requestMeta, info *RequestProtocolInfo) error {
 	*info = RequestProtocolInfo{
 		Modern:          true,
 		ProtocolVersion: version,
+	}
+	// A version this SDK does not know is refused as unsupported (-32022,
+	// Lifecycle.md row 2) before any other key is read, as over HTTP: the
+	// client learns the versions it can use, not what else _meta lacks.
+	if !mcp.IsValidProtocolVersion(version) {
+		return nil
 	}
 	info.ClientInfo = meta.ClientInfo.info
 	// A log level, when given, is one of the eight; anything else is an
