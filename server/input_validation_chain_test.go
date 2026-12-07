@@ -482,7 +482,9 @@ func TestInputValidationInsideMiddlewareRawReplacement(t *testing.T) {
 	require.Equal(t, 1, handlers)
 	runs.mu.Lock()
 	defer runs.mu.Unlock()
-	var bound struct{ N float64 }
+	var bound struct {
+		N float64 `json:"n"`
+	}
 	require.NoError(t, runs.handled[0].BindArguments(&bound))
 	assert.Equal(t, float64(11), bound.N, "BindArguments did not read the replaced bytes")
 }

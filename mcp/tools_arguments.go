@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"hash/maphash"
@@ -52,7 +53,10 @@ func (r CallToolRequest) GetRawArguments() any {
 // and the getters read them. Only the server's hooks, middlewares and input
 // validation handler are followed: a tool's own handler that changes the
 // arguments before it calls a typed one must hand it Arguments holding the
-// changed map and RawArguments nil, or the new bytes.
+// changed map and RawArguments nil, or the new bytes. Names match as
+// spelled, as input validation and the getters read them, not
+// case-insensitively as encoding/json matches struct fields; a field tagged
+// `case:ignore` folds again. Otherwise encoding/json's rules apply.
 func (r CallToolRequest) BindArguments(target any) error {
 	if target == nil || reflect.ValueOf(target).Kind() != reflect.Pointer {
 		return errors.New("target must be a non-nil pointer")
@@ -87,7 +91,7 @@ func bindJSON(data []byte, target any) error {
 		}
 		return bindValue(decoded, target)
 	}
-	return json.Unmarshal(data, target)
+	return unmarshalArguments(data, target)
 }
 
 // bindValue binds v, arguments as the getters read them, into target.
@@ -96,7 +100,17 @@ func bindValue(v, target any) error {
 	if err != nil {
 		return fmt.Errorf("failed to marshal arguments: %w", err)
 	}
-	return json.Unmarshal(data, target)
+	return unmarshalArguments(data, target)
+}
+
+// bindOptions are encoding/json's rules, except that a member binds a field
+// only under the field's name as spelled. Joined once: a join per call costs
+// an allocation.
+var bindOptions = jsonv2.JoinOptions(json.DefaultOptionsV1(), jsonv2.MatchCaseInsensitiveNames(false))
+
+// unmarshalArguments decodes data into target as BindArguments binds.
+func unmarshalArguments(data []byte, target any) error {
+	return jsonv2.Unmarshal(data, target, bindOptions)
 }
 
 // changedArguments returns the arguments the getters read and true when a

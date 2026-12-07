@@ -103,6 +103,8 @@ type ElicitationResponse struct {
 
 When `Action` is `accept`, the `Content` field contains the user's response data, which should conform to the `RequestedSchema` from the original request.
 
+The SDK does not check `Content` against `RequestedSchema`. A server that validates it and then binds it into a struct should bind names as spelled, as `BindArguments` does (`encoding/json/v2` with `json.DefaultOptionsV1()` and `jsonv2.MatchCaseInsensitiveNames(false)`): `encoding/json` folds case, so a member the validation never judged can fill a field.
+
 ## Form Mode
 
 Form mode is the default. The server provides a JSON Schema describing the expected input, and the client renders a form for the user.

@@ -12,7 +12,8 @@ type TypedToolHandlerFunc[T any] func(ctx context.Context, request CallToolReque
 // StructuredToolHandlerFunc is a function that handles a tool call with typed arguments and returns structured output
 type StructuredToolHandlerFunc[TArgs any, TResult any] func(ctx context.Context, request CallToolRequest, args TArgs) (TResult, error)
 
-// NewTypedToolHandler creates a ToolHandlerFunc that automatically binds arguments to a typed struct
+// NewTypedToolHandler creates a ToolHandlerFunc that automatically binds arguments to a typed struct.
+// It binds as CallToolRequest.BindArguments does.
 func NewTypedToolHandler[T any](handler TypedToolHandlerFunc[T]) func(ctx context.Context, request CallToolRequest) (*CallToolResult, error) {
 	return func(ctx context.Context, request CallToolRequest) (*CallToolResult, error) {
 		var args T
@@ -24,7 +25,7 @@ func NewTypedToolHandler[T any](handler TypedToolHandlerFunc[T]) func(ctx contex
 }
 
 // NewStructuredToolHandler creates a ToolHandlerFunc that automatically binds arguments to a typed struct
-// and returns structured output. It automatically creates both structured and
+// and returns structured output. It binds as CallToolRequest.BindArguments does. It automatically creates both structured and
 // text content (from the structured output) for backwards compatibility.
 // URLElicitationRequiredError is returned to the server for protocol handling;
 // other execution errors are reported as tool error results.
