@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/pbednarcik/flexmcp/internal/headervalue"
@@ -486,18 +487,55 @@ func bindableProperties(tool *Tool) map[string]headerSchemaProperty {
 // It allocates the reads of each annotated property's types, three maps
 // (each distinct header with its count, each with its lower-cased name, and
 // each lower-cased name with its count), and one lower-cased copy of each
-// distinct header that holds an upper-case letter.
+// distinct header that holds an upper-case letter (see lowerHeaderName).
 func keepBindingHeaders(props map[string]headerSchemaProperty) {
 	headers := map[string]int{}
 	countBindingHeaders(props, headers)
 	lowered := make(map[string]string, len(headers))
 	names := make(map[string]int, len(headers))
 	for header, n := range headers {
-		lower := strings.ToLower(header)
+		lower := lowerHeaderName(header)
 		lowered[header] = lower
 		names[lower] += n
 	}
 	clearSharedHeaders(props, lowered, names)
+}
+
+// lowerHeaderName returns name as strings.ToLower does, in one pass over
+// an ASCII name: one holding no upper-case letter is returned as it is, and
+// one holding some is copied once: the part before its first upper-case
+// letter as it is, the rest lowered through a buffer on the stack. A name
+// with a byte past ASCII is left to strings.ToLower. strings.ToLower writes
+// an ASCII name byte by byte, several times slower on a long header name.
+func lowerHeaderName(name string) string {
+	upper := -1
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= utf8.RuneSelf {
+			return strings.ToLower(name)
+		}
+		if upper < 0 && 'A' <= c && c <= 'Z' {
+			upper = i
+		}
+	}
+	if upper < 0 {
+		return name
+	}
+	var lower strings.Builder
+	lower.Grow(len(name))
+	lower.WriteString(name[:upper])
+	var chunk [256]byte
+	for rest := name[upper:]; len(rest) > 0; {
+		n := copy(chunk[:], rest)
+		for i, c := range chunk[:n] {
+			if 'A' <= c && c <= 'Z' {
+				chunk[i] = c + 'a' - 'A'
+			}
+		}
+		lower.Write(chunk[:n])
+		rest = rest[n:]
+	}
+	return lower.String()
 }
 
 // countBindingHeaders clears the headers of props the validator would not

@@ -908,3 +908,33 @@ func TestParamHeaderIntegerMatchesTheBoundValueExactly(t *testing.T) {
 		}
 	}
 }
+
+// lowerHeaderName lowers a header name as strings.ToLower does, so two
+// names are shared exactly when they were before: an ASCII name, one past
+// ASCII, invalid UTF-8, and letters whose lower case is another length.
+func FuzzLowerHeaderNameIsStringsToLower(f *testing.F) {
+	for _, name := range []string{
+		"", "zone", "Zone", "ZONE", "a-b_C.D~9", "H1" + strings.Repeat("X", 4000),
+		strings.Repeat("a", 300) + strings.Repeat("Zz", 300), strings.Repeat("y", 255) + "Q",
+		"Régión", "RÉGIÓN", "İstanbul", "Kelvin", "ẞ", "\xff", "\x80", "A\xffB", "Z\xc3", "a\x00B",
+	} {
+		f.Add(name)
+	}
+	f.Fuzz(func(t *testing.T, name string) {
+		if got, want := lowerHeaderName(name), strings.ToLower(name); got != want {
+			t.Fatalf("lowerHeaderName(%q) = %q, strings.ToLower gives %q", name, got, want)
+		}
+	})
+}
+
+// A header name holding no upper-case letter is its own lower case, and one
+// holding some is copied once.
+func TestLowerHeaderNameCopiesOnlyANameWithAnUpperCaseLetter(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector allocates")
+	}
+	long := "h1" + strings.Repeat("x", 4000)
+	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = lowerHeaderName(long) }))
+	upper := "H1" + strings.Repeat("X", 4000)
+	assert.Equal(t, 1.0, testing.AllocsPerRun(100, func() { _ = lowerHeaderName(upper) }))
+}
