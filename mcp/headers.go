@@ -235,20 +235,11 @@ func unmarshalHeaderPrimitive(raw json.RawMessage) any {
 }
 
 // headerPrimitiveEqual reports whether a decoded header string equals the
-// JSON-derived body value.
+// JSON-derived body value. An integer compares numerically and exactly, and
+// only from a header spelled as a JSON number (see headervalue.EqualsInteger).
 func headerPrimitiveEqual(headerValue string, bodyValue any) bool {
 	if bodyInt, ok := bodyValue.(int64); ok {
-		headerNum, err := strconv.ParseFloat(headerValue, 64)
-		if err != nil {
-			return false
-		}
-		if math.IsNaN(headerNum) || math.IsInf(headerNum, 0) || headerNum != math.Trunc(headerNum) {
-			return false
-		}
-		if headerNum < minSafeInteger || headerNum > maxSafeInteger {
-			return false
-		}
-		return int64(headerNum) == bodyInt
+		return headervalue.EqualsInteger(headerValue, bodyInt)
 	}
 	expected, ok := primitiveToHeaderString(bodyValue)
 	if !ok {

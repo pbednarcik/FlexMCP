@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -516,4 +517,114 @@ func TestParamHeaders_AMissingCacheEntryFallsBackToTheSchema(t *testing.T) {
 	)
 	errDetails := decodeJSONRPC(t, response)["error"].(map[string]any)
 	assert.Equal(t, float64(mcp.HEADER_MISMATCH), errDetails["code"])
+}
+
+// An integer Mcp-Param-* header binds its body value when spelled as a JSON
+// number, 16.0 and 1.6e1 included. A spelling strconv.ParseFloat alone reads
+// as the same number (a sign, leading zeros, Go's hex floats and digit
+// separators) is a header mismatch, refused with 400 and -32020: a gateway
+// reading the header as a JSON number reads another value or none.
+func TestParamHeaders_IntegerSpelledOutsideJSONIsRejected(t *testing.T) {
+	srv := NewMCPServer("header-test", "1.0.0", WithToolCapabilities(true))
+	srv.AddTool(
+		mcp.NewToolWithRawSchema("query", "", json.RawMessage(`{"type":"object","properties":{"tenant":{"type":"integer","x-mcp-header":"Tenant"}}}`)),
+		func(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText(fmt.Sprintf("tenant %d", request.GetInt("tenant", -1))), nil
+		},
+	)
+	httpServer := httptest.NewServer(NewStreamableHTTPServer(srv))
+	t.Cleanup(httpServer.Close)
+
+	for _, tc := range []struct {
+		value    string
+		accepted bool
+	}{
+		{"16", true},
+		{"16.0", true},
+		{"1.6e1", true},
+		{"0x10p0", false},
+		{"0x1_0p0", false},
+		{"0X10P0", false},
+		{"0x8p1", false},
+		{"+16", false},
+		{"016", false},
+		{"1_6", false},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			response := postWithHeaders(t, httpServer.URL,
+				map[string]any{"tenant": 16},
+				map[string]string{mcp.HeaderParamPrefix + "Tenant": tc.value},
+			)
+			message := decodeJSONRPC(t, response)
+			if tc.accepted {
+				require.Equal(t, http.StatusOK, response.StatusCode, "%v", message)
+				content := message["result"].(map[string]any)["content"].([]any)
+				assert.Equal(t, "tenant 16", content[0].(map[string]any)["text"])
+				return
+			}
+			assert.Equal(t, http.StatusBadRequest, response.StatusCode, "%v", message)
+			errDetails, ok := message["error"].(map[string]any)
+			require.True(t, ok, "no error in %v", message)
+			assert.Equal(t, float64(mcp.HEADER_MISMATCH), errDetails["code"])
+		})
+	}
+}
+
+// An integer Mcp-Param-* header binds when its exact value is the integer
+// the call binds. A header that only rounds to it as a float64 is refused
+// with 400 and -32020, even when the body spells the same inexact value: a
+// gateway reading the header as an exact JSON number reads another value than
+// the tool binds.
+func TestParamHeaders_IntegerMatchesTheBoundValueExactly(t *testing.T) {
+	srv := NewMCPServer("header-test", "1.0.0", WithToolCapabilities(true))
+	srv.AddTool(
+		mcp.NewToolWithRawSchema("query", "", json.RawMessage(`{"type":"object","properties":{"tenant":{"type":"integer","x-mcp-header":"Tenant"}}}`)),
+		mcp.NewTypedToolHandler(func(_ context.Context, _ mcp.CallToolRequest, arguments struct {
+			Tenant int64 `json:"tenant"`
+		}) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText(fmt.Sprintf("tenant %d", arguments.Tenant)), nil
+		}),
+	)
+	httpServer := httptest.NewServer(NewStreamableHTTPServer(srv))
+	t.Cleanup(httpServer.Close)
+	meta, err := json.Marshal(modernMeta())
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		body, header string
+		bound        string // "" for a refused call
+	}{
+		{"16", "16", "tenant 16"},
+		{"16", "16.0", "tenant 16"},
+		{"16", "1.6e1", "tenant 16"},
+		{"16", "160e-1", "tenant 16"},
+		{"0", "-0", "tenant 0"},
+		{"9007199254740991", "9007199254740991", "tenant 9007199254740991"},
+		{"16", "16.000000000000001", ""},
+		{"16", "15.9999999999999999", ""},
+		{"16", "1.6000000000000001e1", ""},
+		{"0", "1e-400", ""},
+		{"0", "-1e-400", ""},
+		{"9007199254740991", "9007199254740990.6", ""},
+		{"16.000000000000001", "16.000000000000001", ""},
+		{"16", "0", ""},
+		{"16", "16e18446744073709551616", ""},
+	} {
+		t.Run(tc.body+" "+tc.header, func(t *testing.T) {
+			body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"query","arguments":{"tenant":` +
+				tc.body + `},"_meta":` + string(meta) + `}}`)
+			response := postRawWithHeaders(t, httpServer.URL, body, map[string]string{mcp.HeaderParamPrefix + "Tenant": tc.header})
+			message := decodeJSONRPC(t, response)
+			if tc.bound != "" {
+				require.Equal(t, http.StatusOK, response.StatusCode, "%v", message)
+				content := message["result"].(map[string]any)["content"].([]any)
+				assert.Equal(t, tc.bound, content[0].(map[string]any)["text"])
+				return
+			}
+			assert.Equal(t, http.StatusBadRequest, response.StatusCode, "%v", message)
+			errDetails, ok := message["error"].(map[string]any)
+			require.True(t, ok, "no error in %v", message)
+			assert.Equal(t, float64(mcp.HEADER_MISMATCH), errDetails["code"])
+		})
+	}
 }

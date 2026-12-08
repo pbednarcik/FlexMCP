@@ -812,3 +812,74 @@ func TestParamHeaderIntegerAndBooleanValuesMustAgreeWithTheBody(t *testing.T) {
 		})
 	}
 }
+
+// An integer header matches its body value when spelled as a JSON number,
+// 16.0 and 1.6e1 included. strconv.ParseFloat alone also reads a sign,
+// leading zeros, Go's hex floats and digit separators as 16, where a gateway
+// reading the header as a JSON number reads another value or none.
+func TestParamHeaderIntegerMatchesOnlyAsAJSONNumber(t *testing.T) {
+	tool := &Tool{
+		Name:           "t",
+		RawInputSchema: json.RawMessage(`{"type":"object","properties":{"tenant":{"type":"integer","x-mcp-header":"Tenant"}}}`),
+	}
+	params := json.RawMessage(`{"name":"t","arguments":{"tenant":16}}`)
+	for value, accepted := range map[string]bool{
+		"16": true, "16.0": true, "1.6e1": true, "160e-1": true, "=?base64?MS42ZTE=?=": true,
+		"+16": false, "016": false, "0x10p0": false, "0X10P0": false, "0x1_0p0": false, "0x8p1": false,
+		"16.": false, ".16e2": false, "1_6": false, "=?base64?MHgxMHAw?=": false,
+	} {
+		header := http.Header{}
+		header.Set(HeaderParamPrefix+"Tenant", value)
+		err := ValidateParamHeaders(header.Get, tool, params)
+		if accepted {
+			assert.NoError(t, err, "header %q", value)
+			continue
+		}
+		if assert.Error(t, err, "header %q", value) {
+			assert.True(t, IsHeaderMismatch(err), "header %q: expected a header mismatch, got %v", value, err)
+			assert.ErrorContains(t, err, "does not match", "header %q", value)
+		}
+	}
+}
+
+// An integer header matches when its exact value is the integer the call
+// binds: 16.000000000000001 rounds to 16 as a float64, but a gateway reading
+// the header as an exact JSON number reads another value. That holds when the
+// body spells the same inexact value, since the call binds 16.
+func TestParamHeaderIntegerMatchesTheBoundValueExactly(t *testing.T) {
+	tool := &Tool{
+		Name:           "t",
+		RawInputSchema: json.RawMessage(`{"type":"object","properties":{"tenant":{"type":"integer","x-mcp-header":"Tenant"}}}`),
+	}
+	for _, tc := range []struct {
+		body, header string
+		accepted     bool
+	}{
+		{"16", "16", true},
+		{"16", "16.0", true},
+		{"16", "1.6e1", true},
+		{"16", "160e-1", true},
+		{"0", "-0", true},
+		{"9007199254740991", "9007199254740991", true},
+		{"16", "16.000000000000001", false},
+		{"16", "15.9999999999999999", false},
+		{"16", "1.6000000000000001e1", false},
+		{"0", "1e-400", false},
+		{"0", "-1e-400", false},
+		{"9007199254740991", "9007199254740990.6", false},
+		{"16.000000000000001", "16.000000000000001", false},
+	} {
+		params := json.RawMessage(`{"name":"t","arguments":{"tenant":` + tc.body + `}}`)
+		header := http.Header{}
+		header.Set(HeaderParamPrefix+"Tenant", tc.header)
+		err := ValidateParamHeaders(header.Get, tool, params)
+		if tc.accepted {
+			assert.NoError(t, err, "body %s, header %q", tc.body, tc.header)
+			continue
+		}
+		if assert.Error(t, err, "body %s, header %q", tc.body, tc.header) {
+			assert.True(t, IsHeaderMismatch(err), "body %s, header %q: expected a header mismatch, got %v", tc.body, tc.header, err)
+			assert.ErrorContains(t, err, "does not match", "body %s, header %q", tc.body, tc.header)
+		}
+	}
+}

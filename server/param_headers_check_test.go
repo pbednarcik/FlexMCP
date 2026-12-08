@@ -136,6 +136,9 @@ var headerWalkHeaderSets = []map[string][]string{
 	{"Count": {"-0"}, "Region": {"us\"east"}, "C": {"=?base64?eA==?="}},
 	// us-east-1 and U+FFFD, which json.Unmarshal reads invalid UTF-8 as.
 	{"Region": {"=?base64?dXMtZWFzdC0x77+9?="}, "Count": {"42"}},
+	// 42 as strconv.ParseFloat reads it and a JSON number does not.
+	{"Region": {"us-east-1"}, "Count": {"+42"}, "Dry": {"true"}, "Zone": {"b"}, "rack": {"r1"}, "C": {"x"}},
+	{"Region": {"us-east-1"}, "Count": {"0x2Ap0"}, "Dry": {"true"}, "Zone": {"b"}, "C": {"x"}},
 }
 
 func headerWalkHeaders(set map[string][]string) http.Header {

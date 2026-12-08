@@ -127,8 +127,8 @@ const (
 	maxWalkBindings = 64
 	// maxKeptUnquote bounds the escape buffer a pooled walker keeps.
 	maxKeptUnquote = 64 << 10
-	// maxSafeInteger bounds the integers a header carries, as mcp's own
-	// check does: those a float64 holds exactly.
+	// maxSafeInteger bounds the body integer a header binds to, as mcp's
+	// own check does: one a float64 holds exactly.
 	maxSafeInteger = 1<<53 - 1
 )
 
@@ -424,7 +424,9 @@ func (w *paramHeaderWalker) compare(headers http.Header, bindings []headerBindin
 
 // equal reports what mcp's own check finds for a decoded header and the body
 // value raw: whether raw is a string, a boolean or a safe integer, and
-// whether the header carries it. An integer compares numerically.
+// whether the header carries it. An integer compares numerically and
+// exactly, and only from a header spelled as a JSON number (see
+// headervalue.EqualsInteger).
 func (w *paramHeaderWalker) equal(header string, raw []byte) (equal, primitive bool) {
 	switch raw[0] {
 	case '"':
@@ -439,11 +441,7 @@ func (w *paramHeaderWalker) equal(header string, raw []byte) (equal, primitive b
 	if err != nil || !safeInteger(body) {
 		return false, false
 	}
-	value, err := strconv.ParseFloat(header, 64)
-	if err != nil || !safeInteger(value) {
-		return false, true
-	}
-	return int64(value) == int64(body), true
+	return headervalue.EqualsInteger(header, int64(body)), true
 }
 
 // safeInteger reports whether f is an integer a float64 holds exactly.
