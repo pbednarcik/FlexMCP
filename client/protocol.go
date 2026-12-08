@@ -593,6 +593,10 @@ func (c *Client) rememberTools(tools []mcp.Tool) {
 // budget counted as toolBytes counts (see paramheaders.BindingsWithin).
 var bindingsWithin = paramheaders.BindingsWithin.(func(*mcp.Tool, int) ([]mcp.ParamHeaderBinding, bool))
 
+// mayHoldHeader reports whether a tool's input schema could hold an
+// x-mcp-header key: one that cannot binds nothing (see paramheaders.MayHold).
+var mayHoldHeader = paramheaders.MayHold.(func(*mcp.Tool) bool)
+
 // toolBindings returns, by name, the header bindings of the tools that have
 // any: a tool without bindings mirrors no header, so nothing is kept for it.
 // It stops at maxKnownTools distinct names, and skips a tool that would take
@@ -601,15 +605,21 @@ var bindingsWithin = paramheaders.BindingsWithin.(func(*mcp.Tool, int) ([]mcp.Pa
 // not fit; an earlier listing is not read. A tool's bindings are counted
 // before they are built, and built only when they fit what is left of the
 // budget, so whatever the server lists, what is built is kept, and a page
-// builds at most maxKnownToolBytes of bindings.
+// builds at most maxKnownToolBytes of bindings. The tools before the first
+// whose schema could hold an annotation bind nothing, and a page of only
+// such tools is not indexed at all.
 func toolBindings(tools []mcp.Tool) map[string][]mcp.ParamHeaderBinding {
-	last := make(map[string]int, len(tools))
-	for i := range tools {
+	first := 0
+	for first < len(tools) && !mayHoldHeader(&tools[first]) {
+		first++
+	}
+	last := make(map[string]int, len(tools)-first)
+	for i := first; i < len(tools); i++ {
 		last[tools[i].Name] = i
 	}
 	var bindings map[string][]mcp.ParamHeaderBinding
 	size := 0
-	for i := range tools {
+	for i := first; i < len(tools); i++ {
 		name := tools[i].Name
 		if last[name] != i {
 			continue

@@ -780,6 +780,23 @@ func TestParamHeaderAnnotationsNotLookedForInASchemaWithoutTheKey(t *testing.T) 
 	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = GenerateParamHeaders(tool, params) }))
 }
 
+// A structured schema whose maps hold no x-mcp-header key, as a client
+// decodes a listed tool's, is not encoded to look for one: validating it
+// and reading its bindings allocate nothing, though a value names the key.
+func TestParamHeaderAnnotationsNotLookedForInAStructuredSchemaWithoutTheKey(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector allocates")
+	}
+	var tool Tool
+	require.NoError(t, json.Unmarshal([]byte(`{"name":"t","inputSchema":{"type":"object","title":"x-mcp-header",`+
+		`"$defs":{"d":{"type":"string"}},"properties":{"a":{"type":"string","description":"x-mcp-header","enum":["x",1.5,true,null]},`+
+		`"o":{"type":"object","properties":{"b":{"type":"integer"}}}},"additionalProperties":{"type":"string"}}}`), &tool))
+	require.Empty(t, tool.RawInputSchema, "the schema is structured")
+	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = ValidateParamHeaderAnnotations(&tool) }))
+	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = ExtractParamHeaderBindings(&tool) }))
+	assert.Zero(t, testing.AllocsPerRun(100, func() { _, _ = extractParamHeaderBindingsWithin(&tool, testBindingBudget) }))
+}
+
 // TestParamHeaderIntegerAndBooleanValuesMustAgreeWithTheBody pins how a
 // mirrored integer or boolean is compared: the header is read as a number,
 // so a fraction of zero is the same integer, while a real fraction, text,

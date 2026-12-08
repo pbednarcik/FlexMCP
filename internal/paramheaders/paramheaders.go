@@ -13,3 +13,8 @@ package paramheaders
 // level take the square of its depth. The types cannot be named here, so the
 // client asserts it once. Package mcp sets it when it is initialised.
 var BindingsWithin any
+
+// MayHold is mcp's mayHoldParamHeaderTool, a func(*mcp.Tool) bool: false
+// when a tool's input schema cannot hold an x-mcp-header key, so it binds
+// nothing and the client indexes no listing for it.
+var MayHold any

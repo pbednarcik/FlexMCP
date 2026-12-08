@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"testing"
@@ -73,34 +75,12 @@ func allocatedOnce(f func()) uint64 {
 	return after.TotalAlloc - before.TotalAlloc
 }
 
-// readingCost is what reading the schemas of definitions allocates as a
-// listing reads their bindings, with no binding to count or build: they are
-// read in one run, as a listing reads them, with their annotations renamed
-// so that none binds. That is all a listing pays before it counts a schema's
-// bindings unless the schema's annotations are tolerated (see
-// toleratedReadingCost). As nothing binds, it holds no build even where the
-// bindings would be built before they are counted.
+// readingCost is what a listing allocates reading the schemas of
+// definitions before it builds any binding: each read whole, prepared when
+// its annotations are tolerated, and its bindings counted against a budget
+// of no bytes, which builds none of them. They are read in one run, as a
+// listing reads them.
 func readingCost(t *testing.T, definitions ...string) uint64 {
-	t.Helper()
-	shadows := make([]string, len(definitions))
-	for i, definition := range definitions {
-		shadows[i] = strings.ReplaceAll(definition, `"x-mcp-header"`, `"x-mcp-header-off"`)
-	}
-	tools := listedTools(t, shadows...)
-	return allocatedOnce(func() {
-		for i := range tools {
-			_, _ = bindingsWithin(&tools[i], maxKnownToolBytes)
-		}
-	})
-}
-
-// toleratedReadingCost is readingCost for definitions whose annotations are
-// tolerated, as their schemas hold a boolean subschema: reading them also
-// prepares them, reading each annotated property's types and counting the
-// header names that may bind, which needs the annotations in place. So they
-// are read as they are, within a budget of no bytes, which builds none of
-// their bindings.
-func toleratedReadingCost(t *testing.T, definitions ...string) uint64 {
 	t.Helper()
 	tools := listedTools(t, definitions...)
 	return allocatedOnce(func() {
@@ -109,6 +89,52 @@ func toleratedReadingCost(t *testing.T, definitions ...string) uint64 {
 		}
 	})
 }
+
+// headerNames matches an x-mcp-header annotation whose header name is a
+// string without escapes, as every definition here writes it.
+var headerNames = regexp.MustCompile(`"x-mcp-header":("[^"\\]*")`)
+
+// checkedReadingCost is readingCost for definitions whose annotations are
+// not tolerated, checked to hold no build: reading them is no more than
+// reading their shadows, in which each annotation's header name is wrapped
+// in an array, give or take readingNoise. A shadow is read whole, its
+// annotations too, each a little dearer to decode than the name alone, and
+// none of them binds, so reading it builds nothing even where bindings
+// would be built before they are counted. Both are read from emptied pools
+// (see readFromEmptyPools), so that neither is served what the other left.
+func checkedReadingCost(t *testing.T, definitions ...string) uint64 {
+	t.Helper()
+	shadows := make([]string, len(definitions))
+	for i, definition := range definitions {
+		shadows[i] = headerNames.ReplaceAllString(definition, `"x-mcp-header":[$1]`)
+	}
+	shadow := readFromEmptyPools(listedTools(t, shadows...), maxKnownToolBytes)
+	read := readFromEmptyPools(listedTools(t, definitions...), 0)
+	require.LessOrEqual(t, read, shadow+readingNoise, "reading the schemas builds no binding")
+	return readingCost(t, definitions...)
+}
+
+// readFromEmptyPools is what reading tools allocates, their bindings built
+// within budget bytes, from pools emptied by two collections: the first
+// sets aside what the pools hold, the second frees it. No collection runs
+// during the read, so none takes from the pools what the read put in them,
+// and each read fills them alike.
+func readFromEmptyPools(tools []mcp.Tool, budget int) uint64 {
+	runtime.GC()
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	return allocatedOnce(func() {
+		for i := range tools {
+			_, _ = bindingsWithin(&tools[i], budget)
+		}
+	})
+}
+
+// readingNoise is how far a read from emptied pools may come above its
+// shadow's. It comes below it: by the same bytes run after run on one
+// schema, and by 2 MiB or more on each page here, varying by up to 4 MiB
+// from run to run. A read that built a tool's bindings would come above by
+// them.
+const readingNoise = 1 << 20
 
 // pageCeiling is what toolBindings may allocate on a page whose schemas cost
 // reading to read: that, and one budget of bindings built and kept, with as
@@ -133,7 +159,7 @@ func pageCost(t *testing.T, definitions ...string) (map[string][]mcp.ParamHeader
 	for name, bindings := range kept {
 		size += toolBytes(name, bindings)
 	}
-	t.Logf("%d tools: allocated %d KB, reading them without annotations %d KB; kept %d tools of %d KB",
+	t.Logf("%d tools: allocated %d KB, reading them %d KB; kept %d tools of %d KB",
 		len(tools), allocated>>10, readingCost(t, definitions...)>>10, len(kept), size>>10)
 	return kept, allocated
 }
@@ -153,7 +179,7 @@ func TestAListingPastTheByteBudgetCostsWhatReadingItCosts(t *testing.T) {
 	}
 	kept, allocated := pageCost(t, definitions...)
 	assert.Empty(t, kept, "no tool fits the budget")
-	assert.LessOrEqual(t, allocated, pageCeiling(readingCost(t, definitions...)), "a page of %d tools past the budget", deep)
+	assert.LessOrEqual(t, allocated, pageCeiling(checkedReadingCost(t, definitions...)), "a page of %d tools past the budget", deep)
 }
 
 // The costliest page per wire byte is one of tools each just past the byte
@@ -169,7 +195,7 @@ func TestAPageJustPastTheByteBudgetBuildsNoBindings(t *testing.T) {
 	}
 	kept, allocated := pageCost(t, definitions...)
 	assert.Empty(t, kept, "no tool fits the budget")
-	assert.LessOrEqual(t, allocated, pageCeiling(readingCost(t, definitions...)), "a page of tools just past the budget")
+	assert.LessOrEqual(t, allocated, pageCeiling(checkedReadingCost(t, definitions...)), "a page of tools just past the budget")
 }
 
 // The byte budget counts a tool's name too: tools whose bindings fit the
@@ -189,7 +215,7 @@ func TestToolsWhoseNamesTakeThemPastTheByteBudgetAreNotBuilt(t *testing.T) {
 	}
 	kept, allocated := pageCost(t, definitions...)
 	assert.Empty(t, kept, "no tool fits the budget")
-	assert.LessOrEqual(t, allocated, pageCeiling(readingCost(t, definitions...)), "a page of long-named tools")
+	assert.LessOrEqual(t, allocated, pageCeiling(checkedReadingCost(t, definitions...)), "a page of long-named tools")
 }
 
 // toleratedTool is the definition of a tool called name whose annotations are
@@ -217,7 +243,7 @@ func TestAToleratedPageBuildsOnlyTheBindingsItKeeps(t *testing.T) {
 	kept, allocated := pageCost(t, definitions...)
 	assert.Len(t, kept, len(definitions), "each tool keeps its zone")
 	assert.Equal(t, []mcp.ParamHeaderBinding{{Path: []string{"zone"}, Header: "Zone"}}, kept["t000"])
-	assert.LessOrEqual(t, allocated, pageCeiling(toleratedReadingCost(t, definitions...)), "a page of tolerated tools")
+	assert.LessOrEqual(t, allocated, pageCeiling(readingCost(t, definitions...)), "a page of tolerated tools")
 }
 
 // A tolerated tool's preparation reads the types of each annotated property
@@ -250,7 +276,7 @@ func TestAToleratedPageCostsWhatPreparingItCosts(t *testing.T) {
 				definitions[i] = tool(fmt.Sprintf("t%03d", i))
 			}
 			_, allocated := pageCost(t, definitions...)
-			assert.LessOrEqual(t, allocated, pageCeiling(toleratedReadingCost(t, definitions...)), "a page of %s", name)
+			assert.LessOrEqual(t, allocated, pageCeiling(readingCost(t, definitions...)), "a page of %s", name)
 		})
 	}
 }
@@ -283,7 +309,7 @@ func TestBindingsThatFitAreBuiltInWhatTheyTake(t *testing.T) {
 		definition := wideTool("w", 110000, `"string"`, false)
 		kept, allocated := pageCost(t, definition)
 		require.Len(t, kept["w"], 110000)
-		assert.LessOrEqual(t, allocated, pageCeiling(readingCost(t, definition)), "one tool of 110000 bindings")
+		assert.LessOrEqual(t, allocated, pageCeiling(checkedReadingCost(t, definition)), "one tool of 110000 bindings")
 	})
 	t.Run("a tolerated page of wide tools", func(t *testing.T) {
 		definitions := make([]string, 64)
@@ -293,7 +319,7 @@ func TestBindingsThatFitAreBuiltInWhatTheyTake(t *testing.T) {
 		kept, allocated := pageCost(t, definitions...)
 		require.NotEmpty(t, kept)
 		require.Less(t, len(kept), len(definitions), "the budget is taken")
-		assert.LessOrEqual(t, allocated, pageCeiling(toleratedReadingCost(t, definitions...)), "a tolerated page of wide tools")
+		assert.LessOrEqual(t, allocated, pageCeiling(readingCost(t, definitions...)), "a tolerated page of wide tools")
 	})
 }
 
@@ -312,7 +338,7 @@ func TestAPageListingOneNameOftenBuildsItsBindingsOnce(t *testing.T) {
 	kept, allocated := pageCost(t, definitions...)
 	assert.Len(t, kept, 1)
 	assert.Contains(t, kept, "t000")
-	limit := pageCeiling(readingCost(t, definitions[0]))
+	limit := pageCeiling(checkedReadingCost(t, definitions[0]))
 	assert.LessOrEqual(t, allocated, limit, "a page listing one name %d times", len(definitions))
 }
 
@@ -330,7 +356,7 @@ func TestToolsPastWhatIsLeftOfTheByteBudgetAreNotBuilt(t *testing.T) {
 	}
 	kept, allocated := pageCost(t, definitions...)
 	assert.Equal(t, []string{"big"}, slices.Collect(maps.Keys(kept)), "only the first tool fits")
-	assert.LessOrEqual(t, allocated, pageCeiling(readingCost(t, definitions...)), "a page past what is left of the budget")
+	assert.LessOrEqual(t, allocated, pageCeiling(checkedReadingCost(t, definitions...)), "a page past what is left of the budget")
 }
 
 // A schema holding a boolean subschema is tolerated: it binds only the
@@ -407,6 +433,23 @@ func TestAToolPastTheByteBudgetIsListedButNotKept(t *testing.T) {
 	assert.False(t, knows(c, "deep"), "the tool past the budget is not kept")
 	assert.True(t, knows(c, "a"))
 	countedToolBytes(t, c)
+}
+
+// A page of tools whose schemas hold no x-mcp-header key costs the tool
+// cache nothing: no schema is encoded to look for one, and no listing is
+// indexed.
+func TestAPageWithoutAnnotationsCostsTheToolCacheNothing(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector allocates")
+	}
+	definitions := make([]string, 50)
+	for i := range definitions {
+		definitions[i] = fmt.Sprintf(`{"name":"tool%03d","inputSchema":{"type":"object",`+
+			`"properties":{"region":{"type":"string","description":"the region"},"zone":{"type":"string"}},"required":["region"]}}`, i)
+	}
+	tools := listedTools(t, definitions...)
+	require.Empty(t, toolBindings(tools))
+	assert.Zero(t, testing.AllocsPerRun(100, func() { _ = toolBindings(tools) }))
 }
 
 // A page of ordinary tools, a few bindings each, costs 305 allocations, each

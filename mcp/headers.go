@@ -429,7 +429,69 @@ func mayHoldParamHeader(schema []byte) bool {
 	return bytes.Contains(schema, paramHeaderKey) || bytes.Contains(schema, []byte(`\u`))
 }
 
-func init() { paramheaders.BindingsWithin = extractParamHeaderBindingsWithin }
+// paramHeaderKeyVisits is the most values mayHoldParamHeaderTool looks
+// through: past them it answers that the schema could hold the key, and the
+// schema is encoded and read as before. It bounds the walk over a schema
+// built with a cycle, or with values shared so often that encoding would
+// repeat them without end.
+const paramHeaderKeyVisits = 1 << 20
+
+// paramHeaderKeyDepth is the deepest mayHoldParamHeaderTool looks, as deep
+// as encoding/json decodes: a value nested deeper was built in Go, and the
+// schema is encoded and read as before. It bounds the walk's stack over a
+// cycle, which the visits alone would let reach a frame per visit.
+const paramHeaderKeyDepth = 10000
+
+// mayHoldParamHeaderTool reports whether tool's input schema could hold an
+// x-mcp-header key, without encoding it. A raw schema could: its bytes are
+// looked through by mayHoldParamHeader. A structured one could only where
+// the maps its keywords hold name the key, or where they hold a value of a
+// type a decoded schema does not have, which is not looked into. A schema
+// that cannot hold the key holds no annotation: nothing in it is checked or
+// bound. It allocates nothing.
+func mayHoldParamHeaderTool(tool *Tool) bool {
+	if len(tool.RawInputSchema) > 0 {
+		return true
+	}
+	schema := &tool.InputSchema
+	visits := paramHeaderKeyVisits
+	return mayHoldParamHeaderIn(schema.AdditionalFields, 1, &visits) || mayHoldParamHeaderIn(schema.Properties, 1, &visits) ||
+		mayHoldParamHeaderIn(schema.Defs, 1, &visits) || mayHoldParamHeaderIn(schema.AdditionalProperties, 1, &visits)
+}
+
+// mayHoldParamHeaderIn reports whether value, as a decoded schema holds it,
+// could hold an x-mcp-header key: a map naming it, a map or slice holding a
+// value that could, a value of any other type, or a walk past *visits or
+// deeper than paramHeaderKeyDepth, value standing depth levels down.
+func mayHoldParamHeaderIn(value any, depth int, visits *int) bool {
+	if *visits--; *visits < 0 || depth > paramHeaderKeyDepth {
+		return true
+	}
+	switch value := value.(type) {
+	case nil, string, bool, float64, json.Number:
+		return false
+	case map[string]any:
+		for key, child := range value {
+			if key == "x-mcp-header" || mayHoldParamHeaderIn(child, depth+1, visits) {
+				return true
+			}
+		}
+		return false
+	case []any:
+		for _, child := range value {
+			if mayHoldParamHeaderIn(child, depth+1, visits) {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func init() {
+	paramheaders.BindingsWithin = extractParamHeaderBindingsWithin
+	paramheaders.MayHold = mayHoldParamHeaderTool
+}
 
 // ExtractParamHeaderBindings returns a binding for every property in the
 // tool's input schema carrying an x-mcp-header annotation, at any nesting
@@ -459,7 +521,7 @@ func extractParamHeaderBindingsWithin(tool *Tool, budget int) ([]ParamHeaderBind
 // tolerated (see errBooleanSubschema), it clears the headers that do not
 // bind (see keepBindingHeaders).
 func bindableProperties(tool *Tool) map[string]headerSchemaProperty {
-	if tool == nil {
+	if tool == nil || !mayHoldParamHeaderTool(tool) {
 		return nil
 	}
 	schema, err := inputSchemaJSON(tool)
@@ -684,7 +746,8 @@ func (w *paramHeaderWalk) collect(props map[string]headerSchemaProperty) {
 //
 // Servers MUST reject tool definitions that violate these constraints.
 func ValidateParamHeaderAnnotations(tool *Tool) error {
-	if tool == nil {
+	if tool == nil || !mayHoldParamHeaderTool(tool) {
+		// A schema that cannot hold the key has no annotation to check.
 		return nil
 	}
 	data, err := inputSchemaJSON(tool)

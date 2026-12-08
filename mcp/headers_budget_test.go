@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/rand/v2"
+	"regexp"
+	"runtime/debug"
 	"strings"
 	"testing"
 	"unsafe"
@@ -265,4 +268,138 @@ func TestParamHeaderBindingsWithinTheLargestBudgetAreTheWholeOnes(t *testing.T) 
 			assert.Equal(t, whole, largest, name)
 		}
 	}
+}
+
+// encodedTwin is tool with its structured input schema encoded as the raw
+// one, as validation and the bindings read it when its maps may hold the
+// key; nil when it does not encode.
+func encodedTwin(t *testing.T, tool *Tool) *Tool {
+	t.Helper()
+	raw, err := json.Marshal(tool.InputSchema)
+	if err != nil {
+		return nil
+	}
+	return &Tool{Name: tool.Name, RawInputSchema: raw}
+}
+
+// verdictsAgree checks that tool and twin are refused alike, over runs
+// walked in Go's map order, and bind the same headers; a nil twin neither
+// refuses nor binds. Which property a refusal names depends on that order,
+// so only whether each run refuses is compared: a tool that may hold the key
+// is read from the same bytes as its twin.
+func verdictsAgree(t *testing.T, name string, tool, twin *Tool) {
+	t.Helper()
+	for range 16 {
+		refused := ValidateParamHeaderAnnotations(tool) != nil
+		require.Equal(t, twin != nil && ValidateParamHeaderAnnotations(twin) != nil, refused, name)
+	}
+	var bound []ParamHeaderBinding
+	if twin != nil {
+		bound = ExtractParamHeaderBindings(twin)
+	}
+	require.Equal(t, sortedBindings(bound), sortedBindings(ExtractParamHeaderBindings(tool)), name)
+	within, ok := extractParamHeaderBindingsWithin(tool, testBindingBudget)
+	require.True(t, ok, name)
+	require.Equal(t, sortedBindings(bound), sortedBindings(within), name)
+}
+
+// A structured schema is looked through for the key before it is encoded,
+// and one that cannot hold it is neither encoded nor read: the verdicts are
+// those of its encoding read as before, on every shape, the key kept or
+// renamed at random wherever it stands, and on schemas built in Go with
+// values a decoded schema does not have.
+func TestParamHeaderKeyWalkAgreesWithTheEncodedSchema(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1208, 2))
+	key := regexp.MustCompile(`"x-mcp-header"`)
+	unread := 0
+	for name, raw := range countShapes() {
+		for variant := range 17 {
+			schema := raw
+			if variant > 0 {
+				schema = key.ReplaceAllStringFunc(raw, func(k string) string {
+					if rng.IntN(2) == 0 {
+						return `"x-mcp-headex"`
+					}
+					return k
+				})
+			}
+			var tool Tool
+			if json.Unmarshal([]byte(`{"name":"t","inputSchema":`+schema+`}`), &tool) != nil {
+				continue
+			}
+			require.Empty(t, tool.RawInputSchema, name)
+			if !mayHoldParamHeaderTool(&tool) {
+				unread++
+			}
+			verdictsAgree(t, fmt.Sprintf("%s, variant %d", name, variant), &tool, encodedTwin(t, &tool))
+		}
+	}
+	assert.Greater(t, unread, 100, "schemas the walk found without the key")
+
+	cycle := map[string]any{"type": "object"}
+	cycle["self"] = cycle
+	built := map[string]*Tool{
+		"a raw property": {Name: "t", InputSchema: ToolInputSchema{Type: "object",
+			Properties: map[string]any{"a": json.RawMessage(`{"type":"string","x-mcp-header":"A"}`)}}},
+		"a typed map": {Name: "t", InputSchema: ToolInputSchema{Type: "object",
+			Properties: map[string]any{"a": map[string]string{"type": "string", "x-mcp-header": "A"}}}},
+		"a cycle": {Name: "t", InputSchema: ToolInputSchema{Type: "object", AdditionalFields: cycle}},
+		"a key under a slice": {Name: "t", InputSchema: ToolInputSchema{Type: "object",
+			AdditionalFields: map[string]any{"allOf": []any{map[string]any{"x-mcp-header": "X"}}}}},
+		"a key under $defs": {Name: "t", InputSchema: ToolInputSchema{Type: "object",
+			Defs: map[string]any{"d": map[string]any{"x-mcp-header": "X"}}}},
+		"a key under additionalProperties": {Name: "t", InputSchema: ToolInputSchema{Type: "object",
+			AdditionalProperties: map[string]any{"x-mcp-header": "X"}}},
+		"a key on the root": {Name: "t", InputSchema: ToolInputSchema{Type: "object",
+			AdditionalFields: map[string]any{"x-mcp-header": "X"}}},
+		"a key past the walk's visits": {Name: "t", InputSchema: ToolInputSchema{Type: "object",
+			AdditionalFields: map[string]any{"allOf": append(make([]any, paramHeaderKeyVisits), map[string]any{"x-mcp-header": "X"})}}},
+	}
+	for name, tool := range built {
+		verdictsAgree(t, name, tool, encodedTwin(t, tool))
+	}
+	for _, name := range []string{"a raw property", "a key under a slice", "a key under $defs", "a key under additionalProperties", "a key on the root", "a key past the walk's visits"} {
+		twin := encodedTwin(t, built[name])
+		assert.True(t, ValidateParamHeaderAnnotations(twin) != nil || len(ExtractParamHeaderBindings(twin)) > 0,
+			"%s: the encoded schema refuses or binds", name)
+	}
+
+	// Without the key, the walk stops at its visits and at its depth alike,
+	// on maps and on slices, and the schema is read as before.
+	slice := make([]any, 1)
+	slice[0] = slice
+	deep := map[string]any{}
+	for range paramHeaderKeyDepth {
+		deep = map[string]any{"not": deep}
+	}
+	stopped := map[string]*Tool{
+		"a slice cycle": {Name: "t", InputSchema: ToolInputSchema{Type: "object",
+			AdditionalFields: map[string]any{"allOf": slice}}},
+		"a key-free schema past the walk's visits": {Name: "t", InputSchema: ToolInputSchema{Type: "object",
+			AdditionalFields: map[string]any{"allOf": make([]any, paramHeaderKeyVisits)}}},
+		"a key-free schema past the walk's depth": {Name: "t", InputSchema: ToolInputSchema{Type: "object",
+			AdditionalFields: deep}},
+	}
+	for name, tool := range stopped {
+		assert.True(t, mayHoldParamHeaderTool(tool), "%s: the walk stops", name)
+		verdictsAgree(t, name, tool, encodedTwin(t, tool))
+	}
+
+	// A schema as deep as JSON decodes is walked whole.
+	const levels = 9998
+	var tool Tool
+	require.NoError(t, json.Unmarshal([]byte(`{"name":"t","inputSchema":`+strings.Repeat(`{"a":`, levels)+`{}`+strings.Repeat(`}`, levels)+`}`), &tool))
+	assert.False(t, mayHoldParamHeaderTool(&tool), "a decoded schema without the key")
+}
+
+// A schema built in Go with a cycle is walked within a stack far below the
+// default: the walk stops at its depth, and the schema is read as before.
+func TestParamHeaderKeyWalkOfACycleFitsALoweredStack(t *testing.T) {
+	cycle := map[string]any{"type": "object"}
+	cycle["self"] = cycle
+	tool := &Tool{Name: "t", InputSchema: ToolInputSchema{Type: "object", AdditionalFields: cycle}}
+	defer debug.SetMaxStack(debug.SetMaxStack(64 << 20))
+	assert.True(t, mayHoldParamHeaderTool(tool))
+	assert.NoError(t, ValidateParamHeaderAnnotations(tool))
+	assert.Empty(t, ExtractParamHeaderBindings(tool))
 }
