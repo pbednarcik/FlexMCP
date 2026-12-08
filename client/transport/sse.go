@@ -492,16 +492,16 @@ func (c *SSE) SendRequest(
 ) (*JSONRPCResponse, error) {
 	// Closed comes first: a transport closed before it started is closed.
 	if c.closed.Load() {
-		return nil, errSSEClosed
+		return nil, withCtxErr(ctx, errSSEClosed)
 	}
 	if !c.started.Load() {
 		return nil, errors.New("transport not started yet")
 	}
-	// A request sent after the stream ended fails with errStreamEnded alone,
+	// A request sent after the stream ended fails with errStreamEnded,
 	// without the end's cause: it never reached the server, and a cause of
 	// ErrMessageTooLarge would have the client cancel it there.
 	if c.ended.Load() {
-		return nil, errStreamEnded
+		return nil, withCtxErr(ctx, errStreamEnded)
 	}
 
 	c.mu.RLock()
@@ -565,11 +565,11 @@ func (c *SSE) SendRequest(
 	c.mu.Lock()
 	if c.closed.Load() {
 		c.mu.Unlock()
-		return nil, errSSEClosed
+		return nil, withCtxErr(ctx, errSSEClosed)
 	}
 	if c.ended.Load() {
 		c.mu.Unlock()
-		return nil, errStreamEnded
+		return nil, withCtxErr(ctx, errStreamEnded)
 	}
 	c.responses[idKey] = responseChan
 	c.mu.Unlock()
@@ -593,7 +593,7 @@ func (c *SSE) SendRequest(
 			return response, nil
 		}
 		if streamErr := c.streamError(); streamErr != nil {
-			return nil, streamErr
+			return nil, withCtxErr(ctx, streamErr)
 		}
 		return nil, fmt.Errorf("failed to send request: %w", err)
 	}
@@ -614,7 +614,7 @@ func (c *SSE) SendRequest(
 			return response, nil
 		}
 		if streamErr := c.streamError(); streamErr != nil {
-			return nil, streamErr
+			return nil, withCtxErr(ctx, streamErr)
 		}
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
@@ -669,10 +669,11 @@ func (c *SSE) SendRequest(
 		if ok {
 			return response, nil
 		}
+		var closed error = errConnectionClosed
 		if cause := c.streamEndCause(); cause != nil {
-			return nil, fmt.Errorf("%w: %w", errConnectionClosed, cause)
+			closed = fmt.Errorf("%w: %w", errConnectionClosed, cause)
 		}
-		return nil, errConnectionClosed
+		return nil, withCtxErr(ctx, closed)
 	}
 }
 
@@ -740,13 +741,20 @@ func (c *SSE) SendNotification(ctx context.Context, notification mcp.JSONRPCNoti
 // what names it in errors.
 func (c *SSE) post(ctx context.Context, body []byte, what string) error {
 	if err := c.streamError(); err != nil {
-		return err
+		return withCtxErr(ctx, err)
 	}
 
 	c.mu.RLock()
 	endpoint, target, stream := c.endpoint, c.endpointURL, c.stream
 	c.mu.RUnlock()
-	return c.postTo(ctx, endpoint, target, stream, body, what)
+	// A POST the transport's end cut short takes the cancel here, not in
+	// postTo: an answer posts through postTo on a context of the
+	// transport's own, which Close ends, and its error stays as it was.
+	err := c.postTo(ctx, endpoint, target, stream, body, what)
+	if errors.Is(err, ErrTransportClosed) {
+		return withCtxErr(ctx, err)
+	}
+	return err
 }
 
 // postTo is post to endpoint, whose String is target, ending with stream.

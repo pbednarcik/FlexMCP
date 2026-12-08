@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pbednarcik/flexmcp/mcp"
@@ -170,5 +172,39 @@ func TestSSEAResponseQueuedDuringThePOSTIsTheAnswer(t *testing.T) {
 		cancel()
 		require.NoError(t, err, "round %d", i)
 		require.NotNil(t, response)
+	}
+}
+
+// withCtxErr adds the end of the send's context to the transport's error
+// once the context has ended: after it, and only when the error does not
+// hold that end already, from any context.
+func TestWithCtxErr(t *testing.T) {
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, expire := context.WithDeadline(t.Context(), time.Now())
+	defer expire()
+	closed := fmt.Errorf("closed: %w", ErrTransportClosed)
+	heldCancel := fmt.Errorf("write: %w", context.Canceled)
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want string // empty: err itself
+	}{
+		{"a live context", t.Context(), closed, ""},
+		{"an ended context", cancelled, closed, "closed: transport closed: context canceled"},
+		{"an error that holds the end", cancelled, heldCancel, ""},
+		{"an error that holds another context's end", expired, heldCancel, "write: context canceled: context deadline exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := withCtxErr(tc.ctx, tc.err)
+			if tc.want == "" {
+				assert.Same(t, tc.err, got)
+				return
+			}
+			require.EqualError(t, got, tc.want)
+			assert.ErrorIs(t, got, tc.err)
+			assert.True(t, errors.Is(got, tc.ctx.Err()), "the end of the context is not in %q", got)
+		})
 	}
 }

@@ -448,7 +448,7 @@ func (c *Stdio) SendRequest(
 	// Check if transport is closed or context is already canceled before doing any work
 	select {
 	case <-c.done:
-		return nil, ErrTransportClosed
+		return nil, withCtxErr(ctx, ErrTransportClosed)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	default:
@@ -480,7 +480,7 @@ func (c *Stdio) SendRequest(
 
 	if err := c.writeLine(ctx, requestBytes); err != nil {
 		deleteResponseChan()
-		return nil, fmt.Errorf("failed to write request: %w", err)
+		return nil, withCtxErr(ctx, fmt.Errorf("failed to write request: %w", err))
 	}
 
 	if c.testHookAwaitResponse != nil {
@@ -494,7 +494,7 @@ func (c *Stdio) SendRequest(
 		if response, ok := queuedResponse(responseChan); ok {
 			return received(response)
 		}
-		return nil, ErrTransportClosed
+		return nil, withCtxErr(ctx, ErrTransportClosed)
 	case <-ctx.Done():
 		// A response already queued arrived before the cancel took, and is
 		// the answer.
@@ -515,7 +515,7 @@ func (c *Stdio) SendNotification(
 ) error {
 	select {
 	case <-c.done:
-		return ErrTransportClosed
+		return withCtxErr(ctx, ErrTransportClosed)
 	case <-ctx.Done():
 		return ctx.Err()
 	default:
@@ -532,7 +532,7 @@ func (c *Stdio) SendNotification(
 	notificationBytes = append(notificationBytes, '\n')
 
 	if err := c.writeLine(ctx, notificationBytes); err != nil {
-		return fmt.Errorf("failed to write notification: %w", err)
+		return withCtxErr(ctx, fmt.Errorf("failed to write notification: %w", err))
 	}
 
 	return nil

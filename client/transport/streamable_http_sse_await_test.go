@@ -58,13 +58,6 @@ func TestAStreamEndedByTheCancelAnswersTheCancel(t *testing.T) {
 	}
 }
 
-// endedWithoutDone is a context that has ended but whose Done never fires,
-// so that a select on it takes only the other case.
-type endedWithoutDone struct{ context.Context }
-
-func (endedWithoutDone) Done() <-chan struct{} { return nil }
-func (endedWithoutDone) Err() error            { return context.Canceled }
-
 // A stream that ended for a reason of its own answers that reason, even
 // once the context has ended too: a read failure is the request's error, and
 // a listening stream that broke off answers nothing.
@@ -81,7 +74,7 @@ func TestAStreamsOwnEndAnswersBeforeTheCancel(t *testing.T) {
 			ended := make(chan *JSONRPCResponse)
 			close(ended)
 
-			response, err := awaitSSEResponse(endedWithoutDone{t.Context()}, ended, &tt.end)
+			response, err := awaitSSEResponse(endedWithoutDone(t.Context()), ended, &tt.end)
 			require.Nil(t, response)
 			if tt.want == nil {
 				require.NoError(t, err)
