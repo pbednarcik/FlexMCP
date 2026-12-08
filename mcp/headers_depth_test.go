@@ -100,6 +100,21 @@ func referenceParamHeaderBindings(tool *Tool) []ParamHeaderBinding {
 	return bindings
 }
 
+// withoutSharedHeaderNames drops every binding whose header name another
+// binding shares, compared case-insensitively as header names are.
+func withoutSharedHeaderNames(bindings []ParamHeaderBinding) []ParamHeaderBinding {
+	if len(bindings) < 2 {
+		return bindings
+	}
+	count := make(map[string]int, len(bindings))
+	for _, binding := range bindings {
+		count[strings.ToLower(binding.Header)]++
+	}
+	return slices.DeleteFunc(bindings, func(binding ParamHeaderBinding) bool {
+		return count[strings.ToLower(binding.Header)] > 1
+	})
+}
+
 func referenceCollectBindings(props map[string]headerSchemaProperty, prefix []string, out []ParamHeaderBinding, tolerated bool) []ParamHeaderBinding {
 	for name, prop := range props {
 		path := make([]string, len(prefix)+1)

@@ -12,8 +12,10 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unsafe"
 
 	"github.com/pbednarcik/flexmcp/internal/headervalue"
+	"github.com/pbednarcik/flexmcp/internal/paramheaders"
 )
 
 // Standard MCP HTTP header names.
@@ -277,6 +279,11 @@ type headerSchemaProperty struct {
 	Type       json.RawMessage
 	XMCPHeader json.RawMessage
 	Properties map[string]headerSchemaProperty
+
+	// header is XMCPHeader decoded when it is a string, so that the walks
+	// over a schema's bindings do not decode it again; bindableProperties
+	// clears it where the annotation does not bind.
+	header string
 }
 
 // errUnreadableSchema reports a schema, or a properties keyword, that is
@@ -287,7 +294,7 @@ var errUnreadableSchema = errors.New("a schema or its properties is not an objec
 // subschema among its properties. A boolean schema has no keywords, so it
 // hides none of the annotations beside it. Such a schema's annotations are
 // tolerated, not refused (see ValidateParamHeaderAnnotations), and only the
-// valid ones bind (see collectParamHeaderBindings).
+// valid ones bind (see keepBindingHeaders).
 var errBooleanSubschema = errors.New("a schema holds a boolean subschema")
 
 // headerPropertyOf reads schema, as genericSchema decoded it, into the
@@ -321,6 +328,7 @@ func headerPropertyOf(schema any) (headerSchemaProperty, error) {
 		if p.XMCPHeader, err = json.Marshal(value); err != nil {
 			return headerSchemaProperty{}, err
 		}
+		p.header, _ = value.(string)
 	}
 	switch properties := keywords["properties"].(type) {
 	case nil:
@@ -420,10 +428,35 @@ func mayHoldParamHeader(schema []byte) bool {
 	return bytes.Contains(schema, paramHeaderKey) || bytes.Contains(schema, []byte(`\u`))
 }
 
+func init() { paramheaders.BindingsWithin = extractParamHeaderBindingsWithin }
+
 // ExtractParamHeaderBindings returns a binding for every property in the
 // tool's input schema carrying an x-mcp-header annotation, at any nesting
 // depth.
 func ExtractParamHeaderBindings(tool *Tool) []ParamHeaderBinding {
+	return paramHeaderBindingsOf(bindableProperties(tool))
+}
+
+// extractParamHeaderBindingsWithin returns what ExtractParamHeaderBindings
+// does when the bindings take at most budget bytes as a client's tool cache
+// counts them (see paramHeaderBindingBytes), and false with no bindings when
+// they would take more. It counts them before it builds any, so a tool past
+// the budget costs what reading its schema costs and no more. The client
+// reads every tool a server lists this way (see paramheaders.BindingsWithin).
+func extractParamHeaderBindingsWithin(tool *Tool, budget int) ([]ParamHeaderBinding, bool) {
+	props := bindableProperties(tool)
+	if _, fits := paramHeaderBindingBytes(props, 0, budget); !fits {
+		return nil, false
+	}
+	return paramHeaderBindingsOf(props), true
+}
+
+// bindableProperties returns the properties of tool's input schema that
+// x-mcp-header bindings are read from, and none when the schema could hold
+// no annotation or could not be read. Of a schema whose annotations are
+// tolerated (see errBooleanSubschema), it clears the headers that do not
+// bind (see keepBindingHeaders).
+func bindableProperties(tool *Tool) map[string]headerSchemaProperty {
 	if tool == nil {
 		return nil
 	}
@@ -432,62 +465,144 @@ func ExtractParamHeaderBindings(tool *Tool) []ParamHeaderBinding {
 		return nil
 	}
 	_, props, err := schemaHeaderProperties(schema)
-	tolerated := errors.Is(err, errBooleanSubschema)
-	if (err != nil && !tolerated) || len(props) == 0 {
+	switch {
+	case errors.Is(err, errBooleanSubschema):
+		keepBindingHeaders(props)
+	case err != nil:
 		return nil
 	}
-	bindings := collectParamHeaderBindings(props, new([]string), nil, tolerated)
-	if tolerated {
-		bindings = withoutSharedHeaderNames(bindings)
-	}
-	if len(bindings) == 0 {
-		return nil
-	}
-	return bindings
+	return props
 }
 
-// collectParamHeaderBindings appends the bindings of props to out. Of a
-// schema whose annotations ValidateParamHeaderAnnotations tolerates, only an
-// annotation the validator would accept binds: one on a property a header can
-// carry, whose value is a header-name token (Tools.md row 10). Uniqueness is
-// left to withoutSharedHeaderNames.
-//
-// *path is the walk's place, shared by every level so that a deep schema
-// costs memory linear in its size; a binding takes a copy of its own.
-func collectParamHeaderBindings(props map[string]headerSchemaProperty, path *[]string, out []ParamHeaderBinding, tolerated bool) []ParamHeaderBinding {
+// keepBindingHeaders clears, in the properties of a schema whose annotations
+// ValidateParamHeaderAnnotations tolerates, every header that does not bind,
+// so that what is counted is what is kept. Only an annotation the validator
+// would accept binds: one on a property a header can carry, whose value is a
+// header-name token (Tools.md row 10), and whose header name no other such
+// annotation shares, compared case-insensitively as header names are. Of two
+// that share one, neither header could be checked against its own value, and
+// keeping either would depend on the order the properties were walked in.
+// It allocates the reads of each annotated property's types, three maps
+// (each distinct header with its count, each with its lower-cased name, and
+// each lower-cased name with its count), and one lower-cased copy of each
+// distinct header that holds an upper-case letter.
+func keepBindingHeaders(props map[string]headerSchemaProperty) {
+	headers := map[string]int{}
+	countBindingHeaders(props, headers)
+	lowered := make(map[string]string, len(headers))
+	names := make(map[string]int, len(headers))
+	for header, n := range headers {
+		lower := strings.ToLower(header)
+		lowered[header] = lower
+		names[lower] += n
+	}
+	clearSharedHeaders(props, lowered, names)
+}
+
+// countBindingHeaders clears the headers of props the validator would not
+// accept, and counts the others in headers.
+func countBindingHeaders(props map[string]headerSchemaProperty, headers map[string]int) {
 	for name, prop := range props {
-		*path = append(*path, name)
-		var header string
-		if json.Unmarshal(prop.XMCPHeader, &header) == nil && header != "" &&
-			(!tolerated || prop.isHeaderPrimitive() && validateHeaderToken(header) == nil) {
-			kept := make([]string, len(*path))
-			copy(kept, *path)
-			out = append(out, ParamHeaderBinding{Path: kept, Header: header})
+		if prop.header != "" {
+			if prop.isHeaderPrimitive() && validateHeaderToken(prop.header) == nil {
+				headers[prop.header]++
+			} else {
+				prop.header = ""
+				props[name] = prop
+			}
 		}
 		if len(prop.Properties) > 0 {
-			out = collectParamHeaderBindings(prop.Properties, path, out, tolerated)
+			countBindingHeaders(prop.Properties, headers)
 		}
-		*path = (*path)[:len(*path)-1]
 	}
-	return out
 }
 
-// withoutSharedHeaderNames drops every binding whose header name another
-// binding shares, compared case-insensitively as header names are: of two
-// such bindings neither header could be checked against its own value, and
-// keeping one of them would depend on the order the schema's properties were
-// walked in.
-func withoutSharedHeaderNames(bindings []ParamHeaderBinding) []ParamHeaderBinding {
-	if len(bindings) < 2 {
-		return bindings
+// clearSharedHeaders clears the headers of props whose lower-cased name,
+// as lowered holds it, names counts more than once.
+func clearSharedHeaders(props map[string]headerSchemaProperty, lowered map[string]string, names map[string]int) {
+	for name, prop := range props {
+		if prop.header != "" && names[lowered[prop.header]] > 1 {
+			prop.header = ""
+			props[name] = prop
+		}
+		if len(prop.Properties) > 0 {
+			clearSharedHeaders(prop.Properties, lowered, names)
+		}
 	}
-	count := make(map[string]int, len(bindings))
-	for _, binding := range bindings {
-		count[strings.ToLower(binding.Header)]++
+}
+
+// paramHeaderBindingsOf returns the bindings of props (see
+// paramHeaderWalk.collect), and nil when there are none.
+func paramHeaderBindingsOf(props map[string]headerSchemaProperty) []ParamHeaderBinding {
+	if len(props) == 0 {
+		return nil
 	}
-	return slices.DeleteFunc(bindings, func(binding ParamHeaderBinding) bool {
-		return count[strings.ToLower(binding.Header)] > 1
-	})
+	var walk paramHeaderWalk
+	walk.collect(props)
+	if len(walk.out) == 0 {
+		return nil
+	}
+	return walk.out
+}
+
+// The sizes paramHeaderBindingBytes counts, as a client's tool cache does.
+const (
+	bindingSize     = int(unsafe.Sizeof(ParamHeaderBinding{}))
+	pathElementSize = int(unsafe.Sizeof(""))
+)
+
+// paramHeaderBindingBytes subtracts from left what the bindings of props
+// that paramHeaderWalk.collect builds take as a client's tool cache counts
+// them: each binding, its header's bytes, and each element of its path with
+// its string header, the elements above props counting pathBytes. It
+// returns what is left, and false as soon as a binding would take more than
+// is left. It allocates nothing. pathBytes is held at left+1 past left, so
+// that no sum wraps on a 32-bit build.
+func paramHeaderBindingBytes(props map[string]headerSchemaProperty, pathBytes, left int) (int, bool) {
+	for name, prop := range props {
+		elements := min(pathBytes+pathElementSize+len(name), left+1)
+		if prop.header != "" {
+			size := bindingSize + len(prop.header) + elements
+			if size > left {
+				return left, false
+			}
+			left -= size
+		}
+		if len(prop.Properties) > 0 {
+			var fits bool
+			if left, fits = paramHeaderBindingBytes(prop.Properties, elements, left); !fits {
+				return left, false
+			}
+		}
+	}
+	return left, true
+}
+
+// paramHeaderWalk collects the bindings of a schema's properties into out
+// (see collect).
+type paramHeaderWalk struct {
+	path []string
+	out  []ParamHeaderBinding
+}
+
+// collect appends to w.out a binding for every property of props with a
+// header, as bindableProperties left them.
+//
+// w.path is the walk's place, shared by every level so that a deep schema
+// costs memory linear in its size; a binding takes a copy of its own.
+func (w *paramHeaderWalk) collect(props map[string]headerSchemaProperty) {
+	for name, prop := range props {
+		w.path = append(w.path, name)
+		if prop.header != "" {
+			kept := make([]string, len(w.path))
+			copy(kept, w.path)
+			w.out = append(w.out, ParamHeaderBinding{Path: kept, Header: prop.header})
+		}
+		if len(prop.Properties) > 0 {
+			w.collect(prop.Properties)
+		}
+		w.path = w.path[:len(w.path)-1]
+	}
 }
 
 // ValidateParamHeaderAnnotations checks that every x-mcp-header annotation in

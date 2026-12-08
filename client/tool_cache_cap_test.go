@@ -600,22 +600,22 @@ func TestRandomListingsKeepTheByteCount(t *testing.T) {
 	}
 	require.Greater(t, poolBytes[huge], maxKnownToolBytes, "huge cannot fit alone")
 	// keep is the model of what a listing keeps, by name: the last listing
-	// of a name, bound tools only, up to the cap, skipping what does not fit.
+	// of a name only, an earlier one taking no room, bound tools only, up to
+	// the cap, skipping what does not fit.
 	keep := func(picks []int) map[string]int {
+		last := map[string]int{}
+		for at, i := range picks {
+			last[pool[i].Name] = at
+		}
 		kept, size := map[string]int{}, 0
-		for _, i := range picks {
-			name := pool[i].Name
-			if n, ok := kept[name]; ok {
-				size -= n
-				delete(kept, name)
-			}
-			n := poolBytes[i]
+		for at, i := range picks {
+			name, n := pool[i].Name, poolBytes[i]
 			switch {
-			case n == 0:
+			case last[name] != at:
 				continue
 			case len(kept) >= maxKnownTools:
 				return kept
-			case size+n > maxKnownToolBytes:
+			case n == 0, size+n > maxKnownToolBytes:
 				continue
 			}
 			kept[name], size = n, size+n

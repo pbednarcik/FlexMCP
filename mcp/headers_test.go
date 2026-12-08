@@ -715,8 +715,16 @@ func TestParamHeaderAnnotationBesideABooleanSubschemaIsToleratedAlone(t *testing
 // nothing, and two names alike in case bind neither: a client mirrors no header
 // it cannot send (row 11 would drop the whole tool), and a call that sends what
 // a client generates is never refused against a binding it could not satisfy.
+// An annotation that binds nothing shares no name and hides nothing below it.
 func TestParamHeaderBindingsBesideABooleanSubschemaAreValidOnly(t *testing.T) {
 	zone := `"zone":{"type":"string","x-mcp-header":"Zone"}`
+	also := map[string][]ParamHeaderBinding{
+		"an object sharing a name with a string":                    {{Path: []string{"s"}, Header: "Dup"}},
+		"an untyped property sharing a name with a string":          {{Path: []string{"s"}, Header: "dup"}},
+		"a string-or-object below a string sharing with an integer": {{Path: []string{"z"}, Header: "area"}},
+		"a string below an object":                                  {{Path: []string{"o", "x"}, Header: "X"}},
+		"a string below a name with a space":                        {{Path: []string{"o", "x"}, Header: "X"}},
+	}
 	for name, raw := range map[string]string{
 		"two names alike in case": `{"type":"object","properties":{"extra":true,` + zone +
 			`,"a":{"type":"string","x-mcp-header":"Region"},"b":{"type":"string","x-mcp-header":"region"}}}`,
@@ -725,11 +733,28 @@ func TestParamHeaderBindingsBesideABooleanSubschemaAreValidOnly(t *testing.T) {
 		"a name with a space":            `{"type":"object","properties":{"extra":true,` + zone + `,"a":{"type":"string","x-mcp-header":"Re gion"}}}`,
 		"a name with a non-ASCII letter": `{"type":"object","properties":{"extra":true,` + zone + `,"a":{"type":"string","x-mcp-header":"Régión"}}}`,
 		"a name with a colon":            `{"type":"object","properties":{"extra":true,` + zone + `,"a":{"type":"string","x-mcp-header":"Re:gion"}}}`,
+		"an object below an object": `{"type":"object","properties":{"extra":true,` + zone +
+			`,"o":{"type":"object","x-mcp-header":"O","properties":{"x":{"type":"object","x-mcp-header":"X"}}}}}`,
+		"a name with a space below another": `{"type":"object","properties":{"extra":true,` + zone +
+			`,"o":{"type":"string","x-mcp-header":"a b","properties":{"x":{"type":"string","x-mcp-header":"c d"}}}}}`,
+		"two names alike, one below an object": `{"type":"object","properties":{"extra":true,` + zone +
+			`,"z":{"type":"string","x-mcp-header":"Dup"},"o":{"type":"object","x-mcp-header":"O","properties":{"x":{"type":"string","x-mcp-header":"Dup"}}}}}`,
+		"an object sharing a name with a string": `{"type":"object","properties":{"extra":true,` + zone +
+			`,"o":{"type":"object","x-mcp-header":"Dup"},"s":{"type":"string","x-mcp-header":"Dup"}}}`,
+		"an untyped property sharing a name with a string": `{"type":"object","properties":{"extra":true,` + zone +
+			`,"o":{"x-mcp-header":"DUP"},"s":{"type":"string","x-mcp-header":"dup"}}}`,
+		"a string-or-object below a string sharing with an integer": `{"type":"object","properties":{"extra":true,` + zone +
+			`,"a":{"type":"string","properties":{"o":{"type":["string","object"],"x-mcp-header":"Area"}}},"z":{"type":"integer","x-mcp-header":"area"}}}`,
+		"a string below an object": `{"type":"object","properties":{"extra":true,` + zone +
+			`,"o":{"type":"object","x-mcp-header":"O","properties":{"x":{"type":"string","x-mcp-header":"X"}}}}}`,
+		"a string below a name with a space": `{"type":"object","properties":{"extra":true,` + zone +
+			`,"o":{"type":"string","x-mcp-header":"a b","properties":{"x":{"type":"string","x-mcp-header":"X"}}}}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			tool := &Tool{Name: "t", RawInputSchema: json.RawMessage(raw)}
 			require.NoError(t, ValidateParamHeaderAnnotations(tool))
-			assert.Equal(t, []ParamHeaderBinding{{Path: []string{"zone"}, Header: "Zone"}}, ExtractParamHeaderBindings(tool))
+			want := append([]ParamHeaderBinding{{Path: []string{"zone"}, Header: "Zone"}}, also[name]...)
+			assert.ElementsMatch(t, want, ExtractParamHeaderBindings(tool))
 
 			params := json.RawMessage(`{"name":"t","arguments":{"zone":"z","a":"x","b":"y","o":{"b":"y"}}}`)
 			generated := GenerateParamHeaders(tool, params)

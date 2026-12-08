@@ -17,6 +17,7 @@ import (
 	"unsafe"
 
 	"github.com/pbednarcik/flexmcp/client/transport"
+	"github.com/pbednarcik/flexmcp/internal/paramheaders"
 	"github.com/pbednarcik/flexmcp/mcp"
 )
 
@@ -588,27 +589,37 @@ func (c *Client) rememberTools(tools []mcp.Tool) {
 	c.knownToolBytes += grows
 }
 
+// bindingsWithin reads a tool's header bindings only while they fit a byte
+// budget counted as toolBytes counts (see paramheaders.BindingsWithin).
+var bindingsWithin = paramheaders.BindingsWithin.(func(*mcp.Tool, int) ([]mcp.ParamHeaderBinding, bool))
+
 // toolBindings returns, by name, the header bindings of the tools that have
 // any: a tool without bindings mirrors no header, so nothing is kept for it.
 // It stops at maxKnownTools distinct names, and skips a tool that would take
 // it past maxKnownToolBytes: the tools after it that fit are still kept. A
 // name listed twice keeps its last listing, or nothing when that one does
-// not fit.
+// not fit; an earlier listing is not read. A tool's bindings are counted
+// before they are built, and built only when they fit what is left of the
+// budget, so whatever the server lists, what is built is kept, and a page
+// builds at most maxKnownToolBytes of bindings.
 func toolBindings(tools []mcp.Tool) map[string][]mcp.ParamHeaderBinding {
+	last := make(map[string]int, len(tools))
+	for i := range tools {
+		last[tools[i].Name] = i
+	}
 	var bindings map[string][]mcp.ParamHeaderBinding
 	size := 0
 	for i := range tools {
 		name := tools[i].Name
-		if earlier, listed := bindings[name]; listed {
-			size -= toolBytes(name, earlier)
-			delete(bindings, name)
-		}
-		tool := mcp.ExtractParamHeaderBindings(&tools[i])
-		if len(tool) == 0 {
+		if last[name] != i {
 			continue
 		}
 		if len(bindings) >= maxKnownTools {
 			break
+		}
+		tool, fits := bindingsWithin(&tools[i], maxKnownToolBytes-size-len(name))
+		if !fits || len(tool) == 0 {
+			continue
 		}
 		n := toolBytes(name, tool)
 		if size+n > maxKnownToolBytes {
