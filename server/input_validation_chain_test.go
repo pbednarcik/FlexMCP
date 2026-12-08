@@ -463,7 +463,7 @@ func TestInputValidationInsideMiddlewareMarksTheRewrite(t *testing.T) {
 
 // A middleware that replaces only RawArguments has the Arguments it left
 // validated, as a round trip: the bytes it handed down are not, and
-// BindArguments reads them unchecked, as under a hook before the call.
+// BindArguments reads them unchecked, where a hook's bytes are validated.
 func TestInputValidationInsideMiddlewareRawReplacement(t *testing.T) {
 	srv, runs := hookServer(t, hookSetup{answer: refuseWith(nil), opts: []ServerOption{
 		WithInputValidationInsideMiddleware(),

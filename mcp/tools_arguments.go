@@ -15,7 +15,12 @@ import (
 // reads its arguments on demand, whose Arguments are nil, it returns the map
 // decoded from RawArguments the first time a getter asks: the same map for
 // every getter, and every copy of the request, within the call. A map set in
-// Arguments, as by a hook, is returned instead.
+// Arguments, as by a hook, is returned instead. Bytes a before-call or
+// before-any hook left in RawArguments, with the map as sent, give the map
+// once those hooks ran, as BindArguments binds them; until then every later
+// hook, an OnBeforeCallTool hook after an OnBeforeAny one too, reads the
+// arguments sent. On demand, bytes a hook rewrote in RawArguments' own array
+// before any getter ran are what a later hook's getters read.
 func (r CallToolRequest) GetArguments() map[string]any {
 	if args, ok := r.Params.Arguments.(map[string]any); ok {
 		return args
@@ -47,7 +52,17 @@ func (r CallToolRequest) GetRawArguments() any {
 // map changed too; in a request a middleware decoded itself they go
 // unnoticed and the map it decoded is bound, so replace RawArguments rather
 // than write into it. A request a middleware built around the bytes sent,
-// with no Arguments, reads as the call's own.
+// with no Arguments, reads as the call's own. Bytes a before-call or
+// before-any hook leaves that are bound so, set where the client sent none
+// too, are the call's arguments once those hooks ran: input validation
+// judges them and the getters read them. Bytes that do not decode, not JSON
+// or holding a number past a float64's range, leave no arguments: validation
+// judges an empty object, as for none, the getters read none, and while
+// those bytes reach the bind as the hook left them it fails even where they
+// would bind, with the error of binding them or else of decoding them, its
+// target left as it was. Bytes a middleware leaves, new, copied or rewritten
+// in place, those included, are bound as they stand but read by neither
+// (see server.WithInputValidationInsideMiddleware).
 // Arguments that name a member twice are bound from their decode, which
 // keeps the last of each whole and every number as written, as validation
 // and the getters read them. Only the server's hooks, middlewares and input
@@ -65,6 +80,9 @@ func (r CallToolRequest) BindArguments(target any) error {
 	if len(r.Params.RawArguments) > 0 {
 		changed, ok := r.Params.changedArguments()
 		if !ok {
+			if r.Params.undecodableBytes() {
+				return bindUndecodable(r.Params.RawArguments, target)
+			}
 			return bindJSON(r.Params.RawArguments, target)
 		}
 		if raw, isRaw := changed.(json.RawMessage); isRaw {
@@ -92,6 +110,34 @@ func bindJSON(data []byte, target any) error {
 		return bindValue(decoded, target)
 	}
 	return unmarshalArguments(data, target)
+}
+
+// undecodableBytes reports whether RawArguments are still the bytes a hook
+// left that do not decode (undecodable), as the hooks left them.
+func (p CallToolParams) undecodableBytes() bool {
+	return p.undecodable && len(p.RawArguments) == len(p.sent) && &p.RawArguments[0] == &p.sent[0] &&
+		maphash.Bytes(holdSeed, p.sent) == p.sentSum
+}
+
+// bindUndecodable returns the error of binding raw, bytes that do not decode,
+// into target, and leaves target as it is: the error of binding them into a
+// value of target's type when they do not bind, else the error of decoding
+// them into an any. A nil pointer is bound into itself, which writes nothing
+// and gives its own error.
+func bindUndecodable(raw []byte, target any) error {
+	if reflect.ValueOf(target).IsNil() {
+		return bindJSON(raw, target)
+	}
+	if err := bindJSON(raw, reflect.New(reflect.TypeOf(target).Elem()).Interface()); err != nil {
+		return err
+	}
+	var arguments any
+	if err := json.Unmarshal(raw, &arguments); err != nil {
+		return err
+	}
+	// A guard: bytes that decode reach here only through a collision of
+	// undecodableBytes' sum, and must not bind as if they had.
+	return errors.New("arguments do not decode")
 }
 
 // bindValue binds v, arguments as the getters read them, into target.
@@ -125,6 +171,13 @@ func unmarshalArguments(data []byte, target any) error {
 // only for a call they may have seen that has a map to compare).
 func (p CallToolParams) changedArguments() (any, bool) {
 	if !p.exposed || len(p.sent) == 0 {
+		return nil, false
+	}
+	if p.undecodable {
+		// sent leave no arguments: a map is one set since.
+		if p.Arguments != nil {
+			return p.Arguments, true
+		}
 		return nil, false
 	}
 	current := p.Arguments

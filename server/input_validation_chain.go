@@ -26,9 +26,15 @@ import (
 // request it was handed or in one it built, as it does wherever validation
 // runs. A middleware that hands down new RawArguments has the Arguments it
 // left validated, not the new bytes, so BindArguments then reads bytes no
-// one validated, as under such a hook. A middleware that answers without
-// calling the rest of the chain leaves the call unvalidated, since no
-// handler runs. A fault of the input validation handler reaches the
+// one validated. Bytes it rewrites in place, in RawArguments' own array, are
+// bound as written but judged as the map they replaced, or as the map the
+// middleware changed beside them. One that clears RawArguments of a call to
+// a tool that reads its arguments on demand has an empty object validated,
+// while the getters read the arguments sent and BindArguments binds none. A
+// before-call hook's bytes are validated, and its cleared RawArguments leave
+// the arguments sent (OnBeforeCallToolFunc). A middleware that answers
+// without calling the rest of the chain leaves the call unvalidated, since
+// no handler runs. A fault of the input validation handler reaches the
 // middleware as an error, which the client gets as an internal error unless
 // a middleware answers it.
 //

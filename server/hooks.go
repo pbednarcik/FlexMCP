@@ -163,6 +163,23 @@ type OnAfterListToolsFunc func(ctx context.Context, id any, message *mcp.ListToo
 
 // OnBeforeCallToolFunc is a hook called with each decoded mcp.MethodToolsCall
 // request before its handler runs, after the OnBeforeAny hooks.
+//
+// It may change the call's arguments: a new map in Params.Arguments, the map
+// changed in place, or new bytes in Params.RawArguments. Bytes it leaves, new
+// or rewritten in place, set where the client sent none or in a request it
+// built, become the call's arguments once every hook before the call ran, an
+// OnBeforeAny hook's too: input validation judges them, and the getters, the
+// middlewares, the hooks after the call and BindArguments read them. Bytes
+// that do not decode leave no arguments, and BindArguments fails on them,
+// even where they would bind. New bytes beside a new or changed map leave
+// the map the call's arguments (mcp.CallToolRequest.BindArguments). A hook
+// that clears RawArguments leaves the call with the arguments sent; on a
+// tool that reads them on demand, one that wrote into the bytes sent before
+// any getter read them leaves it with none. Until every hook before the call
+// ran, the getters read the arguments the client sent: every later hook, in
+// this list or in OnBeforeCallTool after an OnBeforeAny hook that set the
+// bytes, reads those, not the new bytes; on demand, bytes rewritten in
+// RawArguments' own array before any getter ran are what it reads.
 type OnBeforeCallToolFunc func(ctx context.Context, id any, message *mcp.CallToolRequest)
 
 // OnAfterCallToolFunc is a hook called with each mcp.MethodToolsCall request

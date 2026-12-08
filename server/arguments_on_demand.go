@@ -58,7 +58,10 @@ func (s *MCPServer) callArgumentsSeen() bool {
 // beforeToolCall runs the hooks before a call on request. One that replaces
 // the request with one it built has it given the mark of the call again, as
 // a middleware has (rejoining), so that BindArguments binds what the hook
-// left; a server with no such hook pays nothing.
+// left. RawArguments the hooks left that BindArguments would bind, other than
+// the bytes the map was decoded from, become the call's arguments
+// (argsdecode.FollowBytes): input validation judges what the handler binds.
+// A server with no such hook pays nothing.
 func (s *MCPServer) beforeToolCall(ctx context.Context, id any, request *mcp.CallToolRequest) {
 	if !hooksSeeCallArguments(s.hooks) {
 		s.hooks.beforeCallTool(ctx, id, request)
@@ -67,6 +70,11 @@ func (s *MCPServer) beforeToolCall(ctx context.Context, id any, request *mcp.Cal
 	call := callOf(request.Params)
 	s.hooks.beforeCallTool(ctx, id, request)
 	request.Params = rejoinCall(request.Params, call)
+	var onDemand func(name string) bool
+	if s.argumentsOnDemand.Load() {
+		onDemand = s.readsArgumentsOnDemand
+	}
+	argsdecode.FollowBytes(&request.Params, onDemand)
 }
 
 // argumentsShape returns errArgumentsNotAnObject unless raw, the arguments a

@@ -81,7 +81,9 @@ type CallToolParams struct {
 	// Whenever it is set it is written in place of Arguments, so code that changes
 	// decoded Arguments clears or sets RawArguments too. BindArguments reads it
 	// unless a hook or middleware changed the decoded arguments (BindArguments
-	// says which wins when both changed).
+	// says which wins when both changed). Bytes a before-call or before-any
+	// hook leaves here, and that BindArguments binds, are the call's arguments
+	// once those hooks ran: input validation and the getters read them too.
 	RawArguments json.RawMessage `json:"-"`
 
 	// onDemand, set by the server only while it decodes a call, reports
@@ -109,6 +111,10 @@ type CallToolParams struct {
 	// see the call, so that BindArguments makes that comparison. A decode
 	// clears it.
 	exposed bool
+	// undecodable is set when sent are bytes a hook left that do not decode:
+	// the call has no arguments, and BindArguments fails on them while
+	// RawArguments are still those bytes. A decode clears it.
+	undecodable bool
 }
 
 // UnmarshalJSON preserves the original arguments JSON while also populating
@@ -142,6 +148,7 @@ func (p *CallToolParams) UnmarshalJSON(data []byte) error {
 	p.roundTrip = false
 	p.sent = nil
 	p.exposed = false
+	p.undecodable = false
 
 	if len(raw.Arguments) == 0 {
 		return nil

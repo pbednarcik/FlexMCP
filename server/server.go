@@ -92,7 +92,13 @@ type ServerTool struct {
 	// the call. It must call GetArguments instead. A hook that assigns
 	// Params.Arguments a non-nil value wins: the getters and input validation
 	// read it. One that assigns nil does not, nil being what the field holds:
-	// they read the arguments as sent. RawArguments, BindArguments,
+	// they read the arguments as sent. Bytes a hook sets in RawArguments, in
+	// place of those sent or where none were, are left to the getters too,
+	// Params.Arguments nil. A hook that clears RawArguments leaves the map the
+	// getters read in Params.Arguments once the hooks before the call ran, as
+	// for a tool that reads its arguments at once, unless it wrote into the
+	// bytes sent before any getter read them: the call then has no arguments,
+	// the bytes sent being gone. RawArguments, BindArguments,
 	// GetRawArguments, input validation and the error a call with malformed
 	// arguments gets are unchanged. A call decoded before its tool opted in,
 	// as when the tool is registered again with the opt-in during the call,

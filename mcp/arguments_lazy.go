@@ -38,10 +38,14 @@ func init() {
 		p.sentSum = maphash.Bytes(holdSeed, p.sent)
 	}
 	argsdecode.CallOf = func(p CallToolParams) argsdecode.Call {
-		return argsdecode.Call{Sent: p.sent, Raw: p.RawArguments, Arguments: p.Arguments, Getters: p.lazy, RoundTrip: p.roundTrip, SentSum: p.sentSum, Exposed: p.exposed}
+		return argsdecode.Call{Sent: p.sent, Raw: p.RawArguments, Arguments: p.Arguments, Getters: p.lazy, RoundTrip: p.roundTrip, SentSum: p.sentSum, Exposed: p.exposed, Undecodable: p.undecodable}
 	}
 	argsdecode.Rejoin = func(handed CallToolParams, call argsdecode.Call) CallToolParams {
 		return handed.rejoined(call)
+	}
+	argsdecode.FollowBytes = func(params any, onDemand func(name string) bool) {
+		p := params.(*CallToolParams)
+		*p = p.followBytes(onDemand)
 	}
 	argsdecode.Settle = func(params any) {
 		p := params.(*CallToolParams)
@@ -86,6 +90,7 @@ func (p CallToolParams) rejoined(call argsdecode.Call) CallToolParams {
 	if len(p.sent) == 0 {
 		p.sent = call.Sent
 		p.sentSum = call.SentSum
+		p.undecodable = call.Undecodable
 		if !call.Exposed {
 			p.sentSum = maphash.Bytes(holdSeed, p.sent)
 		}
@@ -94,6 +99,97 @@ func (p CallToolParams) rejoined(call argsdecode.Call) CallToolParams {
 		p.sentSum = maphash.Bytes(holdSeed, p.sent)
 	}
 	return p
+}
+
+// followBytes returns p, a call's params once the hooks before it ran, with
+// the arguments of the RawArguments BindArguments would bind when those are
+// not the bytes the map was decoded from: new bytes beside a map still as
+// sent, bytes rewritten where they lie, whatever became of the map, or bytes
+// set where none were sent, or in a request a hook built, with no map. Input
+// validation, the getters, the hooks after the call, the middlewares and the
+// bind then all read the hook's bytes, which become the call's sent bytes, so
+// that a middleware's later change is told against them. New bytes beside a
+// changed map are left as they are: the map is bound, as BindArguments has it.
+// Bytes that do not decode, not JSON or holding a number past a float64's
+// range, leave no arguments and are marked undecodable, so that nothing of
+// them is read and BindArguments fails on them, even where they would bind.
+// A call to a tool that reads its arguments on demand, as onDemand tells by
+// the tool's name for a call that sent none, leaves the hook's bytes to the
+// getters, and Arguments nil. When a hook cleared RawArguments of such a
+// call, the getters' map becomes Arguments, so that validation, the getters
+// and the bind read one map, as for a call decoded at once; when the hook
+// wrote into the bytes sent before any getter built the map, the map would
+// read what it wrote, which no one judged, so the call keeps no arguments. A
+// hook that left the bytes pays one pass over them.
+func (p CallToolParams) followBytes(onDemand func(name string) bool) CallToolParams {
+	if len(p.RawArguments) == 0 {
+		if p.exposed && p.Arguments == nil && p.lazy != nil {
+			if p.lazy.built.Load() || maphash.Bytes(holdSeed, p.sent) == p.sentSum {
+				p.Arguments = p.lazy.get()
+			}
+			p.lazy = nil
+		}
+		return p
+	}
+	if !p.exposed || len(p.sent) == 0 {
+		// No bytes to tell a change against: the client sent none, or a hook
+		// built the request. A map set beside the bytes is bound, as
+		// BindArguments binds a changed map.
+		raw := p.RawArguments
+		if p.Arguments == nil && p.lazy == nil {
+			if onDemand != nil && onDemand(p.Name) && json.Valid(raw) && argumentNumbersInRange(raw) {
+				p.lazy = &lazyArguments{raw: raw}
+			} else if arguments, ok := decodeFollowed(raw); ok {
+				p.Arguments = arguments
+			} else {
+				p.undecodable = true
+			}
+		}
+		p.exposed = true
+		p.sent = raw
+		p.sentSum = maphash.Bytes(holdSeed, raw)
+		p.roundTrip = false
+		return p
+	}
+	inPlace := maphash.Bytes(holdSeed, p.sent) != p.sentSum
+	replaced := len(p.RawArguments) != len(p.sent) || &p.RawArguments[0] != &p.sent[0]
+	if !inPlace && !replaced {
+		return p
+	}
+	if !inPlace {
+		if _, changed := p.changedArguments(); changed {
+			return p
+		}
+	}
+	raw := p.RawArguments
+	lazy := p.lazy != nil
+	p.sent = raw
+	p.sentSum = maphash.Bytes(holdSeed, raw)
+	p.roundTrip = false
+	p.Arguments = nil
+	p.lazy = nil
+	if lazy && json.Valid(raw) && argumentNumbersInRange(raw) {
+		p.lazy = &lazyArguments{raw: raw}
+		return p
+	}
+	var ok bool
+	p.Arguments, ok = decodeFollowed(raw)
+	p.undecodable = !ok
+	return p
+}
+
+// decodeFollowed returns the value json.Unmarshal into an any builds of raw,
+// bytes a hook left, and whether it could; json.Unmarshal can leave part of
+// a value behind its error, which is dropped.
+func decodeFollowed(raw []byte) (any, bool) {
+	if arguments, ok := decodeArgumentsFast(raw); ok {
+		return arguments, true
+	}
+	var arguments any
+	if json.Unmarshal(raw, &arguments) != nil {
+		return nil, false
+	}
+	return arguments, true
 }
 
 // lazyArguments holds the arguments of a call whose tool reads them on
@@ -119,9 +215,11 @@ func (l *lazyArguments) get() any {
 			l.value = value
 			return
 		}
-		// The decode cannot fail: the arguments are valid JSON, since the
-		// request's decode copied them, and their numbers are in range
-		// (argumentNumbersInRange).
+		// The decode cannot fail but on bytes a hook left (followBytes): the
+		// client's are valid JSON, since the request's decode copied them, and
+		// every number is in range (argumentNumbersInRange). A syntax error
+		// leaves no part of a value behind it, so a hook's bytes that are not
+		// JSON leave nil, as at once.
 		_ = json.Unmarshal(l.raw, &l.value)
 	})
 	l.built.Store(true)

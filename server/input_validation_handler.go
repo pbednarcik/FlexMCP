@@ -33,7 +33,10 @@ type CallArguments struct {
 	// WithMaxValidatedValues, when any number sent has an exponent or over 15
 	// digits: accept both.
 	Effective map[string]any
-	// Raw is the client's bytes, shared with the request; nil in process.
+	// Raw is the call's bytes once the before-call and before-any hooks ran,
+	// shared with the request: the client's, unless a hook left others,
+	// bytes that do not decode included, beside which Effective is {}; nil in
+	// process.
 	// Under WithInputValidationInsideMiddleware it is the RawArguments the
 	// chain handed down, a middleware's replacement if it made one.
 	Raw json.RawMessage

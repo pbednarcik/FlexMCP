@@ -50,6 +50,17 @@ var MarkRoundTrip func(params any)
 // sets it when it is initialised.
 var MarkExposed func(params any)
 
+// FollowBytes is called by the server on params, a *mcp.CallToolParams, once
+// the hooks before the call ran on a call MarkExposed marked. When they left
+// RawArguments that are not the bytes the map was decoded from, or bytes
+// where none were sent, and that BindArguments would bind, the map input
+// validation, the getters and BindArguments read is decoded from them, and
+// they become the bytes a later change is compared against. onDemand, nil on
+// a server none of whose tools reads its arguments on demand, tells by name
+// a tool that does, whose call that sent no arguments leaves the hook's
+// bytes to the getters. Package mcp sets it when it is initialised.
+var FollowBytes func(params any, onDemand func(name string) bool)
+
 // Call is what a tools/call's params hold of their call that a request built
 // from their fields does not: Sent, the bytes of the arguments the decode
 // read, which stay the client's whatever a hook made of RawArguments since;
@@ -57,14 +68,15 @@ var MarkExposed func(params any)
 // taken; Getters, what the decode left to the getters, nil for a call decoded
 // at once; RoundTrip, the mark MarkRoundTrip sets; SentSum, the hash of
 // Sent's bytes MarkExposed took, which tells bytes rewritten in their own
-// array since; and Exposed, whether MarkExposed marked the params, without
-// which SentSum is not set. It is small enough for a closure to hold by
-// value.
+// array since; Exposed, whether MarkExposed marked the params, without
+// which SentSum is not set; and Undecodable, whether Sent are bytes a hook
+// left that do not decode, on which BindArguments fails. It is small enough
+// for a closure to hold by value.
 type Call struct {
-	Sent, Raw          []byte
-	Arguments, Getters any
-	SentSum            uint64
-	RoundTrip, Exposed bool
+	Sent, Raw                       []byte
+	Arguments, Getters              any
+	SentSum                         uint64
+	RoundTrip, Exposed, Undecodable bool
 }
 
 // CallOf holds a func(mcp.CallToolParams) Call, the Call of params. Rejoin
