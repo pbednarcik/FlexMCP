@@ -259,6 +259,12 @@ func WithRecovery() ServerOption {
 // A call past the bounds on its arguments is refused before the schema is
 // checked; WithMaxValidatedValues sets one of them.
 //
+// A number is judged as written, exactly. One a schema types as number, and
+// none restricts to integer, is judged as well as the float64 nearest it,
+// which a float64 field binds and GetFloat reads, when that is another value:
+// 1e-400 is then 0, and fails an exclusiveMinimum of 0. An integer, or a
+// number no schema types, is judged as written alone.
+//
 // [SEP-1303]: https://modelcontextprotocol.io/seps/1303-input-validation-errors-as-tool-execution-errors
 func WithInputSchemaValidation() ServerOption {
 	return func(s *MCPServer) {

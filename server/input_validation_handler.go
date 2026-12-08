@@ -31,7 +31,8 @@ type CallArguments struct {
 	// non-object. A number is a float64, or a json.Number under such a hook
 	// or replacement, in process, or, within
 	// WithMaxValidatedValues, when any number sent has an exponent or over 15
-	// digits: accept both.
+	// digits: accept both. A number typed as number that failed as the
+	// float64 nearest it (WithInputSchemaValidation) is that float64.
 	Effective map[string]any
 	// Raw is the call's bytes once the before-call and before-any hooks ran,
 	// shared with the request: the client's, unless a hook left others,

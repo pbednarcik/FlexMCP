@@ -255,6 +255,14 @@ func validateArguments(schema *cachedToolSchema, args callArguments) (bool, erro
 	if err := validate(compiled, value); err != nil {
 		return true, invalidInput(schema, value, err)
 	}
+	// Arguments read from their decode (bounded) hold float64s alone.
+	if !bounded {
+		if floats, inexact := floatArguments(compiled, value); inexact {
+			if err := validateRead(compiled, floats); err != nil {
+				return true, invalidInput(schema, floats, err)
+			}
+		}
+	}
 	return true, nil
 }
 
