@@ -255,6 +255,48 @@ func TestAToleratedPageCostsWhatPreparingItCosts(t *testing.T) {
 	}
 }
 
+// wideTool is the definition of a tool called name whose schema binds n
+// properties of type typ, each to its own short header, beside a property
+// that is a boolean subschema when tolerated and an empty one when not.
+func wideTool(name string, n int, typ string, tolerated bool) string {
+	first := `"a":{}`
+	if tolerated {
+		first = `"b":true`
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, `{"name":%q,"inputSchema":{"type":"object","properties":{%s`, name, first)
+	for i := range n {
+		fmt.Fprintf(&b, `,"p%d":{"type":%s,"x-mcp-header":"h%d"}`, i, typ, i)
+	}
+	b.WriteString(`}}}`)
+	return b.String()
+}
+
+// Bindings that fit the budget are built in what they take, not in slices
+// grown one binding at a time: one tool of many bindings, nearly the whole
+// budget, and a tolerated page whose tools fit until the budget is taken.
+func TestBindingsThatFitAreBuiltInWhatTheyTake(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector allocates")
+	}
+	t.Run("one wide tool", func(t *testing.T) {
+		definition := wideTool("w", 110000, `"string"`, false)
+		kept, allocated := pageCost(t, definition)
+		require.Len(t, kept["w"], 110000)
+		assert.LessOrEqual(t, allocated, pageCeiling(readingCost(t, definition)), "one tool of 110000 bindings")
+	})
+	t.Run("a tolerated page of wide tools", func(t *testing.T) {
+		definitions := make([]string, 64)
+		for i := range definitions {
+			definitions[i] = wideTool(fmt.Sprintf("t%03d", i), 3000, `["string","integer","boolean"]`, true)
+		}
+		kept, allocated := pageCost(t, definitions...)
+		require.NotEmpty(t, kept)
+		require.Less(t, len(kept), len(definitions), "the budget is taken")
+		assert.LessOrEqual(t, allocated, pageCeiling(toleratedReadingCost(t, definitions...)), "a tolerated page of wide tools")
+	})
+}
+
 // A server can list one name many times on a page, each listing filling
 // the byte budget alone: only the last listing is read, so the page costs
 // what reading one schema costs and one budget of bindings at most.
@@ -367,7 +409,7 @@ func TestAToolPastTheByteBudgetIsListedButNotKept(t *testing.T) {
 	countedToolBytes(t, c)
 }
 
-// A page of ordinary tools, a few bindings each, costs 311 allocations, each
+// A page of ordinary tools, a few bindings each, costs 305 allocations, each
 // header decoded once.
 func TestAnOrdinaryPageCostsNoMoreWithTheBindingBudget(t *testing.T) {
 	if raceEnabled {
@@ -376,7 +418,7 @@ func TestAnOrdinaryPageCostsNoMoreWithTheBindingBudget(t *testing.T) {
 	tools := listedTools(t, boundTool("a"), boundTool("b"), deepTool("c", 3, 4))
 	require.Len(t, toolBindings(tools), 3)
 	allocs := testing.AllocsPerRun(1000, func() { _ = toolBindings(tools) })
-	assert.LessOrEqual(t, allocs, 311.0, "allocations of an ordinary page")
+	assert.LessOrEqual(t, allocs, 305.0, "allocations of an ordinary page")
 }
 
 // The budget a tool's bindings are built within counts them as toolBytes

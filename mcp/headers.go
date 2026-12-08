@@ -439,16 +439,17 @@ func ExtractParamHeaderBindings(tool *Tool) []ParamHeaderBinding {
 
 // extractParamHeaderBindingsWithin returns what ExtractParamHeaderBindings
 // does when the bindings take at most budget bytes as a client's tool cache
-// counts them (see paramHeaderBindingBytes), and false with no bindings when
+// counts them (see paramHeaderCount.count), and false with no bindings when
 // they would take more. It counts them before it builds any, so a tool past
 // the budget costs what reading its schema costs and no more. The client
 // reads every tool a server lists this way (see paramheaders.BindingsWithin).
 func extractParamHeaderBindingsWithin(tool *Tool, budget int) ([]ParamHeaderBinding, bool) {
 	props := bindableProperties(tool)
-	if _, fits := paramHeaderBindingBytes(props, 0, budget); !fits {
+	c := paramHeaderCount{left: min(budget, math.MaxInt-1)}
+	if !c.count(props, 0, 0) {
 		return nil, false
 	}
-	return paramHeaderBindingsOf(props), true
+	return c.build(props), true
 }
 
 // bindableProperties returns the properties of tool's input schema that
@@ -532,12 +533,75 @@ func clearSharedHeaders(props map[string]headerSchemaProperty, lowered map[strin
 }
 
 // paramHeaderBindingsOf returns the bindings of props (see
-// paramHeaderWalk.collect), and nil when there are none.
+// paramHeaderWalk.collect), and nil when there are none. It counts them
+// first, within no budget, to build them in slices of the size they take.
 func paramHeaderBindingsOf(props map[string]headerSchemaProperty) []ParamHeaderBinding {
+	c := paramHeaderCount{left: math.MaxInt - 1}
+	c.count(props, 0, 0)
+	return c.build(props)
+}
+
+// The sizes paramHeaderCount.count counts, as a client's tool cache does.
+const (
+	bindingSize     = int(unsafe.Sizeof(ParamHeaderBinding{}))
+	pathElementSize = int(unsafe.Sizeof(""))
+)
+
+// paramHeaderCount is what paramHeaderWalk.collect builds of a schema's
+// bindings, counted before it builds any (see count).
+type paramHeaderCount struct {
+	left     int // bytes of the budget left
+	bindings int // bindings counted
+	elements int // elements of their paths, together
+	depth    int // the deepest level of properties walked
+}
+
+// count subtracts from c.left what the bindings of props, depth levels
+// down, take as a client's tool cache counts them: each binding, its
+// header's bytes, and each element of its path with its string header, the
+// elements above props counting pathBytes. It counts the bindings, their
+// path elements and the depth beside, and returns false as soon as a
+// binding would take more than is left, its counts then partial. It
+// allocates nothing. pathBytes is held at c.left+1 past c.left, so that no
+// sum wraps on a 32-bit build; c.elements stays below the budget, as each
+// element takes more than a byte of it.
+func (c *paramHeaderCount) count(props map[string]headerSchemaProperty, depth, pathBytes int) bool {
+	if len(props) > 0 {
+		c.depth = max(c.depth, depth+1)
+	}
+	for name, prop := range props {
+		elements := min(pathBytes+pathElementSize+len(name), c.left+1)
+		if prop.header != "" {
+			size := bindingSize + len(prop.header) + elements
+			if size > c.left {
+				return false
+			}
+			c.left -= size
+			c.bindings++
+			c.elements += depth + 1
+		}
+		if len(prop.Properties) > 0 && !c.count(prop.Properties, depth+1, elements) {
+			return false
+		}
+	}
+	return true
+}
+
+// build returns the bindings of props (see paramHeaderWalk.collect), and nil
+// when there are none. They are built in three slices of the capacities c
+// counted: the walk's place, the bindings, and the elements of every
+// binding's path, each path a part of that one slice, so a binding is kept
+// as long as the others are. Counts short of the bindings, from a count
+// that stopped, only cost the slices growing: the bindings are the same.
+func (c *paramHeaderCount) build(props map[string]headerSchemaProperty) []ParamHeaderBinding {
 	if len(props) == 0 {
 		return nil
 	}
-	var walk paramHeaderWalk
+	walk := paramHeaderWalk{
+		path:     make([]string, 0, c.depth),
+		elements: make([]string, 0, c.elements),
+		out:      make([]ParamHeaderBinding, 0, c.bindings),
+	}
 	walk.collect(props)
 	if len(walk.out) == 0 {
 		return nil
@@ -545,58 +609,28 @@ func paramHeaderBindingsOf(props map[string]headerSchemaProperty) []ParamHeaderB
 	return walk.out
 }
 
-// The sizes paramHeaderBindingBytes counts, as a client's tool cache does.
-const (
-	bindingSize     = int(unsafe.Sizeof(ParamHeaderBinding{}))
-	pathElementSize = int(unsafe.Sizeof(""))
-)
-
-// paramHeaderBindingBytes subtracts from left what the bindings of props
-// that paramHeaderWalk.collect builds take as a client's tool cache counts
-// them: each binding, its header's bytes, and each element of its path with
-// its string header, the elements above props counting pathBytes. It
-// returns what is left, and false as soon as a binding would take more than
-// is left. It allocates nothing. pathBytes is held at left+1 past left, so
-// that no sum wraps on a 32-bit build.
-func paramHeaderBindingBytes(props map[string]headerSchemaProperty, pathBytes, left int) (int, bool) {
-	for name, prop := range props {
-		elements := min(pathBytes+pathElementSize+len(name), left+1)
-		if prop.header != "" {
-			size := bindingSize + len(prop.header) + elements
-			if size > left {
-				return left, false
-			}
-			left -= size
-		}
-		if len(prop.Properties) > 0 {
-			var fits bool
-			if left, fits = paramHeaderBindingBytes(prop.Properties, elements, left); !fits {
-				return left, false
-			}
-		}
-	}
-	return left, true
-}
-
 // paramHeaderWalk collects the bindings of a schema's properties into out
 // (see collect).
 type paramHeaderWalk struct {
-	path []string
-	out  []ParamHeaderBinding
+	path     []string
+	elements []string
+	out      []ParamHeaderBinding
 }
 
 // collect appends to w.out a binding for every property of props with a
 // header, as bindableProperties left them.
 //
 // w.path is the walk's place, shared by every level so that a deep schema
-// costs memory linear in its size; a binding takes a copy of its own.
+// costs memory linear in its size; a binding's path is a copy of it at the
+// end of w.elements, which no other binding's path reaches.
 func (w *paramHeaderWalk) collect(props map[string]headerSchemaProperty) {
 	for name, prop := range props {
 		w.path = append(w.path, name)
 		if prop.header != "" {
-			kept := make([]string, len(w.path))
-			copy(kept, w.path)
-			w.out = append(w.out, ParamHeaderBinding{Path: kept, Header: prop.header})
+			start := len(w.elements)
+			w.elements = append(w.elements, w.path...)
+			path := w.elements[start:len(w.elements):len(w.elements)]
+			w.out = append(w.out, ParamHeaderBinding{Path: path, Header: prop.header})
 		}
 		if len(prop.Properties) > 0 {
 			w.collect(prop.Properties)

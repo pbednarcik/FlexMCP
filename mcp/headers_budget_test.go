@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"unsafe"
@@ -105,7 +106,7 @@ func TestParamHeaderBindingsWithinTheirBudgetAreTheWholeOnes(t *testing.T) {
 	}
 }
 
-// An ordinary tool's bindings cost 83 allocations, each header decoded
+// An ordinary tool's bindings cost 80 allocations, each header decoded
 // once, and the same with a budget as without one.
 func TestParamHeaderBindingsOfAnOrdinaryToolCostTheSameWithABudget(t *testing.T) {
 	if raceEnabled {
@@ -114,7 +115,7 @@ func TestParamHeaderBindingsOfAnOrdinaryToolCostTheSameWithABudget(t *testing.T)
 	tool := headerTool()
 	whole := testing.AllocsPerRun(1000, func() { _ = ExtractParamHeaderBindings(tool) })
 	bounded := testing.AllocsPerRun(1000, func() { _, _ = extractParamHeaderBindingsWithin(tool, testBindingBudget) })
-	assert.LessOrEqual(t, whole, 83.0, "allocations of an ordinary tool's bindings")
+	assert.LessOrEqual(t, whole, 80.0, "allocations of an ordinary tool's bindings")
 	assert.Equal(t, whole, bounded)
 }
 
@@ -161,13 +162,13 @@ func TestParamHeaderBindingCountIsWhatTheBuildHolds(t *testing.T) {
 		tool := &Tool{Name: "t", RawInputSchema: json.RawMessage(raw)}
 		kept := bindingBytes(ExtractParamHeaderBindings(tool))
 		props := bindableProperties(tool)
-		left, fits := paramHeaderBindingBytes(props, 0, kept)
-		assert.True(t, fits, "%s within %d bytes", name, kept)
-		assert.Zero(t, left, "%s within %d bytes", name, kept)
+		c := paramHeaderCount{left: kept}
+		assert.True(t, c.count(props, 0, 0), "%s within %d bytes", name, kept)
+		assert.Zero(t, c.left, "%s within %d bytes", name, kept)
 		if kept > 0 {
 			counted++
-			_, fits = paramHeaderBindingBytes(props, 0, kept-1)
-			assert.False(t, fits, "%s within %d bytes", name, kept-1)
+			c = paramHeaderCount{left: kept - 1}
+			assert.False(t, c.count(props, 0, 0), "%s within %d bytes", name, kept-1)
 		}
 
 		bindings, ok := extractParamHeaderBindingsWithin(tool, kept)
@@ -190,7 +191,78 @@ func TestParamHeaderBindingCountAllocatesNothing(t *testing.T) {
 	} {
 		props := bindableProperties(&Tool{Name: "t", RawInputSchema: schema})
 		require.NotEmpty(t, props, name)
-		allocs := testing.AllocsPerRun(10, func() { _, _ = paramHeaderBindingBytes(props, 0, testBindingBudget) })
+		allocs := testing.AllocsPerRun(10, func() {
+			c := paramHeaderCount{left: testBindingBudget}
+			_ = c.count(props, 0, 0)
+		})
 		assert.Zero(t, allocs, name)
+	}
+}
+
+// Each binding's path is its own: the bindings share one slice of path
+// elements, but appending to one path leaves the paths after it as they
+// were.
+func TestParamHeaderBindingPathsAreTheirOwn(t *testing.T) {
+	for name, tool := range map[string]*Tool{
+		"a chain":  {Name: "t", RawInputSchema: headerChainSchema(20)},
+		"ordinary": headerTool(),
+	} {
+		bindings := ExtractParamHeaderBindings(tool)
+		require.Greater(t, len(bindings), 1, name)
+		for _, binding := range bindings {
+			_ = append(binding.Path, "appended")
+		}
+		assert.ElementsMatch(t, ExtractParamHeaderBindings(tool), bindings, name)
+	}
+}
+
+// A count that stopped before its first binding sizes no slice, but the
+// build still holds every binding: the counts are capacities only.
+func TestParamHeaderBindingsBuiltAfterAStoppedCountAreTheWholeOnes(t *testing.T) {
+	tool := headerTool()
+	props := bindableProperties(tool)
+	c := paramHeaderCount{left: 0}
+	require.False(t, c.count(props, 0, 0), "no binding fits no bytes")
+	require.Zero(t, c.bindings)
+	assert.ElementsMatch(t, ExtractParamHeaderBindings(tool), c.build(props))
+}
+
+// A binding beside a deep chain of properties that binds nothing is built
+// in the three slices, once each: its own, as counted, and the walk's place,
+// a string header for each level of the schema.
+func TestParamHeaderBindingBesideADeepChainIsBuiltInTheSlicesCounted(t *testing.T) {
+	if raceEnabled {
+		t.Skip("the race detector allocates")
+	}
+	const levels = 4900
+	chain := strings.Repeat(`{"type":"object","properties":{"p":`, levels) + `{"type":"string"}` + strings.Repeat(`}}`, levels)
+	tool := &Tool{Name: "d", RawInputSchema: json.RawMessage(
+		`{"type":"object","properties":{"h":{"type":"string","x-mcp-header":"H"},"c":` + chain + `}}`)}
+	props := bindableProperties(tool)
+	c := paramHeaderCount{left: testBindingBudget}
+	require.True(t, c.count(props, 0, 0))
+	require.Equal(t, 1, c.bindings)
+	counted := uint64(testBindingBudget - c.left)
+	assert.Equal(t, 3.0, testing.AllocsPerRun(10, func() { _ = c.build(props) }), "the three slices, once each")
+	place := uint64((levels + 1) * pathElementSize)
+	assert.LessOrEqual(t, allocatedBytes(func() { _ = c.build(props) }), counted+place+8<<10,
+		"%d bytes counted, beside a walk %d levels deep", counted, levels+1)
+}
+
+// A budget of the largest int binds what the whole read does, at its cost:
+// no sum counting it wraps, so the slices are built in what they take.
+func TestParamHeaderBindingsWithinTheLargestBudgetAreTheWholeOnes(t *testing.T) {
+	for name, tool := range map[string]*Tool{
+		"a chain":  {Name: "t", RawInputSchema: headerChainSchema(20)},
+		"ordinary": headerTool(),
+	} {
+		bindings, ok := extractParamHeaderBindingsWithin(tool, math.MaxInt)
+		assert.True(t, ok, name)
+		assert.ElementsMatch(t, ExtractParamHeaderBindings(tool), bindings, name)
+		if !raceEnabled {
+			whole := testing.AllocsPerRun(100, func() { _ = ExtractParamHeaderBindings(tool) })
+			largest := testing.AllocsPerRun(100, func() { _, _ = extractParamHeaderBindingsWithin(tool, math.MaxInt) })
+			assert.Equal(t, whole, largest, name)
+		}
 	}
 }
