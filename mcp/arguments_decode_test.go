@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/json"
 	"fmt"
+	"hash/maphash"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,6 +134,18 @@ func checkCallToolParamsDiff(t *testing.T, data []byte) {
 		require.EqualError(t, gotErr, wantErr.Error(), "%q", data)
 	} else {
 		require.NoError(t, gotErr, "%q", data)
+	}
+	// Where the single pass settles the arguments it notes namesRepeat's
+	// answer for them, with their sum; the decode before it noted nothing.
+	if got.sentRepeat != repeatUnknown {
+		want.sentRepeat = repeatNone
+		if namesRepeat(want.sent) {
+			want.sentRepeat = repeatFound
+		}
+		want.repeatSum = maphash.Bytes(holdSeed, want.sent)
+	} else if len(got.sent) > 0 {
+		_, fast := decodeArgumentsFast(got.sent)
+		require.False(t, fast, "%q: the single pass settled the arguments and noted nothing", data)
 	}
 	require.Equal(t, want, got, "%q", data)
 	requireSameFloatBits(t, want.Arguments, got.Arguments, data)

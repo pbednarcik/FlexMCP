@@ -69,14 +69,18 @@ var FollowBytes func(params any, onDemand func(name string) bool)
 // at once; RoundTrip, the mark MarkRoundTrip sets; SentSum, the hash of
 // Sent's bytes MarkExposed took, which tells bytes rewritten in their own
 // array since; Exposed, whether MarkExposed marked the params, without
-// which SentSum is not set; and Undecodable, whether Sent are bytes a hook
-// left that do not decode, on which BindArguments fails. It is small enough
-// for a closure to hold by value.
+// which SentSum is not set; Undecodable, whether Sent are bytes a hook
+// left that do not decode, on which BindArguments fails; SentRepeat, what
+// the decode that read Sent noted of a member named twice in them; and
+// RepeatSum, the sum of Sent that decode took, for which alone the note
+// holds. It is small enough for a closure to hold by value.
 type Call struct {
 	Sent, Raw                       []byte
 	Arguments, Getters              any
 	SentSum                         uint64
 	RoundTrip, Exposed, Undecodable bool
+	SentRepeat                      uint8
+	RepeatSum                       uint64
 }
 
 // CallOf holds a func(mcp.CallToolParams) Call, the Call of params. Rejoin

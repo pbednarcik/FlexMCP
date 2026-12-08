@@ -78,12 +78,12 @@ func (r CallToolRequest) BindArguments(target any) error {
 	}
 
 	if len(r.Params.RawArguments) > 0 {
-		changed, ok := r.Params.changedArguments()
+		changed, ok, note := r.Params.changedArgumentsNoting()
 		if !ok {
 			if r.Params.undecodableBytes() {
 				return bindUndecodable(r.Params.RawArguments, target)
 			}
-			return bindJSON(r.Params.RawArguments, target)
+			return bindJSONNoted(r.Params.RawArguments, target, r.Params.sentRepeatOf(r.Params.RawArguments, note))
 		}
 		if raw, isRaw := changed.(json.RawMessage); isRaw {
 			return bindJSON(raw, target)
@@ -102,7 +102,14 @@ func (r CallToolRequest) BindArguments(target any) error {
 // member twice it binds data's decode instead (decodeLast), so that a repeated
 // member whose value is an object is not merged into one field from both.
 func bindJSON(data []byte, target any) error {
-	if namesRepeat(data) {
+	return bindJSONNoted(data, target, repeatUnknown)
+}
+
+// bindJSONNoted binds data as bindJSON does, told by repeat what the decode
+// that read data noted of a member named twice, and scanning data for one
+// only when it noted nothing.
+func bindJSONNoted(data []byte, target any, repeat repeatState) error {
+	if repeat == repeatFound || repeat == repeatUnknown && repeatScan(data) {
 		decoded, err := decodeLast(data)
 		if err != nil {
 			return err
@@ -110,6 +117,26 @@ func bindJSON(data []byte, target any) error {
 		return bindValue(decoded, target)
 	}
 	return unmarshalArguments(data, target)
+}
+
+// sentRepeatOf returns note, what changedArgumentsNoting found the decode that
+// read sent noted of them as they stand, when data are sent's own array. For
+// any other bytes it returns repeatUnknown, and they are scanned.
+func (p CallToolParams) sentRepeatOf(data []byte, note repeatState) repeatState {
+	if note == repeatUnknown || len(data) == 0 || len(data) != len(p.sent) || &data[0] != &p.sent[0] {
+		return repeatUnknown
+	}
+	return note
+}
+
+// sentNote returns what the decode that read sent noted of a member named
+// twice in them, when sum, the sum of sent as they stand, is the one that
+// decode took; else repeatUnknown.
+func (p CallToolParams) sentNote(sum uint64) repeatState {
+	if p.sentRepeat == repeatUnknown || sum != p.repeatSum {
+		return repeatUnknown
+	}
+	return p.sentRepeat
 }
 
 // undecodableBytes reports whether RawArguments are still the bytes a hook
@@ -170,39 +197,53 @@ func unmarshalArguments(data []byte, target any) error {
 // before any of them ran tells (one more pass over sent, no allocation, and
 // only for a call they may have seen that has a map to compare).
 func (p CallToolParams) changedArguments() (any, bool) {
+	changed, ok, _ := p.changedArgumentsNoting()
+	return changed, ok
+}
+
+// changedArgumentsNoting answers as changedArguments does and, when it finds
+// no change, what the decode that read sent noted of a member named twice in
+// them, while their sum is still the one that decode took (sentNote). Else
+// the note is repeatUnknown.
+func (p CallToolParams) changedArgumentsNoting() (any, bool, repeatState) {
 	if !p.exposed || len(p.sent) == 0 {
-		return nil, false
+		if p.sentRepeat == repeatUnknown {
+			return nil, false, repeatUnknown
+		}
+		return nil, false, p.sentNote(maphash.Bytes(holdSeed, p.sent))
 	}
 	if p.undecodable {
 		// sent leave no arguments: a map is one set since.
 		if p.Arguments != nil {
-			return p.Arguments, true
+			return p.Arguments, true, repeatUnknown
 		}
-		return nil, false
+		return nil, false, repeatUnknown
 	}
 	current := p.Arguments
 	if current == nil && p.lazy != nil {
 		if !p.lazy.built.Load() {
-			return nil, false
+			return nil, false, repeatUnknown
 		}
 		current = p.lazy.get()
 	}
 	// sent shares RawArguments' array: bytes rewritten where they lie are
 	// no longer what the map was decoded from, and are bound as new bytes.
-	if maphash.Bytes(holdSeed, p.sent) != p.sentSum {
-		return nil, false
+	sum := maphash.Bytes(holdSeed, p.sent)
+	if sum != p.sentSum {
+		return nil, false, repeatUnknown
 	}
+	note := p.sentNote(sum)
 	walk := holdWalk{data: p.sent}
 	if walk.holds(current) {
-		return nil, false
+		return nil, false, note
 	}
 	// A false that is no difference found is settled by the decode: taken
 	// for a change, it would bind the map's float64s where validation judged
 	// the numbers as written.
-	if (walk.doubt || namesRepeat(p.sent)) && decodesTo(p.sent, current) {
-		return nil, false
+	if (walk.doubt || note == repeatFound || note == repeatUnknown && repeatScan(p.sent)) && decodesTo(p.sent, current) {
+		return nil, false, note
 	}
-	return current, true
+	return current, true, repeatUnknown
 }
 
 // decodesTo reports whether sent decodes to v, by decoding it.

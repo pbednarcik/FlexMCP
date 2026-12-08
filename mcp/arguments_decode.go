@@ -38,13 +38,22 @@ func decodeArgumentsNumbers(data []byte) (any, bool) {
 // UTF-8 or an escape it cannot read, a number out of range, or an input
 // longer than maxFastInput.
 func decodeArgumentsFast(data []byte) (any, bool) {
+	value, _, ok := decodeArgumentsNoting(data)
+	return value, ok
+}
+
+// decodeArgumentsNoting reads data as decodeArgumentsFast does and reports,
+// besides, whether an object in it named a member twice, as namesRepeat
+// answers for text it could read.
+func decodeArgumentsNoting(data []byte) (value any, repeated, ok bool) {
 	if len(data) > maxFastInput {
-		return nil, false
+		return nil, false, false
 	}
 	d := argumentDecoders.get()
-	value, ok := d.decodeArguments(data)
+	value, ok = d.decodeArguments(data)
+	repeated = d.repeated
 	argumentDecoders.put(d)
-	return value, ok
+	return value, repeated, ok
 }
 
 // decodeArguments reads data as decodeArgumentsFast does, with d, and lets go

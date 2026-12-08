@@ -35,10 +35,16 @@ func init() {
 	argsdecode.MarkExposed = func(params any) {
 		p := params.(*CallToolParams)
 		p.exposed = true
-		p.sentSum = maphash.Bytes(holdSeed, p.sent)
+		// Marked as decoded: the decode's sum, when it took one, is of the
+		// same bytes.
+		if p.sentRepeat != repeatUnknown {
+			p.sentSum = p.repeatSum
+		} else {
+			p.sentSum = maphash.Bytes(holdSeed, p.sent)
+		}
 	}
 	argsdecode.CallOf = func(p CallToolParams) argsdecode.Call {
-		return argsdecode.Call{Sent: p.sent, Raw: p.RawArguments, Arguments: p.Arguments, Getters: p.lazy, RoundTrip: p.roundTrip, SentSum: p.sentSum, Exposed: p.exposed, Undecodable: p.undecodable}
+		return argsdecode.Call{Sent: p.sent, Raw: p.RawArguments, Arguments: p.Arguments, Getters: p.lazy, RoundTrip: p.roundTrip, SentSum: p.sentSum, Exposed: p.exposed, Undecodable: p.undecodable, SentRepeat: uint8(p.sentRepeat), RepeatSum: p.repeatSum}
 	}
 	argsdecode.Rejoin = func(handed CallToolParams, call argsdecode.Call) CallToolParams {
 		return handed.rejoined(call)
@@ -89,6 +95,8 @@ func (p CallToolParams) rejoined(call argsdecode.Call) CallToolParams {
 	p.exposed = true
 	if len(p.sent) == 0 {
 		p.sent = call.Sent
+		p.sentRepeat = repeatState(call.SentRepeat)
+		p.repeatSum = call.RepeatSum
 		p.sentSum = call.SentSum
 		p.undecodable = call.Undecodable
 		if !call.Exposed {

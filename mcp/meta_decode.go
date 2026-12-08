@@ -29,6 +29,10 @@ type valueDecoder struct {
 	// numbers keeps each number as the json.Number of its literal, as a
 	// json.Decoder with UseNumber does, rather than a float64.
 	numbers bool
+	// repeated is set when an object the decode read named a member twice,
+	// its names compared as decoded: the map it built did not grow. start
+	// clears it.
+	repeated bool
 }
 
 // keptString is a string a decoder kept, and its boxed form once it was read
@@ -70,6 +74,7 @@ func newValueDecoder() any {
 func (d *valueDecoder) start(data []byte) {
 	d.in = *bytes.NewBuffer(data)
 	d.dec.Reset(&d.in, metaJSONOptions)
+	d.repeated = false
 }
 
 // finish lets go of the input, so a pooled decoder keeps none of a caller's
@@ -256,7 +261,11 @@ func (d *valueDecoder) object() (any, bool) {
 		if !ok {
 			return nil, false
 		}
+		n := len(m)
 		m[key] = value
+		if len(m) == n {
+			d.repeated = true
+		}
 	}
 	if _, err := d.dec.ReadToken(); err != nil {
 		return nil, false

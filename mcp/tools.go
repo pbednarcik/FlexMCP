@@ -6,6 +6,7 @@ import (
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"net/http"
 	"os"
 )
@@ -115,6 +116,14 @@ type CallToolParams struct {
 	// the call has no arguments, and BindArguments fails on them while
 	// RawArguments are still those bytes. A decode clears it.
 	undecodable bool
+	// sentRepeat is what the decode that read sent noted of them: whether an
+	// object in them names a member twice, or nothing, for arguments it left
+	// to the getters or to json.Unmarshal.
+	sentRepeat repeatState
+	// repeatSum is the sum of sent the decode took when it noted sentRepeat:
+	// the note holds for bytes with this sum alone, whatever wrote into them
+	// or replaced them since and whatever sum was taken of them later.
+	repeatSum uint64
 }
 
 // UnmarshalJSON preserves the original arguments JSON while also populating
@@ -149,6 +158,8 @@ func (p *CallToolParams) UnmarshalJSON(data []byte) error {
 	p.sent = nil
 	p.exposed = false
 	p.undecodable = false
+	p.sentRepeat = repeatUnknown
+	p.repeatSum = 0
 
 	if len(raw.Arguments) == 0 {
 		return nil
@@ -164,8 +175,13 @@ func (p *CallToolParams) UnmarshalJSON(data []byte) error {
 		p.lazy = &lazyArguments{raw: raw.Arguments}
 		return nil
 	}
-	if arguments, ok := decodeArgumentsFast(raw.Arguments); ok {
+	if arguments, repeated, ok := decodeArgumentsNoting(raw.Arguments); ok {
 		p.Arguments = arguments
+		p.sentRepeat = repeatNone
+		if repeated {
+			p.sentRepeat = repeatFound
+		}
+		p.repeatSum = maphash.Bytes(holdSeed, raw.Arguments)
 		return nil
 	}
 	return json.Unmarshal(raw.Arguments, &p.Arguments)
