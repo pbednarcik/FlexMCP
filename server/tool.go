@@ -690,9 +690,10 @@ func (s *MCPServer) handleToolCallChecked(
 	// SkipInputValidation is validated by neither.
 	validate := s.inputValidator != nil && !tool.SkipInputValidation
 	if validate && !s.validateInChain {
-		ran, err := s.inputValidator.validateRegistered(tool.Tool, called.inputSchema, called.inputSchemaKept, s.argumentsToValidate(request, tool.ArgumentsOnDemand))
+		args, roundTrip := s.argumentsToValidate(request, tool.ArgumentsOnDemand)
+		ran, err := s.inputValidator.validateRegistered(tool.Tool, called.inputSchema, called.inputSchemaKept, args)
 		if ran {
-			s.markRoundTrip(&request.Params)
+			markRoundTripAs(&request.Params, roundTrip)
 		}
 		if err != nil {
 			refusal, proceed, fault := s.answerInvalidInput(ctx, tool.Tool, request, err)

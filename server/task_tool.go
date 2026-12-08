@@ -99,9 +99,10 @@ func (s *MCPServer) handleToolCallAsTask(
 		if hasTaskHandler {
 			toolDef = toolToUse.Tool
 		}
-		ran, err := s.inputValidator.validateRegistered(toolDef, called.inputSchema, called.inputSchemaKept, s.argumentsToValidate(request, onDemand))
+		args, roundTrip := s.argumentsToValidate(request, onDemand)
+		ran, err := s.inputValidator.validateRegistered(toolDef, called.inputSchema, called.inputSchemaKept, args)
 		if ran {
-			s.markRoundTrip(&request.Params)
+			markRoundTripAs(&request.Params, roundTrip)
 		}
 		if err != nil {
 			refusal, proceed, fault := s.answerInvalidInput(ctx, toolDef, request, err)

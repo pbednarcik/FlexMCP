@@ -17,7 +17,8 @@ import (
 //
 // Validation reads the call the chain hands it. A middleware that hands down
 // a new map in Params.Arguments has that map validated, read as a hook
-// before the call has its own. A change made in place to the decoded map is
+// before the call has its own: one that holds what the bytes decode to is
+// judged as those bytes, one that does not as encoded again. A change made in place to the decoded map is
 // validated only when every number the client sent was exact; when one was
 // not, written with an exponent or over 15 digits, the bytes the client sent
 // are validated and the change reaches the handler unchecked. To change the
@@ -60,16 +61,18 @@ func WithInputValidationInsideMiddleware() ServerOption {
 // Arguments as the dispatcher held them: a request that still holds both is
 // validated as the dispatcher would have validated it, one whose middleware
 // replaced either as a round trip of its Arguments, as under a hook before
-// the call.
+// the call that changed them, unless the bytes it binds are still the ones
+// the map was decoded from (bindsSent): a new map holding what was sent is
+// judged as those bytes.
 //
 // Every parameter is a word or a few, never reassigned, so the closure holds
 // them by value: building it is the one allocation the option adds to a
 // call.
 func (s *MCPServer) validatingHandler(registered *ServerTool, schema *cachedToolSchema, kept bool, sentRaw json.RawMessage, sentArguments any, next ToolHandlerFunc) ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		roundTrip := hooksSeeCallArguments(s.hooks) ||
-			!sameBytes(request.Params.RawArguments, sentRaw) ||
-			!sameArguments(request.Params.Arguments, sentArguments)
+		roundTrip := (!sameBytes(request.Params.RawArguments, sentRaw) ||
+			!sameArguments(request.Params.Arguments, sentArguments) ||
+			hooksSeeCallArguments(s.hooks)) && !bindsSent(request.Params)
 		ran, err := s.inputValidator.validateRegistered(registered.Tool, schema, kept, argumentsToValidateAs(request, registered.ArgumentsOnDemand, roundTrip))
 		if ran {
 			markRoundTripAs(&request.Params, roundTrip)

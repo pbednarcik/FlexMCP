@@ -49,6 +49,7 @@ func init() {
 	argsdecode.Rejoin = func(handed CallToolParams, call argsdecode.Call) CallToolParams {
 		return handed.rejoined(call)
 	}
+	argsdecode.BindsSent = func(p CallToolParams) bool { return p.bindsSent() }
 	argsdecode.FollowBytes = func(params any, onDemand func(name string) bool) {
 		p := params.(*CallToolParams)
 		*p = p.followBytes(onDemand)
@@ -184,6 +185,20 @@ func (p CallToolParams) followBytes(onDemand func(name string) bool) CallToolPar
 	p.Arguments, ok = decodeFollowed(raw)
 	p.undecodable = !ok
 	return p
+}
+
+// bindsSent reports whether BindArguments binds p's RawArguments as the
+// bytes the map was decoded from (argsdecode.BindsSent): p is marked, its
+// RawArguments are sent, which decode and were not written since their sum
+// was taken, and the map, built or left to the getters, still holds them
+// (changedArguments). One pass over sent for the sum, and changedArguments'.
+func (p CallToolParams) bindsSent() bool {
+	if !p.exposed || p.undecodable || len(p.sent) == 0 || len(p.RawArguments) != len(p.sent) ||
+		&p.RawArguments[0] != &p.sent[0] || maphash.Bytes(holdSeed, p.sent) != p.sentSum {
+		return false
+	}
+	_, changed := p.changedArguments()
+	return !changed
 }
 
 // decodeFollowed returns the value json.Unmarshal into an any builds of raw,

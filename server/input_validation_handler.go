@@ -28,8 +28,9 @@ type CallArguments struct {
 	// Effective is the object validation checked, after any before-call or
 	// before-any hook, or a middleware's replacement of the arguments under
 	// WithInputValidationInsideMiddleware: {} for null or none, nil for a
-	// non-object. A number is a float64, or a json.Number under such a hook
-	// or replacement, in process, or, within
+	// non-object. A number is a float64, or a json.Number in a map such a
+	// hook or replacement left that no longer holds what the bytes decode
+	// to, in process, or, within
 	// WithMaxValidatedValues, when any number sent has an exponent or over 15
 	// digits: accept both. A number typed as number that failed as the
 	// float64 nearest it (WithInputSchemaValidation) is that float64.

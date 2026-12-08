@@ -590,21 +590,22 @@ func TestBindArgumentsMiddlewareSetsNilAndNewBytes(t *testing.T) {
 }
 
 // RequireWholeInt stays strict behind a middleware that hands down a request
-// it built: a hook put 2^53 in the map where the client sent one more,
-// validation judged the map, and the float64 may stand for either, in the
+// it built: a hook put 2^53+2 in the map where the client sent 2^53+1,
+// validation judged the map, and the float64 may stand for others, in the
 // request the middleware was handed, in one it built with those Arguments or
 // none, and in one the hook built. A request the middleware decoded itself
-// carries no such mark unless validation inside the chain judged it: its
-// number reads as its own bytes hold it. Mutants it catches: the mark not
-// given to a built request; given to one with bytes of its own.
+// carries no such mark: its number reads as its own bytes hold it, which
+// validation inside the chain judged as written, since its map holds them.
+// Mutants it catches: the mark not given to a built request; given to one
+// with bytes of its own.
 func TestRequireWholeIntBehindABuiltRequest(t *testing.T) {
-	const schema = `{"type":"object","properties":{"count":{"type":"integer","maximum":9007199254740992}}}`
+	const schema = `{"type":"object","properties":{"count":{"type":"integer","maximum":9007199254740994}}}`
 	for _, hands := range []string{"none", "pass", "handed", "left out", "the hook builds", "decoded again"} {
 		for _, inside := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/inside=%v", hands, inside), func(t *testing.T) {
 				hooks := &Hooks{}
 				hooks.AddBeforeCallTool(func(_ context.Context, _ any, r *mcp.CallToolRequest) {
-					r.Params.Arguments = map[string]any{"count": float64(1 << 53)}
+					r.Params.Arguments = map[string]any{"count": float64(1<<53 + 2)}
 					if hands == "the hook builds" {
 						*r = builtRequest(*r, "handed", "", 0)
 					}
@@ -638,8 +639,9 @@ func TestRequireWholeIntBehindABuiltRequest(t *testing.T) {
 					return mcp.NewToolResultText(fmt.Sprintf("%d inexact=%v", n, errors.Is(err, mcp.ErrArgumentInexact))), nil
 				})
 				want := "0 inexact=true"
-				if hands == "decoded again" && !inside {
-					// Validation ran before the middleware and never judged these bytes.
+				if hands == "decoded again" {
+					// Before the chain validation never judged these bytes; inside
+					// it, it judged them as written.
 					want = "9007199254740993 inexact=false"
 				}
 				assert.Equal(t, want, bindCall(t, srv, `{"count":9007199254740993}`, false))
@@ -724,20 +726,42 @@ func TestBindArgumentsMiddlewareLinkAllocations(t *testing.T) {
 }
 
 // An input validation handler that changes the arguments it is given and
-// lets the call run has its change bound. Mutant it catches: a server with a
-// validation handler left out of callArgumentsSeen (mallory/1000).
+// lets the call run has its change bound, with no hook and under a
+// before-call hook that left the arguments as sent, where Effective is the
+// call's own map. Under a hook that set a map no longer holding what the
+// bytes decode to, Effective is the copy that map was judged as, encoded
+// again, so the change is lost and the hook's map is bound (zed/1000).
+// Mutants it catches: a server with a validation handler left out of
+// callArgumentsSeen (mallory/1000); the arguments judged as a round trip
+// under a hook that changed nothing (mallory/1000).
 func TestBindArgumentsValidationHandlerChange(t *testing.T) {
-	for _, onDemand := range []bool{false, true} {
-		t.Run(fmt.Sprintf("onDemand=%v", onDemand), func(t *testing.T) {
-			srv := NewMCPServer("test", "1.0.0", WithToolCapabilities(false), WithInputSchemaValidation(),
-				WithInputValidationHandler(func(_ context.Context, _ mcp.Tool, args CallArguments, _ InputValidationFailure) (*mcp.CallToolResult, bool) {
-					args.Effective["user"] = "alice"
-					args.Effective["count"] = float64(1)
-					return nil, false
-				}))
-			srv.AddTools(bindTool(onDemand))
-			assert.Equal(t, "alice/1", bindCall(t, srv, `{"user":"mallory","count":1000}`, false))
-		})
+	for _, hook := range []string{"none", "no-op", "sets a map"} {
+		for _, onDemand := range []bool{false, true} {
+			t.Run(fmt.Sprintf("hook=%s/onDemand=%v", hook, onDemand), func(t *testing.T) {
+				options := []ServerOption{WithToolCapabilities(false), WithInputSchemaValidation(),
+					WithInputValidationHandler(func(_ context.Context, _ mcp.Tool, args CallArguments, _ InputValidationFailure) (*mcp.CallToolResult, bool) {
+						args.Effective["user"] = "alice"
+						args.Effective["count"] = float64(1)
+						return nil, false
+					})}
+				want := "alice/1"
+				if hook != "none" {
+					hooks := &Hooks{}
+					hooks.AddBeforeCallTool(func(_ context.Context, _ any, r *mcp.CallToolRequest) {
+						if hook == "sets a map" {
+							r.Params.Arguments = map[string]any{"user": "zed", "count": float64(1000)}
+						}
+					})
+					options = append(options, WithHooks(hooks))
+					if hook == "sets a map" {
+						want = "zed/1000"
+					}
+				}
+				srv := NewMCPServer("test", "1.0.0", options...)
+				srv.AddTools(bindTool(onDemand))
+				assert.Equal(t, want, bindCall(t, srv, `{"user":"mallory","count":1000}`, false))
+			})
+		}
 	}
 }
 

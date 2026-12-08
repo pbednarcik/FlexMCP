@@ -921,12 +921,15 @@ func (a callArguments) pastCap(value any) bool {
 	return room > 0 && valuesPast(value, &room)
 }
 
-// argumentsToValidate is what input validation reads of a call: the arguments
-// as the client sent them, which need no encoding again to be read and keep
-// their numbers exact, unless a hook that runs before the call holds the
-// request and could have changed them, or they are null, which validates as
-// an empty object. Sent as raw, they carry their decode too: with no such
-// hook nothing writes Arguments between the request's decode and validation,
+// argumentsToValidate is what input validation reads of a call, and whether
+// that is a round trip of its Arguments, which the call is then marked with
+// (markRoundTripAs): the bytes BindArguments binds, as the client sent them
+// or as a hook that runs before the call left them, which need no encoding
+// again to be read and keep their numbers exact, unless such a hook left
+// Arguments that are no longer their decode, which BindArguments then binds
+// (argsdecode.BindsSent), or they are null, which validates as an empty
+// object. Sent as raw, they carry their decode too: with no such hook
+// nothing writes Arguments between the request's decode and validation,
 // since middlewares run after it, or, inside the middleware chain, unless one
 // replaced them (validatingHandler).
 //
@@ -936,8 +939,9 @@ func (a callArguments) pastCap(value any) bool {
 // object, which only a hook can have written since the decode refuses a
 // client's, their decode, as a call decoded at once carries it, so that it
 // reads what it reads without the opt-in.
-func (s *MCPServer) argumentsToValidate(request mcp.CallToolRequest, onDemand bool) callArguments {
-	return argumentsToValidateAs(request, onDemand, hooksSeeCallArguments(s.hooks))
+func (s *MCPServer) argumentsToValidate(request mcp.CallToolRequest, onDemand bool) (args callArguments, roundTrip bool) {
+	roundTrip = hooksSeeCallArguments(s.hooks) && !bindsSent(request.Params)
+	return argumentsToValidateAs(request, onDemand, roundTrip), roundTrip
 }
 
 // argumentsToValidateAs is argumentsToValidate for a call whose Arguments
@@ -950,8 +954,8 @@ func argumentsToValidateAs(request mcp.CallToolRequest, onDemand, roundTrip bool
 			arguments = m
 		}
 	}
-	if len(raw) == 0 || string(raw) == "null" || roundTrip {
-		if arguments == nil && onDemand && len(raw) > 0 && string(raw) != "null" {
+	if len(raw) == 0 || isNull(raw) || roundTrip {
+		if arguments == nil && onDemand && len(raw) > 0 && !isNull(raw) {
 			arguments = decodedArguments(request.Params)
 		}
 		return callArguments{decoded: arguments}
@@ -959,18 +963,12 @@ func argumentsToValidateAs(request mcp.CallToolRequest, onDemand, roundTrip bool
 	return callArguments{raw: raw, decoded: arguments}
 }
 
-// markRoundTrip marks params, through argsdecode, when a before-hook is
-// registered and the call carries raw arguments other than null: validation
-// then read a round trip of them. Call it once validation ran, whether the
-// call passed or not.
-func (s *MCPServer) markRoundTrip(params *mcp.CallToolParams) {
-	markRoundTripAs(params, hooksSeeCallArguments(s.hooks))
-}
-
-// markRoundTripAs is markRoundTrip for a call validation read as a round trip
-// when roundTrip is set (argumentsToValidateAs).
+// markRoundTripAs marks params, through argsdecode, when validation read a
+// round trip of the call's Arguments, roundTrip (argumentsToValidate), and
+// the call carries raw arguments other than null. Call it once validation
+// ran, whether the call passed or not.
 func markRoundTripAs(params *mcp.CallToolParams, roundTrip bool) {
-	if roundTrip && len(params.RawArguments) > 0 && string(params.RawArguments) != "null" {
+	if roundTrip && len(params.RawArguments) > 0 && !isNull(params.RawArguments) {
 		// MarkRoundTrip is an indirect call, so what it is given escapes. The
 		// copy is declared here, so that only a call that is marked pays for
 		// it, and the caller's request stays on its stack.
@@ -980,11 +978,22 @@ func markRoundTripAs(params *mcp.CallToolParams, roundTrip bool) {
 	}
 }
 
+// isNull reports whether raw, arguments a client sent or a hook left, is
+// null: a client's carry no whitespace around it, a hook's may, as
+// json.Encoder writes it.
+func isNull(raw []byte) bool {
+	return string(bytes.TrimSpace(raw)) == "null"
+}
+
 // hooksSeeCallArguments reports whether a hook runs before a tools/call with
 // the request in hand.
 func hooksSeeCallArguments(hooks *Hooks) bool {
 	return hooks != nil && (len(hooks.OnBeforeAny) > 0 || len(hooks.OnBeforeCallTool) > 0)
 }
+
+// bindsSent is argsdecode's BindsSent, under the type package mcp set it
+// with.
+var bindsSent = argsdecode.BindsSent.(func(mcp.CallToolParams) bool)
 
 // normalizeArgumentsForValidation converts the raw arguments value (which may
 // be a json.RawMessage, a map, or already-decoded slice/scalars) into the

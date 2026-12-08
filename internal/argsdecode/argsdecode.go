@@ -50,6 +50,16 @@ var MarkRoundTrip func(params any)
 // sets it when it is initialised.
 var MarkExposed func(params any)
 
+// BindsSent holds a func(mcp.CallToolParams) bool, which reports whether
+// BindArguments binds the params' RawArguments as the bytes the map, built or
+// left to the getters, was decoded from: the call's own or a hook's that
+// FollowBytes took, marked by MarkExposed, unwritten since their sum, that
+// decode, beside a map that still holds them. Input validation then judges
+// those bytes as written, as it judges a call no hook saw. It takes the
+// params by value, as CallOf does. Package mcp sets it when it is
+// initialised.
+var BindsSent any
+
 // FollowBytes is called by the server on params, a *mcp.CallToolParams, once
 // the hooks before the call ran on a call MarkExposed marked. When they left
 // RawArguments that are not the bytes the map was decoded from, or bytes

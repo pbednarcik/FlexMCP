@@ -84,7 +84,10 @@ type OnRequestInitializationFunc func(ctx context.Context, id any, message any) 
 // or rewritten in place, set where the client sent none or in a request it
 // built, become the call's arguments once every hook before the call ran, an
 // OnBeforeAny hook's too: input validation judges them, and the getters, the
-// middlewares, the hooks after the call and BindArguments read them. Bytes
+// middlewares, the hooks after the call and BindArguments read them.
+// Validation judges the bytes the call binds, the client's or a hook's, as
+// written, as with no hook, and a map that no longer holds what the bytes
+// decode to as encoded again. Bytes
 // that do not decode leave no arguments, and BindArguments fails on them,
 // even where they would bind. New bytes beside a new or changed map leave
 // the map the call's arguments (mcp.CallToolRequest.BindArguments). A hook

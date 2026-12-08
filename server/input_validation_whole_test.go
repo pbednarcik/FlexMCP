@@ -22,13 +22,13 @@ type wholeReading struct {
 // wholeServer serves the tools "bounded", "unbounded" and "unvalidated",
 // which has no input schema, so validation skips it. Each calls
 // RequireWholeInt on "limit" and sends what it answered to readings. With
-// hook set, a before-hook that changes nothing is registered, so validation
-// reads a round trip of the arguments.
-func wholeServer(hook bool, readings chan<- wholeReading) *MCPServer {
+// hook set, a before-hook of that kind (addBeforeHook) that changes nothing
+// is registered.
+func wholeServer(hook string, readings chan<- wholeReading) *MCPServer {
 	options := []ServerOption{WithToolCapabilities(false), WithInputSchemaValidation(), WithTaskCapabilities(true, true, true)}
-	if hook {
+	if hook != "" {
 		hooks := &Hooks{}
-		hooks.AddBeforeCallTool(func(context.Context, any, *mcp.CallToolRequest) {})
+		addBeforeHook(hooks, hook, func(context.Context, any, *mcp.CallToolRequest) {})
 		options = append(options, WithHooks(hooks))
 	}
 	srv := NewMCPServer("test", "1.0.0", options...)
@@ -49,10 +49,12 @@ func wholeServer(hook bool, readings chan<- wholeReading) *MCPServer {
 	return srv
 }
 
-// A handler's strict integer is what validation judged: under a before-hook
-// validation judged a round trip of the arguments, so a float64 of 2^53 or
-// more is inexact there, and without one it is the client's literal. The
-// task-augmented call is the second validation site.
+// A handler's strict integer is what validation judged: the client's
+// literal, with no hook and under a before-hook that left the arguments as
+// sent, which validation judged as written too, a before-call or a
+// before-any one. The task-augmented call is the second validation site.
+// Mutant it catches: the call marked as a round trip under a hook that
+// changed nothing (inexact past 2^53).
 func TestRequireWholeIntUnderABeforeHook(t *testing.T) {
 	if strconv.IntSize != 64 {
 		t.Skip("the rows are 64-bit values")
@@ -66,13 +68,13 @@ func TestRequireWholeIntUnderABeforeHook(t *testing.T) {
 		n       int64
 		err     error
 	}{
-		{"hook: past 2^53 is inexact", true, "bounded", `9007199254740993`, "", 0, mcp.ErrArgumentInexact},
-		{"hook: 2^53 is inexact", true, "bounded", `9007199254740992`, "", 0, mcp.ErrArgumentInexact},
+		{"hook: past the bound is refused", true, "bounded", `9007199254740993`, "maximum", 0, nil},
+		{"hook: 2^53 is read", true, "bounded", `9007199254740992`, "", 9007199254740992, nil},
 		{"hook: below 2^53 is exact", true, "bounded", `9007199254740991`, "", 9007199254740991, nil},
-		{"hook: a fraction that rounds to 1 is 1", true, "bounded", `1.0000000000000001`, "", 1, nil},
+		{"hook: a fraction is refused", true, "bounded", `1.0000000000000001`, "integer", 0, nil},
 		{"hook: past the range of int", true, "unbounded", `9223372036854775808`, "", 0, mcp.ErrArgumentOutOfRange},
-		{"hook: MaxInt64 rounds to 2^63, out of range", true, "unbounded", `9223372036854775807`, "", 0, mcp.ErrArgumentOutOfRange},
-		{"hook: past 2^53 without a bound is inexact", true, "unbounded", `9007199254740993`, "", 0, mcp.ErrArgumentInexact},
+		{"hook: MaxInt64 is read", true, "unbounded", `9223372036854775807`, "", math.MaxInt64, nil},
+		{"hook: the literal is read", true, "unbounded", `9007199254740993`, "", 9007199254740993, nil},
 		{"hook: a tool validation skips reads the literal", true, "unvalidated", `9007199254740993`, "", 9007199254740993, nil},
 		{"no hook: past the bound is refused", false, "bounded", `9007199254740993`, "maximum", 0, nil},
 		{"no hook: a fraction is refused", false, "bounded", `1.0000000000000001`, "integer", 0, nil},
@@ -81,61 +83,71 @@ func TestRequireWholeIntUnderABeforeHook(t *testing.T) {
 		{"no hook: past the range of int", false, "unbounded", `9223372036854775808`, "", 0, mcp.ErrArgumentOutOfRange},
 	}
 	for _, tc := range tests {
-		message := func(task string) string {
-			return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tc.tool +
-				`","arguments":{"limit":` + tc.limit + `}` + task + `}}`
+		kinds := []string{""}
+		if tc.hook {
+			kinds = beforeHooks
 		}
-		check := func(t *testing.T, readings chan wholeReading, ran bool) {
-			t.Helper()
-			if tc.refused != "" {
-				require.False(t, ran, "the handler ran for a call validation refuses")
-				return
+		for _, kind := range kinds {
+			name := tc.name
+			if kind != "" {
+				name += " (" + kind + ")"
 			}
-			require.True(t, ran, "the handler did not run")
-			got := <-readings
-			if tc.err != nil {
-				assert.ErrorIs(t, got.err, tc.err)
-				return
+			message := func(task string) string {
+				return `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"` + tc.tool +
+					`","arguments":{"limit":` + tc.limit + `}` + task + `}}`
 			}
-			require.NoError(t, got.err)
-			assert.Equal(t, tc.n, int64(got.n))
-		}
-
-		t.Run(tc.name+", synchronous", func(t *testing.T) {
-			readings := make(chan wholeReading, 1)
-			out := handled(t, wholeServer(tc.hook, readings), message(""))
-			if tc.refused != "" {
-				assert.Contains(t, out, tc.refused)
-			}
-			check(t, readings, len(readings) == 1)
-		})
-
-		t.Run(tc.name+", task-augmented", func(t *testing.T) {
-			readings := make(chan wholeReading, 1)
-			srv := wholeServer(tc.hook, readings)
-			resp := srv.HandleMessage(t.Context(), json.RawMessage(message(`,"task":{}`)))
-			jr, ok := resp.(mcp.JSONRPCResponse)
-			require.True(t, ok, "expected JSON-RPC response, got %T", resp)
-			created, ok := jr.Result.(*mcp.CreateTaskResult)
-			require.True(t, ok, "expected *mcp.CreateTaskResult, got %T", jr.Result)
-			ran := false
-			if tc.refused == "" {
-				select {
-				case got := <-readings:
-					readings <- got
-					ran = true
-				case <-time.After(5 * time.Second):
+			check := func(t *testing.T, readings chan wholeReading, ran bool) {
+				t.Helper()
+				if tc.refused != "" {
+					require.False(t, ran, "the handler ran for a call validation refuses")
+					return
 				}
+				require.True(t, ran, "the handler did not run")
+				got := <-readings
+				if tc.err != nil {
+					assert.ErrorIs(t, got.err, tc.err)
+					return
+				}
+				require.NoError(t, got.err)
+				assert.Equal(t, tc.n, int64(got.n))
 			}
-			result, reqErr := srv.handleTaskResult(t.Context(), 2, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: created.Task.TaskId}})
-			require.Nil(t, reqErr)
-			if tc.refused != "" {
-				require.True(t, result.IsError)
-				assert.Contains(t, result.Content[0].(mcp.TextContent).Text, tc.refused)
-				ran = len(readings) == 1
-			}
-			check(t, readings, ran)
-		})
+
+			t.Run(name+", synchronous", func(t *testing.T) {
+				readings := make(chan wholeReading, 1)
+				out := handled(t, wholeServer(kind, readings), message(""))
+				if tc.refused != "" {
+					assert.Contains(t, out, tc.refused)
+				}
+				check(t, readings, len(readings) == 1)
+			})
+
+			t.Run(name+", task-augmented", func(t *testing.T) {
+				readings := make(chan wholeReading, 1)
+				srv := wholeServer(kind, readings)
+				resp := srv.HandleMessage(t.Context(), json.RawMessage(message(`,"task":{}`)))
+				jr, ok := resp.(mcp.JSONRPCResponse)
+				require.True(t, ok, "expected JSON-RPC response, got %T", resp)
+				created, ok := jr.Result.(*mcp.CreateTaskResult)
+				require.True(t, ok, "expected *mcp.CreateTaskResult, got %T", jr.Result)
+				ran := false
+				if tc.refused == "" {
+					select {
+					case got := <-readings:
+						readings <- got
+						ran = true
+					case <-time.After(5 * time.Second):
+					}
+				}
+				result, reqErr := srv.handleTaskResult(t.Context(), 2, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: created.Task.TaskId}})
+				require.Nil(t, reqErr)
+				if tc.refused != "" {
+					require.True(t, result.IsError)
+					assert.Contains(t, result.Content[0].(mcp.TextContent).Text, tc.refused)
+					ran = len(readings) == 1
+				}
+				check(t, readings, ran)
+			})
+		}
 	}
 }
 
@@ -205,14 +217,14 @@ func TestRequireWholeIntInProcessUnderABeforeHook(t *testing.T) {
 
 	t.Run("synchronous", func(t *testing.T) {
 		readings := make(chan wholeReading, 1)
-		_, reqErr := wholeServer(true, readings).handleToolCall(t.Context(), 1, call(nil))
+		_, reqErr := wholeServer("before-call", readings).handleToolCall(t.Context(), 1, call(nil))
 		require.Nil(t, reqErr)
 		check(t, readings)
 	})
 
 	t.Run("task-augmented", func(t *testing.T) {
 		readings := make(chan wholeReading, 1)
-		srv := wholeServer(true, readings)
+		srv := wholeServer("before-call", readings)
 		created, reqErr := srv.handleTaskAugmentedToolCall(t.Context(), 1, call(&mcp.TaskParams{}))
 		require.Nil(t, reqErr)
 		_, reqErr = srv.handleTaskResult(t.Context(), 2, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: created.Task.TaskId}})

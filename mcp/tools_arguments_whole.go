@@ -67,10 +67,12 @@ func (e *ArgumentError) Unwrap() error { return e.Reason }
 // and RequireInt silently truncate or convert: a fraction, a value outside
 // the range of int, a NaN, and a string. It reads the same map as GetInt. A
 // missing key or a null is ErrArgumentMissing. A whole number past 2^53 is
-// read exactly from the client's literal when the request carries one. Under
-// a before-call or before-any hook with input validation on, a float64 of 2^53
-// or more in size answers ErrArgumentInexact instead. The error is an
-// *ArgumentError whose Reason is one of the ErrArgument sentinels.
+// read exactly from the client's literal when the request carries one;
+// bytes a middleware sets after validation ran before the chain are read
+// as they stand. When a before-call or before-any hook changed the map,
+// with input validation on, a float64 of 2^53 or more in size answers
+// ErrArgumentInexact instead. The error is an *ArgumentError whose Reason
+// is one of the ErrArgument sentinels.
 func (r CallToolRequest) RequireWholeInt(key string) (int, error) {
 	return r.requireWholeInt(key, false)
 }
@@ -88,12 +90,12 @@ func (r CallToolRequest) RequireWholeIntText(key string) (int, error) {
 // null. It reads the same map as GetIntSlice. A missing key or a null is
 // ErrArgumentMissing, and a value that is not an array is
 // ErrArgumentNotANumber. A whole element past 2^53 is read exactly from the
-// client's literal when the request carries one. Under a before-call or
-// before-any hook with input validation on, a float64 element of 2^53 or more
-// in size answers ErrArgumentInexact instead. A []int a hook put in the map is
-// returned as it is. The error is an *ArgumentError whose Reason is one of the
-// ErrArgument sentinels; for an element its Key is the name and the index,
-// as in ids[2].
+// client's literal when the request carries one. When a before-call or
+// before-any hook changed the map, with input validation on, a float64
+// element of 2^53 or more in size answers ErrArgumentInexact instead. A
+// []int a hook put in the map is returned as it is. The error is an
+// *ArgumentError whose Reason is one of the ErrArgument sentinels; for an
+// element its Key is the name and the index, as in ids[2].
 func (r CallToolRequest) RequireWholeIntSlice(key string) ([]int, error) {
 	val, ok := r.GetArguments()[key]
 	if !ok || val == nil {
