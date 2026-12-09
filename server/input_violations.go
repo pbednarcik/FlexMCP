@@ -223,18 +223,23 @@ func (e *inputInvalid) Error() string {
 // call: the list projectUnion gives the input validation handler, a line for
 // each of its violations, its Message, in the list's order, and how many it
 // leaves out, under one prefix, so that the text and the handler's list
-// agree. A violation of arguments that could not be encoded, whose Message
-// names no place, reads at the root. A failure the list holds nothing of,
-// one no validation answers, adds its own reasons.
+// agree, but for a line the list holds twice, two violations at one place
+// whose Message does not print the value, which the text gives once, since
+// its reader could not tell them apart. A violation of arguments that
+// could not be encoded, whose Message names no place, reads at the root. A
+// failure the list holds nothing of, one no validation answers, adds its own
+// reasons.
 func (e *inputInvalid) joinedText() string {
 	union := projectUnion(e)
 	lines := make([]string, 0, len(union.Violations))
 	for _, v := range union.Violations {
+		line := v.Message
 		if v.Keyword == "unencodable" {
-			lines = append(lines, "<root>: "+v.Message)
-			continue
+			line = "<root>: " + line
 		}
-		lines = append(lines, v.Message)
+		if !slices.Contains(lines, line) {
+			lines = append(lines, line)
+		}
 	}
 	rest := union.Omitted
 	for _, part := range [...]*inputInvalid{e, e.also} {

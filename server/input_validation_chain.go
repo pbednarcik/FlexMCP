@@ -33,11 +33,12 @@ import (
 // RawArguments' own array, and a request it builds around new bytes alone.
 // When both fail, the input validation handler is asked once, about the
 // violations of both, and the default refusal gives the list it is given,
-// line for line: a violation both give, once, in the list's order. A
-// middleware that clears RawArguments of a call to a tool that reads its
-// arguments on demand has the arguments sent validated, which the getters
-// still read, and what BindArguments binds, none, as an empty object beside
-// them, as validation before the middleware judges it. A before-call hook's
+// line for line: a violation both give, once, in the list's order, and a
+// line two violations read alike, once. A middleware that clears
+// RawArguments of a call to a tool that reads its arguments on demand has
+// the arguments sent validated, which the getters still read, and what
+// BindArguments binds, none, as an empty object beside them, as validation
+// before the middleware judges it. A before-call hook's
 // bytes are validated, and its cleared RawArguments leave the arguments sent
 // (OnBeforeCallToolFunc). A middleware that answers without calling the rest
 // of the chain leaves the call unvalidated, since no handler runs. A fault of

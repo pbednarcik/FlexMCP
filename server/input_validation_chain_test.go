@@ -749,9 +749,10 @@ func TestInputValidationInsideMiddlewareBytesAndMapAskOnce(t *testing.T) {
 	// the map as written. The same violation, at the same place with an
 	// equal value, is listed once, the bytes' line naming the number they
 	// sent; one with another value there is listed twice, though its reason
-	// does not show the value: the text and the handler's list agree.
-	// Mutant it catches: the text joined from each failure's own lines,
-	// comparing the object a propertyNames violation is of, not the name.
+	// does not show the value, and the text gives that line once: the text
+	// is the handler's list, a line it holds twice once. Mutant it catches:
+	// the text joined from each failure's own lines, comparing the object a
+	// propertyNames violation is of, not the name.
 	for _, leg := range []struct {
 		name, schema, bytes, sent string
 		lines                     []string
@@ -799,8 +800,14 @@ func TestInputValidationInsideMiddlewareBytesAndMapAskOnce(t *testing.T) {
 				}})
 				text, isError := hookAnswer(t, hookCall(t, srv, leg.sent, false))
 				if answer == nil {
+					var lines []string
+					for _, line := range leg.lines {
+						if !slices.Contains(lines, line) {
+							lines = append(lines, line)
+						}
+					}
 					assert.True(t, isError, text)
-					assert.Equal(t, "input schema validation failed: "+strings.Join(leg.lines, "; "), text)
+					assert.Equal(t, "input schema validation failed: "+strings.Join(lines, "; "), text)
 				}
 			}
 			require.Len(t, failures, 1, "the input validation handler is asked once a call")
@@ -1237,10 +1244,12 @@ func TestInputValidationInsideMiddlewareOwnDecodeJudged(t *testing.T) {
 // Under the option the refusal of a call whose bytes and map both fail
 // gives the list the input validation handler is given, line for line: the
 // same violations in the same order, the same cap and the same count of the
-// rest. A violation both fail before the validator reads them, nested too
-// deep or past the values validated, is listed once. Mutants it catches: the
-// text joined from each failure's own lines, and a refusal of both before
-// the validator listed twice.
+// rest, but for a line the list holds twice, two violations at one place
+// whose Message does not print the value, which the text gives once. A
+// violation both fail before the validator reads them, nested too deep or
+// past the values validated, is listed once. Mutants it catches: the text
+// joined from each failure's own lines, a refusal of both before the
+// validator listed twice, and a line printed twice.
 func TestInputValidationInsideMiddlewareJoinedTextIsTheList(t *testing.T) {
 	var props, sent12, bytes11 []string
 	for i := 1; i <= 12; i++ {
@@ -1260,6 +1269,7 @@ func TestInputValidationInsideMiddlewareJoinedTextIsTheList(t *testing.T) {
 		{"bytesMaximumMapTooDeep", hookSchema, `{"n":1,"a":` + deep + `}`, `{"n":11}`, nil, 2},
 		{"bothTooMany", hookSchema, `{"n":11,"a":[1,2,3,4,5]}`, `{"n":12,"a":[1,2,3,4,5,6]}`, []ServerOption{WithMaxValidatedValues(3)}, 1},
 		{"contains", `{"type":"object","properties":{"x":{"contains":{"type":"string"}}}}`, `{"x":[1,3]}`, `{"x":[1,2]}`, nil, 2},
+		{"sameLineTwice", `{"type":"object","properties":{"g":{"const":"z"}}}`, `{"g":"y"}`, `{"g":1}`, nil, 2},
 	} {
 		t.Run(leg.name, func(t *testing.T) {
 			var failures []InputValidationFailure
@@ -1284,7 +1294,9 @@ func TestInputValidationInsideMiddlewareJoinedTextIsTheList(t *testing.T) {
 			assert.Len(t, f.Violations, leg.listed)
 			lines := make([]string, 0, len(f.Violations)+1)
 			for _, v := range f.Violations {
-				lines = append(lines, v.Message)
+				if !slices.Contains(lines, v.Message) {
+					lines = append(lines, v.Message)
+				}
 			}
 			if f.Omitted > 0 {
 				lines = append(lines, fmt.Sprintf("and %d more", f.Omitted))
