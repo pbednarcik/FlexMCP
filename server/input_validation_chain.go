@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -43,10 +44,16 @@ import (
 // client gets as an internal error unless a middleware answers it.
 //
 // The middleware now sees calls whose arguments fail the schema, so one that
-// reads Params.Arguments must expect any value there. The task path of the
-// 2025-11-25 protocol version is unchanged: a task-augmented call is still
-// validated before its task is created, and before the middleware. Its order
-// among the options doesn't matter.
+// reads Params.Arguments must expect any value there. A task-augmented call
+// of the 2025-11-25 protocol version is still validated before its task is
+// created, and before the middleware; when a middleware of its chain changed
+// what the handler binds or reads since, the call is validated again as the
+// chain's innermost link, as a call that is not a task is, and a refusal
+// there is the task's result. A call no middleware changed is not; one a
+// middleware changed is validated in two passes, before its task is created
+// and in its chain, and the input validation handler is asked once a pass,
+// so twice for such a call that fails both. Its order among the options
+// doesn't matter.
 func WithInputValidationInsideMiddleware() ServerOption {
 	return func(s *MCPServer) {
 		s.validateInChain = true
@@ -82,33 +89,155 @@ func WithInputValidationInsideMiddleware() ServerOption {
 // call.
 func (s *MCPServer) validatingHandler(registered *ServerTool, schema *cachedToolSchema, kept bool, sentRaw json.RawMessage, sentArguments any, next ToolHandlerFunc) ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		roundTrip := (!sameBytes(request.Params.RawArguments, sentRaw) ||
-			!sameArguments(request.Params.Arguments, sentArguments) ||
-			hooksSeeCallArguments(s.hooks) || callOf(request.Params).Exposed) && !bindsSent(request.Params)
-		var ranBytes bool
-		var bytesErr error
-		switch {
-		case roundTrip && bindsBytes(request.Params):
-			ranBytes, bytesErr = s.inputValidator.validateRegistered(registered.Tool, schema, kept, asWritten(request.Params.RawArguments))
-		case roundTrip && bindsNone(request):
-			ranBytes, bytesErr = s.inputValidator.validateRegistered(registered.Tool, schema, kept, callArguments{})
+		refusal, fault := s.judgeInChain(ctx, &registered.Tool, schema, kept, registered.ArgumentsOnDemand, sentRaw, sentArguments, &request, nil)
+		if fault != nil {
+			return nil, fault
 		}
-		ran, err := s.inputValidator.validateRegistered(registered.Tool, schema, kept, argumentsToValidateAs(request, registered.ArgumentsOnDemand, roundTrip))
-		ran = ran || ranBytes
-		if bytesErr != nil {
-			err = bothFailures(bytesErr, err)
+		if refusal != nil {
+			return refusal, nil
 		}
-		if ran {
-			markRoundTripAs(&request.Params, roundTrip)
+		return next(ctx, request)
+	}
+}
+
+// judgeInChain validates request, the call a chain hands its innermost link,
+// as validatingHandler tells, for tool, whose schema registration kept
+// (schema, kept), and which reads its arguments on demand when onDemand is
+// set. It returns the refusal to answer in place of the handler, nil to call
+// it, or the input validation handler's fault. With since, the snapshot of
+// a call validated before the chain, a call the chain did not change since
+// is not validated again, so that the input validation handler is asked
+// once for it: a call it held (bindsSent) is told as validatingHandler tells
+// one, any other against the snapshot alone, since the bytes sent may bind
+// again where the map validation read was a hook's.
+//
+// When both the bytes it binds and the map the getters read fail, the input
+// validation handler is asked once, about the violations of both.
+func (s *MCPServer) judgeInChain(ctx context.Context, tool *mcp.Tool, schema *cachedToolSchema, kept, onDemand bool, sentRaw json.RawMessage, sentArguments any, request *mcp.CallToolRequest, since *taskCheck) (*mcp.CallToolResult, error) {
+	roundTrip := (!sameBytes(request.Params.RawArguments, sentRaw) ||
+		!sameArguments(request.Params.Arguments, sentArguments) ||
+		hooksSeeCallArguments(s.hooks) || callOf(request.Params).Exposed) && !bindsSent(request.Params)
+	if since != nil && (since.held && !roundTrip || since.unchanged(*request)) {
+		return nil, nil
+	}
+	var ranBytes bool
+	var bytesErr error
+	switch {
+	case roundTrip && bindsBytes(request.Params):
+		ranBytes, bytesErr = s.inputValidator.validateRegistered(*tool, schema, kept, asWritten(request.Params.RawArguments))
+	case roundTrip && bindsNone(*request):
+		ranBytes, bytesErr = s.inputValidator.validateRegistered(*tool, schema, kept, callArguments{})
+	}
+	ran, err := s.inputValidator.validateRegistered(*tool, schema, kept, argumentsToValidateAs(*request, onDemand, roundTrip))
+	ran = ran || ranBytes
+	if bytesErr != nil {
+		err = bothFailures(bytesErr, err)
+	}
+	if ran {
+		markRoundTripAs(&request.Params, roundTrip)
+	}
+	if err != nil {
+		refusal, proceed, fault := s.answerInvalidInput(ctx, *tool, *request, err)
+		if fault != nil {
+			return nil, fault
 		}
-		if err != nil {
-			refusal, proceed, fault := s.answerInvalidInput(ctx, registered.Tool, request, err)
-			if fault != nil {
-				return nil, fault
+		if !proceed {
+			return refusal, nil
+		}
+	}
+	return nil, nil
+}
+
+// taskCheck is what the chain of a task-augmented call needs to validate it
+// again under WithInputValidationInsideMiddleware: the tool, its schema as
+// registration kept it, whether it reads its arguments on demand, and the
+// call as validation before the task left it (take).
+type taskCheck struct {
+	tool           mcp.Tool
+	schema         *cachedToolSchema
+	kept, onDemand bool
+	sentRaw        json.RawMessage
+	sentArguments  any
+	// held says the bytes BindArguments bound were the ones sent, which
+	// the map validation read held (bindsSent), so that the chain tells a
+	// change as it tells one of a call that is not a task. Otherwise, a
+	// hook's map or none sent, raw is a copy of RawArguments and read the
+	// encoding of the map the getters read, readOK whether there was one,
+	// to tell a change by: a middleware that puts the sent values back in a
+	// map a hook changed has the bytes sent bind again, never judged. Such a
+	// call pays a copy of its bytes and an encoding of its map when its task
+	// starts, and another encoding when its chain reaches the link.
+	held, readOK bool
+	raw, read    []byte
+}
+
+// take records request, the call as validation before its task left it.
+func (c *taskCheck) take(request mcp.CallToolRequest) {
+	c.sentRaw, c.sentArguments = request.Params.RawArguments, request.Params.Arguments
+	if c.held = bindsSent(request.Params); c.held {
+		return
+	}
+	c.raw = bytes.Clone(request.Params.RawArguments)
+	c.read, c.readOK = encodedRead(request)
+}
+
+// unchanged reports whether request, the call a task's chain hands its
+// innermost link, binds and reads what it did when take recorded it, for a
+// call that was not held: the same bytes and a map that encodes the same.
+// A held call answers false, its change told by the caller.
+func (c *taskCheck) unchanged(request mcp.CallToolRequest) bool {
+	if c.held || !c.readOK || !bytes.Equal(request.Params.RawArguments, c.raw) {
+		return false
+	}
+	read, ok := encodedRead(request)
+	return ok && bytes.Equal(read, c.read)
+}
+
+// encodedRead returns the encoding of the arguments request's getters read
+// (argumentsToValidateAs), and whether they encode.
+func encodedRead(request mcp.CallToolRequest) ([]byte, bool) {
+	arguments := request.Params.Arguments
+	if arguments == nil {
+		if m := request.GetArguments(); m != nil {
+			arguments = m
+		}
+	}
+	read, err := json.Marshal(arguments)
+	return read, err == nil
+}
+
+// validatingTaskHandler returns next, a regular tool's handler run as a task,
+// behind input validation of a call a middleware of its chain may have
+// changed (judgeInChain): a refusal is the task's result.
+func (s *MCPServer) validatingTaskHandler(check *taskCheck, next ToolHandlerFunc) ToolHandlerFunc {
+	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		refusal, fault := s.judgeInChain(ctx, &check.tool, check.schema, check.kept, check.onDemand, check.sentRaw, check.sentArguments, &request, check)
+		if fault != nil {
+			return nil, fault
+		}
+		if refusal != nil {
+			return refusal, nil
+		}
+		return next(ctx, request)
+	}
+}
+
+// validatingTaskToolHandler is validatingTaskHandler for a task tool's
+// handler: a refusal is the task's result, carried as a CreateTaskResult's
+// content, which tasks/result answers; structured content the refusal holds
+// as bytes alone is carried as those bytes.
+func (s *MCPServer) validatingTaskToolHandler(check *taskCheck, next TaskToolHandlerFunc) TaskToolHandlerFunc {
+	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+		refusal, fault := s.judgeInChain(ctx, &check.tool, check.schema, check.kept, check.onDemand, check.sentRaw, check.sentArguments, &request, check)
+		if fault != nil {
+			return nil, fault
+		}
+		if refusal != nil {
+			structured := refusal.StructuredContent
+			if structured == nil && len(refusal.RawStructuredContent) > 0 {
+				structured = refusal.RawStructuredContent
 			}
-			if !proceed {
-				return refusal, nil
-			}
+			return &mcp.CreateTaskResult{Result: refusal.Result, Content: refusal.Content, StructuredContent: structured, IsError: refusal.IsError}, nil
 		}
 		return next(ctx, request)
 	}

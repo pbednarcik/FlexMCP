@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -475,14 +476,17 @@ func TestInputValidationInsideMiddlewareInPlaceChangeAsBound(t *testing.T) {
 // one that does nothing and one that only reads the arguments.
 var hookKinds = []string{"none", "empty", "read"}
 
-// beforeHookOf returns the hook before the call hookKinds names, nil for
-// none.
+// beforeHookOf returns the hook before the call hookKinds names, or
+// "replace", one that hands down a new map; nil for none.
 func beforeHookOf(kind string) func(*mcp.CallToolRequest) {
 	switch kind {
 	case "empty":
 		return func(*mcp.CallToolRequest) {}
 	case "read":
 		return func(r *mcp.CallToolRequest) { _ = r.GetArguments() }
+	case "replace":
+		// A map the bytes sent do not hold, valid under hookSchema.
+		return func(r *mcp.CallToolRequest) { r.Params.Arguments = map[string]any{"n": 3.0} }
 	}
 	return nil
 }
@@ -511,6 +515,170 @@ func TestInputValidationInsideMiddlewareRewritesUndecodableHookBytes(t *testing.
 			assert.Contains(t, text, "maximum")
 			_, handlers := runs.counts()
 			assert.Zero(t, handlers)
+		})
+	}
+}
+
+// Under the option a task-augmented call whose middleware changes the
+// arguments in place is validated again inside its chain, a regular tool's
+// as a task and a task tool's, so that what the handler binds and reads is
+// what was judged, also after a hook that replaced the map; a refusal there
+// is the task's result. Mutants it catches: the task chains built without
+// the link, and the link taking a call whose map a hook replaced for
+// unchanged (the handler binds 11).
+func TestInputValidationInsideMiddlewareTaskChains(t *testing.T) {
+	for _, leg := range []struct {
+		set float64
+		ran bool
+	}{{set: 11}, {set: 2, ran: true}} {
+		for _, taskTool := range []bool{false, true} {
+			for _, hook := range append(slices.Clip(hookKinds), "replace") {
+				t.Run(fmt.Sprintf("set=%v/taskTool=%v/hook=%s", leg.set, taskTool, hook), func(t *testing.T) {
+					var srv *MCPServer
+					bound := make(chan float64, 1)
+					if taskTool {
+						srv = taskToolServer(beforeHookOf(hook), nil, inPlaceTaskMiddleware(leg.set), bound)
+					} else {
+						var runs *hookRuns
+						srv, runs = hookServer(t, hookSetup{before: beforeHookOf(hook), opts: []ServerOption{WithInputValidationInsideMiddleware(), inPlaceMiddleware(leg.set)}})
+						defer func() {
+							_, handlers := runs.counts()
+							if !leg.ran {
+								assert.Zero(t, handlers)
+								return
+							}
+							require.Equal(t, 1, handlers)
+							runs.mu.Lock()
+							handled := runs.handled[0]
+							runs.mu.Unlock()
+							var b struct {
+								N float64 `json:"n"`
+							}
+							require.NoError(t, handled.BindArguments(&b))
+							assert.Equal(t, leg.set, b.N)
+						}()
+					}
+					text, isError := hookAnswer(t, hookCall(t, srv, `{"n":1}`, true))
+					if !leg.ran {
+						assert.True(t, isError, "the task's middleware change passed: %s", text)
+						assert.Contains(t, text, "maximum")
+						if taskTool {
+							assert.Empty(t, bound, "the task tool's handler ran")
+						}
+						return
+					}
+					assert.False(t, isError, "answer: %s", text)
+					if taskTool {
+						assert.Equal(t, leg.set, <-bound)
+					}
+				})
+			}
+		}
+	}
+}
+
+// taskToolServer returns a server under the option whose task tool "t", of
+// hookSchema, sends the n it binds on bound, behind mw, with before as a
+// hook before the call and answer as the input validation handler, each
+// when set.
+func taskToolServer(before func(*mcp.CallToolRequest), answer InputValidationHandler, mw TaskToolHandlerMiddleware, bound chan<- float64) *MCPServer {
+	opts := []ServerOption{WithToolCapabilities(false), WithTaskCapabilities(true, true, true), WithInputValidationInsideMiddleware()}
+	if before != nil {
+		hooks := &Hooks{}
+		hooks.AddBeforeCallTool(func(_ context.Context, _ any, r *mcp.CallToolRequest) { before(r) })
+		opts = append(opts, WithHooks(hooks))
+	}
+	if answer != nil {
+		opts = append(opts, WithInputValidationHandler(answer))
+	}
+	srv := NewMCPServer("test", "1.0.0", opts...)
+	tool := mcp.NewToolWithRawSchema("t", "", json.RawMessage(hookSchema))
+	tool.Execution = &mcp.ToolExecution{TaskSupport: mcp.TaskSupportRequired}
+	srv.AddTaskTool(tool, func(_ context.Context, r mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+		var b struct {
+			N float64 `json:"n"`
+		}
+		if err := r.BindArguments(&b); err != nil {
+			return nil, err
+		}
+		bound <- b.N
+		return &mcp.CreateTaskResult{Content: []mcp.Content{mcp.NewTextContent("ran")}}, nil
+	})
+	srv.UseForTaskTools(mw)
+	return srv
+}
+
+// inPlaceTaskMiddleware is a task tool middleware that sets n to value in the
+// call's own map, changing it in place.
+func inPlaceTaskMiddleware(value any) TaskToolHandlerMiddleware {
+	return func(next TaskToolHandlerFunc) TaskToolHandlerFunc {
+		return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+			if m := r.GetArguments(); m != nil {
+				m["n"] = value
+			}
+			return next(ctx, r)
+		}
+	}
+}
+
+// Under the option a task call no middleware of its chain changed is
+// validated once, before its task is created: an input validation handler
+// that lets it through is asked once, whether the client sent arguments or
+// left them out, whatever hook ran before the call, one that replaced the
+// map with one the bytes do not hold included. Mutant it catches: the task's link judging every call again.
+func TestInputValidationInsideMiddlewareTaskAsksOnce(t *testing.T) {
+	for _, sent := range []string{"", `{"n":11}`} {
+		for _, taskTool := range []bool{false, true} {
+			for _, hook := range []string{"none", "empty", "read", "replace"} {
+				t.Run(fmt.Sprintf("sent=%s/taskTool=%v/hook=%s", sent, taskTool, hook), func(t *testing.T) {
+					before := beforeHookOf(hook)
+					if hook == "replace" {
+						before = func(r *mcp.CallToolRequest) { r.Params.Arguments = map[string]any{"n": 12.0} }
+					}
+					var asked atomic.Int32
+					answer := func(context.Context, mcp.Tool, CallArguments, InputValidationFailure) (*mcp.CallToolResult, bool) {
+						asked.Add(1)
+						return nil, false
+					}
+					var srv *MCPServer
+					if taskTool {
+						srv = taskToolServer(before, answer, func(next TaskToolHandlerFunc) TaskToolHandlerFunc {
+							return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CreateTaskResult, error) { return next(ctx, r) }
+						}, make(chan float64, 1))
+					} else {
+						srv, _ = hookServer(t, hookSetup{before: before, answer: answer, opts: []ServerOption{WithInputValidationInsideMiddleware(), WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+							return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) { return next(ctx, r) }
+						})}})
+					}
+					text, isError := hookAnswer(t, hookCall(t, srv, sent, true))
+					assert.False(t, isError, "answer: %s", text)
+					assert.Equal(t, int32(1), asked.Load(), "the input validation handler was asked again")
+				})
+			}
+		}
+	}
+}
+
+// A refusal of the input validation handler inside a task's chain keeps the
+// structured content it set as bytes, as one before the task does. Mutant it
+// catches: a task tool's refusal carried without RawStructuredContent.
+func TestInputValidationInsideMiddlewareTaskRefusalKeepsStructuredContent(t *testing.T) {
+	answer := func(context.Context, mcp.Tool, CallArguments, InputValidationFailure) (*mcp.CallToolResult, bool) {
+		return &mcp.CallToolResult{Content: []mcp.Content{mcp.NewTextContent("nope")}, RawStructuredContent: json.RawMessage(`{"why":"x"}`)}, true
+	}
+	for _, taskTool := range []bool{false, true} {
+		t.Run(fmt.Sprintf("taskTool=%v", taskTool), func(t *testing.T) {
+			var srv *MCPServer
+			if taskTool {
+				srv = taskToolServer(nil, answer, inPlaceTaskMiddleware(11.0), make(chan float64, 1))
+			} else {
+				srv, _ = hookServer(t, hookSetup{answer: answer, opts: []ServerOption{WithInputValidationInsideMiddleware(), inPlaceMiddleware(11.0)}})
+			}
+			out := hookCall(t, srv, `{"n":1}`, true)
+			text, isError := hookAnswer(t, out)
+			assert.True(t, isError)
+			assert.Equal(t, "nope", text)
+			assert.Contains(t, out, `"structuredContent":{"why":"x"}`)
 		})
 	}
 }
@@ -616,6 +784,65 @@ func TestInputValidationInsideMiddlewareClearedBytesBindNone(t *testing.T) {
 				require.NoError(t, handled.BindArguments(&b))
 				assert.Equal(t, 5.0, b.N) //nolint:testifylint // a whole number
 			})
+		}
+	}
+}
+
+// Under the option a task's middleware that puts back, in a map a hook
+// before the call changed, the values the client sent has those bytes bind
+// again, which validation before the task never judged: the task's chain
+// judges them. Mutant it catches: the task's link skipping a call whose
+// bytes bind as sent, though validation before the task read a hook's map.
+func TestInputValidationInsideMiddlewareTaskRestoredAfterHook(t *testing.T) {
+	clamp := func(r *mcp.CallToolRequest) { r.GetArguments()["n"] = 1.0 }
+	restores := map[string]func(r *mcp.CallToolRequest){
+		"in place": func(r *mcp.CallToolRequest) { r.GetArguments()["n"] = 11.0 },
+		"decoded again": func(r *mcp.CallToolRequest) {
+			var m map[string]any
+			if json.Unmarshal(r.Params.RawArguments, &m) == nil {
+				r.Params.Arguments = m
+			}
+		},
+	}
+	for name, restore := range restores {
+		for _, taskTool := range []bool{false, true} {
+			for _, onDemand := range []bool{false, true} {
+				if taskTool && onDemand {
+					continue
+				}
+				t.Run(fmt.Sprintf("%s/taskTool=%v/onDemand=%v", name, taskTool, onDemand), func(t *testing.T) {
+					bound := make(chan float64, 1)
+					var srv *MCPServer
+					var runs *hookRuns
+					if taskTool {
+						srv = taskToolServer(clamp, nil, func(next TaskToolHandlerFunc) TaskToolHandlerFunc {
+							return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+								restore(&r)
+								return next(ctx, r)
+							}
+						}, bound)
+					} else {
+						srv, runs = hookServer(t, hookSetup{onDemand: onDemand, before: clamp, opts: []ServerOption{
+							WithInputValidationInsideMiddleware(),
+							WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+								return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+									restore(&r)
+									return next(ctx, r)
+								}
+							}),
+						}})
+					}
+					text, isError := hookAnswer(t, hookCall(t, srv, `{"n":11}`, true))
+					assert.True(t, isError, "the bytes sent bound unjudged: %s", text)
+					assert.Contains(t, text, "maximum")
+					if taskTool {
+						assert.Empty(t, bound, "the task tool's handler ran")
+						return
+					}
+					_, handlers := runs.counts()
+					assert.Zero(t, handlers)
+				})
+			}
 		}
 	}
 }

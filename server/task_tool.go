@@ -93,11 +93,19 @@ func (s *MCPServer) handleToolCallAsTask(
 	// not hide the validation error. A fault of the input validation
 	// handler creates no task. A tool registered with SkipInputValidation is
 	// not validated; a task tool's regularTool is the zero tool, so it is.
+	//
+	// Under WithInputValidationInsideMiddleware, with a middleware of the
+	// user's, the task's chain validates the call again behind it (check),
+	// when it changed what the handler binds or reads.
 	var invalid *mcp.CallToolResult
+	var check *taskCheck
 	if s.inputValidator != nil && !regularTool.SkipInputValidation {
 		toolDef := regularTool.Tool
 		if hasTaskHandler {
 			toolDef = toolToUse.Tool
+		}
+		if s.validateInChain && s.userToolMiddlewares.Load() > 0 {
+			check = &taskCheck{tool: toolDef, schema: called.inputSchema, kept: called.inputSchemaKept, onDemand: onDemand}
 		}
 		args, roundTrip := s.argumentsToValidate(request, onDemand)
 		ran, err := s.inputValidator.validateRegistered(toolDef, called.inputSchema, called.inputSchemaKept, args)
@@ -158,6 +166,11 @@ func (s *MCPServer) handleToolCallAsTask(
 	// through tasks/cancel or the TTL.
 	taskCtx := context.WithoutCancel(ctx)
 	entry.outputSchema, entry.outputSchemaKept = called.outputSchema, called.outputSchemaKept
+	if check != nil {
+		// As validation left it, marked or not.
+		check.take(request)
+	}
+	entry.inputCheck = check
 	if hasTaskHandler {
 		go s.executeTaskTool(taskCtx, entry, toolToUse, request)
 	} else {
@@ -216,6 +229,9 @@ func (s *MCPServer) executeTaskTool(
 	s.toolMiddlewareMu.RUnlock()
 	finalHandler := taskTool.Handler
 	if s.userToolMiddlewares.Load() > 0 {
+		if entry.inputCheck != nil {
+			finalHandler = s.validatingTaskToolHandler(entry.inputCheck, finalHandler)
+		}
 		finalHandler = rejoining(request.Params, finalHandler)
 	}
 	for _, m := range slices.Backward(middlewares) {
@@ -310,6 +326,9 @@ func (s *MCPServer) executeRegularToolAsTask(
 	mw := s.toolHandlerMiddlewares
 	s.toolMiddlewareMu.RUnlock()
 	if s.userToolMiddlewares.Load() > 0 {
+		if entry.inputCheck != nil {
+			finalHandler = s.validatingTaskHandler(entry.inputCheck, finalHandler)
+		}
 		finalHandler = rejoining(request.Params, finalHandler)
 	}
 	for _, m := range slices.Backward(mw) {

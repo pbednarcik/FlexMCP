@@ -33,6 +33,10 @@ type taskEntry struct {
 	// tool, read with the tool's definition when the call came in, and
 	// outputSchemaKept whether one was kept. Set before the handler starts.
 	outputSchema *jsonschema.Schema
+	// inputCheck, under WithInputValidationInsideMiddleware, is what the
+	// task's chain needs to validate the call again behind its middleware;
+	// nil when it is not validated. Set before the handler starts.
+	inputCheck *taskCheck
 	// endedAt, under tasksMu, is the task's place in the server's
 	// endedTasks once it has ended, while it is kept.
 	endedAt *list.Element

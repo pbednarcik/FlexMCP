@@ -12,8 +12,11 @@ import (
 // InputValidationHandler answers a tools/call whose arguments failed input
 // validation. It runs only then, before the middleware, with the request's
 // context, or, under WithInputValidationInsideMiddleware, as the innermost
-// middleware, with the context the chain hands the tool handler; it may run
-// concurrently and must be safe for concurrent use. With refuse true, result
+// middleware, with the context the chain hands the tool handler, once a
+// validation pass: a task-augmented call a middleware of its chain changed
+// is validated before its task is created and again inside the chain, so
+// the handler may be asked twice for it. It may run concurrently and must be
+// safe for concurrent use. With refuse true, result
 // answers the call as a tool execution error, IsError forced, limited by
 // WithToolResultSizeLimit; nil answers the default text. A result setting
 // Task, InputRequests, RequestState or ResultType is a fault, as is a panic,
