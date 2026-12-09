@@ -155,7 +155,8 @@ type numbersTally struct {
 // validatedAsBefore validates raw against compiled from the tree validation
 // read before it read either the decoded Arguments or raw in one pass:
 // jsonschema.UnmarshalJSON's, and, once that passes, a number the schema
-// types as number as the float64 it binds (floatArguments).
+// does not restrict to integer, the items numbersSchema leaves untyped among
+// them, as the float64 it binds (floatArguments).
 func validatedAsBefore(t testing.TB, compiled *jsonschema.Schema, raw []byte) string {
 	t.Helper()
 	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
@@ -168,7 +169,7 @@ func validatedAsBefore(t testing.TB, compiled *jsonschema.Schema, raw []byte) st
 	if err := validateTree(compiled, value); err != nil {
 		return validationOutcome(true, formatValidationError(err))
 	}
-	if floats, inexact := floatArguments(compiled, value); inexact {
+	if floats, inexact := floatArguments(&cachedToolSchema{compiled: compiled}, value); inexact {
 		if err := validateRead(compiled, floats); err != nil {
 			return validationOutcome(true, formatValidationError(err))
 		}

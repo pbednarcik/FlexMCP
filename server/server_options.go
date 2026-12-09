@@ -259,11 +259,38 @@ func WithRecovery() ServerOption {
 // A call past the bounds on its arguments is refused before the schema is
 // checked; WithMaxValidatedValues sets one of them.
 //
-// A number is judged as written, exactly. One a schema types as number, and
-// none restricts to integer, is judged as well as the float64 nearest it,
-// which a float64 field binds and GetFloat reads, when that is another value:
-// 1e-400 is then 0, and fails an exclusiveMinimum of 0. An integer, or a
-// number no schema types, is judged as written alone.
+// A number is judged as written, exactly, and as well as the float64 nearest
+// it, which a float64 field binds and GetFloat reads, when that is another
+// value: 1e-400 is then 0, and fails an exclusiveMinimum of 0, and
+// 9007199254740993, typed as number or not typed at all, is 2^53 and fails a
+// minimum, const or enum of itself. A number is judged as written alone only
+// when one schema it must pass restricts it to integer, by its own type or
+// through $ref or allOf, or every branch of an alternative that can hold a
+// number does: each of anyOf, each of oneOf, or then and else, leaving out a
+// branch whose type lists neither number nor integer, as {"type":"null"}
+// beside {"type":"integer"}; a branch with no type stays in. Before draft
+// 2019-09 a schema with $ref is its $ref alone, as the validator reads it.
+// One integer branch among others that can hold a number does not count, nor
+// do if, then without else, contains, dependentSchemas, an unevaluated
+// keyword, the target of $dynamicRef or $recursiveRef and all below it, or a
+// step around a loop of schemas on one value, even one behind a branch of an
+// alternative with another way out, which is stricter than the validator.
+// Members below an anyOf or oneOf with a null branch beside the object
+// (Pydantic's Optional[Model]), or below a union whose object branches do not
+// all type the member integer, are judged both ways, so an integer past 2^53
+// there must meet the schema as its float64 too; a type of ["object","null"]
+// alone keeps an integer member exact.
+// What the schema alone decides is worked out once per registered schema, as
+// calls first need it, within a bound that grows with the schema's size, and
+// what a call's keys choose by the call itself, bounded by the number of
+// values and an allowance of the same size; past the first bound every
+// number under that schema is judged both ways, past the second every number
+// of the call. Whether a call runs or is refused depends on the call and the
+// schema alone, not on the calls before it; a refusal lists its failures in
+// no set order.
+// Such a number stays exact for an integer field; read into a float64 field
+// or by GetFloat it is the float64 nearest it, which past 2^53 can lie past a
+// bound the literal met.
 //
 // [SEP-1303]: https://modelcontextprotocol.io/seps/1303-input-validation-errors-as-tool-execution-errors
 func WithInputSchemaValidation() ServerOption {

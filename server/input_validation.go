@@ -55,6 +55,10 @@ type cachedToolSchema struct {
 	compileErr error
 	// draft4 keeps holdsDraft4's answer: one of the draft4 constants.
 	draft4 atomic.Int32
+	// restricted keeps the schema's restrictionFacts once a call needs them
+	// (restrictions); gathering is held while one call gathers them.
+	restricted atomic.Pointer[restrictionFacts]
+	gathering  sync.Mutex
 }
 
 // What is known of whether a compiled schema holds a draft-4 schema.
@@ -257,7 +261,7 @@ func validateArguments(schema *cachedToolSchema, args callArguments) (bool, erro
 	}
 	// Arguments read from their decode (bounded) hold float64s alone.
 	if !bounded {
-		if floats, inexact := floatArguments(compiled, value); inexact {
+		if floats, inexact := floatArguments(schema, value); inexact {
 			if err := validateRead(compiled, floats); err != nil {
 				return true, invalidInput(schema, floats, err)
 			}

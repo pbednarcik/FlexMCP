@@ -32,8 +32,11 @@ type CallArguments struct {
 	// hook or replacement left that no longer holds what the bytes decode
 	// to, in process, or, within
 	// WithMaxValidatedValues, when any number sent has an exponent or over 15
-	// digits: accept both. A number typed as number that failed as the
-	// float64 nearest it (WithInputSchemaValidation) is that float64.
+	// digits: accept both. A number the schema does not restrict to integer
+	// that failed as the float64 nearest it (WithInputSchemaValidation) is
+	// that float64, and so is every number, integers too, once deciding which
+	// are restricted passes its bound, decided by the call and the schema
+	// alone.
 	Effective map[string]any
 	// Raw is the call's bytes once the before-call and before-any hooks ran,
 	// shared with the request: the client's, unless a hook left others,
