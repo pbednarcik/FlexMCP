@@ -254,3 +254,73 @@ func TestBindArgumentsManyNamesAllocations(t *testing.T) {
 	assert.LessOrEqual(t, unknown, direct+1, "in process")
 	assert.Equal(t, 199, target.N199)
 }
+
+// rawText is a value whose own encoding is the JSON text it holds, as a
+// json.RawMessage's is.
+type rawText string
+
+func (r rawText) MarshalJSON() ([]byte, error) { return []byte(r), nil }
+
+// A map whose values the getters' decode could hold, and nothing else, cannot
+// encode a member twice, and its bind scans nothing; a map holding JSON text,
+// a json.RawMessage or another value that encodes itself, is scanned, and a
+// repeat in it binds the last whole. Mutants it catches: every map scanned;
+// a map holding text bound without the scan.
+func TestBindArgumentsScansOnlyAMapThatHoldsText(t *testing.T) {
+	type args struct {
+		O struct {
+			X map[string]any `json:"x"`
+		} `json:"o"`
+		N json.Number `json:"n"`
+	}
+	plain := func() map[string]any {
+		return map[string]any{
+			"o": map[string]any{"x": map[string]any{"b": float64(2)}, "s": "t", "l": []any{true, nil, float64(1), json.Number("9007199254740993")}},
+			"n": json.Number("9007199254740993"),
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		o     any
+		scans int
+	}{
+		{"plain values", nil, 0},
+		{"a json.RawMessage", json.RawMessage(`{"x":{"a":1},"x":{"b":2}}`), 1},
+		{"a json.RawMessage in a list", []any{json.RawMessage(`{"a":1}`)}, 1},
+		{"a value that encodes itself", rawText(`{"x":{"a":1},"x":{"b":2}}`), 1},
+		{"a typed map", map[string]map[string]int{"x": {"b": 2}}, 1},
+		{"a name that is not UTF-8", map[string]any{"x": map[string]any{"b": float64(2)}, "k\xff": float64(1)}, 1},
+	} {
+		for _, path := range []string{"map", "changed-map"} {
+			t.Run(tc.name+"/"+path, func(t *testing.T) {
+				arguments := plain()
+				if tc.o != nil {
+					arguments["o"] = tc.o
+				}
+				var r CallToolRequest
+				if path == "changed-map" {
+					r.Params.RawArguments = json.RawMessage(`{"sent":0}`)
+					r.Params.sent = r.Params.RawArguments
+					argsdecode.MarkExposed(&r.Params)
+				}
+				r.Params.Arguments = arguments
+				want := tc.scans
+				if path == "changed-map" {
+					want++ // the bytes sent, told against the map
+				}
+				var got args
+				var err error
+				scans := countRepeatScans(t, func() { err = r.BindArguments(&got) })
+				if _, isList := tc.o.([]any); isList {
+					// The list does not bind the struct; only the scan counts.
+					assert.Equal(t, want, scans, "scans")
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, want, scans, "scans")
+				assert.Equal(t, map[string]any{"b": float64(2)}, got.O.X)
+				assert.Equal(t, json.Number("9007199254740993"), got.N)
+			})
+		}
+	}
+}

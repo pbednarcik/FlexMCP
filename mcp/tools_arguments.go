@@ -8,6 +8,7 @@ import (
 	"hash/maphash"
 	"reflect"
 	"strconv"
+	"unicode/utf8"
 )
 
 // GetArguments returns the Arguments as map[string]any for backward
@@ -175,13 +176,56 @@ func bindUndecodable(raw []byte, target any) error {
 
 // bindValue binds v, arguments as the getters read them, into target. JSON
 // text v holds, a json.RawMessage a hook or middleware put in a map, may name
-// a member twice: v's encoding is bound as bindJSON binds it.
+// a member twice: v's encoding is then bound as bindJSON binds it. A value
+// built of what the getters' decode holds encodes no name twice and is bound
+// without the scan.
 func bindValue(v, target any) error {
 	data, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("failed to marshal arguments: %w", err)
 	}
+	if !mayHoldText(v) {
+		return unmarshalArguments(data, target)
+	}
 	return bindJSON(data, target)
+}
+
+// mayHoldText reports whether v may hold a value that encodes itself, such
+// as a json.RawMessage, whose text can name a member twice: false only when
+// v is built of maps, lists, strings, numbers, booleans and nulls as the
+// getters' decode builds them, and every name is valid UTF-8, which the
+// encoding keeps (two invalid names can encode alike).
+func mayHoldText(v any) bool {
+	switch v := v.(type) {
+	case map[string]any:
+		for k, e := range v {
+			if !utf8.ValidString(k) {
+				return true
+			}
+			switch e.(type) {
+			case string, float64, bool, nil, json.Number:
+			default:
+				if mayHoldText(e) {
+					return true
+				}
+			}
+		}
+		return false
+	case []any:
+		for _, e := range v {
+			switch e.(type) {
+			case string, float64, bool, nil, json.Number:
+			default:
+				if mayHoldText(e) {
+					return true
+				}
+			}
+		}
+		return false
+	case string, float64, bool, nil, json.Number:
+		return false
+	}
+	return true
 }
 
 // bindDecoded binds decoded, decodeLast's value, which names no member twice,
