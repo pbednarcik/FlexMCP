@@ -1298,11 +1298,12 @@ func TestInputValidationInsideMiddlewareJoinedTextIsTheList(t *testing.T) {
 const optionalSchema = `{"type":"object","properties":{"n":{"type":"integer","maximum":10}}}`
 
 // taskChainServer serves the tool "t" under the option, wanting schema, as a
-// regular tool that takes task augmentation or as a task tool, behind hook
+// regular tool that takes task augmentation, reading its arguments on demand
+// when onDemand is set, or as a task tool, behind hook
 // before the call and a middleware handing next what pass makes of the
 // request; ran counts the handler's runs and asked the input validation
 // handler's asks, which lets every failure through, when answer is set.
-func taskChainServer(schema string, taskTool, answer bool, hook func(*mcp.CallToolRequest), pass func(mcp.CallToolRequest) mcp.CallToolRequest) (srv *MCPServer, ran, asked *atomic.Int32) {
+func taskChainServer(schema string, taskTool, onDemand, answer bool, hook func(*mcp.CallToolRequest), pass func(mcp.CallToolRequest) mcp.CallToolRequest) (srv *MCPServer, ran, asked *atomic.Int32) {
 	ran, asked = &atomic.Int32{}, &atomic.Int32{}
 	opts := []ServerOption{WithToolCapabilities(false), WithTaskCapabilities(true, true, true), WithInputValidationInsideMiddleware()}
 	if hook != nil {
@@ -1337,10 +1338,10 @@ func taskChainServer(schema string, taskTool, answer bool, hook func(*mcp.CallTo
 		}
 	}))...)
 	tool.Execution = &mcp.ToolExecution{TaskSupport: mcp.TaskSupportOptional}
-	srv.AddTool(tool, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	srv.AddTools(ServerTool{Tool: tool, ArgumentsOnDemand: onDemand, Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		ran.Add(1)
 		return mcp.NewToolResultText("ran"), nil
-	})
+	}})
 	return srv, ran, asked
 }
 
@@ -1369,11 +1370,56 @@ func TestInputValidationInsideMiddlewareTaskCopyJudged(t *testing.T) {
 	} {
 		for _, taskTool := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/taskTool=%v", leg.name, taskTool), func(t *testing.T) {
-				srv, ran, _ := taskChainServer(optionalSchema, taskTool, false, leg.hook, leg.pass)
+				srv, ran, _ := taskChainServer(optionalSchema, taskTool, false, false, leg.hook, leg.pass)
 				text, isError := hookAnswer(t, hookCall(t, srv, leg.sent, true))
 				assert.True(t, isError, text)
 				assert.Contains(t, text, "/n: maximum: got ")
 				assert.Zero(t, ran.Load(), "the handler bound a copy never judged")
+			})
+		}
+	}
+}
+
+// Under the option a task's chain that hands down a request a middleware
+// decoded itself, given back the call's own bytes and map, the same array
+// and the same map, has it judged: its decode's marks, not the call's, tell
+// what binds, the client's bytes a hook set aside among them, which
+// validation before the task never judged. Mutant it catches: a task's call
+// told unchanged by its bytes and map alone.
+func TestInputValidationInsideMiddlewareTaskOwnDecodeRestoredJudged(t *testing.T) {
+	ownDecodeRestored := func(arguments string) func(mcp.CallToolRequest) mcp.CallToolRequest {
+		return func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			var own mcp.CallToolRequest
+			if err := json.Unmarshal([]byte(`{"method":"tools/call","params":{"name":"t","arguments":`+arguments+`}}`), &own); err != nil {
+				panic(err)
+			}
+			own.Params.RawArguments, own.Params.Arguments, own.Params.Task = r.Params.RawArguments, r.Params.Arguments, r.Params.Task
+			return own
+		}
+	}
+	for _, leg := range []struct {
+		name, schema, sent, own string
+		hook                    func(*mcp.CallToolRequest)
+	}{
+		{"mapReplaced", optionalSchema, `{"n":11}`, `{"n":9}`, func(r *mcp.CallToolRequest) { r.Params.Arguments = map[string]any{"n": 9.0} }},
+		{"mapReplacedRequired", hookSchema, `{"n":11}`, `{"n":9}`, func(r *mcp.CallToolRequest) { r.Params.Arguments = map[string]any{"n": 9.0} }},
+		{"mapChangedInPlace", hookSchema, `{"n":11}`, `{"n":9}`, func(r *mcp.CallToolRequest) { r.GetArguments()["n"] = 9.0 }},
+		{"argumentsCleared", optionalSchema, `{"n":11}`, `null`, func(r *mcp.CallToolRequest) { r.Params.Arguments = nil }},
+		{"undecodable", optionalSchema, `{"n":10}`, `null`, func(r *mcp.CallToolRequest) { r.Params.RawArguments = json.RawMessage(`{"n":1e999}`) }},
+	} {
+		for _, kind := range []struct {
+			name               string
+			taskTool, onDemand bool
+		}{{"task", false, false}, {"taskOnDemand", false, true}, {"taskTool", true, false}} {
+			if leg.name == "argumentsCleared" && kind.onDemand {
+				continue // the bytes bind, as the getters read them
+			}
+			t.Run(leg.name+"/"+kind.name, func(t *testing.T) {
+				srv, ran, _ := taskChainServer(leg.schema, kind.taskTool, kind.onDemand, false, leg.hook, ownDecodeRestored(leg.own))
+				text, isError := hookAnswer(t, hookCall(t, srv, leg.sent, true))
+				assert.True(t, isError, text)
+				assert.Contains(t, text, "/n: maximum: got ")
+				assert.Zero(t, ran.Load(), "the handler bound bytes never judged")
 			})
 		}
 	}
@@ -1397,7 +1443,7 @@ func TestInputValidationInsideMiddlewareTaskAsks(t *testing.T) {
 	} {
 		for _, taskTool := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/taskTool=%v", leg.name, taskTool), func(t *testing.T) {
-				srv, ran, asked := taskChainServer(hookSchema, taskTool, true, nil, leg.pass)
+				srv, ran, asked := taskChainServer(hookSchema, taskTool, false, true, nil, leg.pass)
 				text, isError := hookAnswer(t, hookCall(t, srv, `{"n":11}`, true))
 				assert.False(t, isError, text)
 				assert.Equal(t, int32(1), ran.Load())
@@ -1445,7 +1491,7 @@ func TestInputValidationInsideMiddlewareTaskMiddlewareAddedLate(t *testing.T) {
 // the option judged such a request. Mutant it catches: the map beside bytes
 // left unjudged when the request holds none.
 func TestInputValidationInsideMiddlewareBuiltAroundBytesAlone(t *testing.T) {
-	srv, ran, _ := taskChainServer(hookSchema, false, false, nil, func(r mcp.CallToolRequest) mcp.CallToolRequest {
+	srv, ran, _ := taskChainServer(hookSchema, false, false, false, nil, func(r mcp.CallToolRequest) mcp.CallToolRequest {
 		return mcp.CallToolRequest{Params: mcp.CallToolParams{Name: r.Params.Name, RawArguments: json.RawMessage(`{"n":9}`)}}
 	})
 	text, isError := hookAnswer(t, hookCall(t, srv, `{"n":10}`, false))

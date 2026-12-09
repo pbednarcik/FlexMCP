@@ -185,6 +185,25 @@ var vmMiddlewares = []vmMiddleware{
 		}
 		next(own)
 	}},
+	// A request the middleware decoded itself from the map the getters
+	// read, given back the call's own bytes and map: its decode's marks, not
+	// the call's, tell what binds.
+	{"ownDecodeRestore", 1, true, func(r mcp.CallToolRequest, next func(mcp.CallToolRequest)) {
+		read := r.Params.Arguments
+		if read == nil {
+			if m := r.GetArguments(); m != nil {
+				read = m
+			}
+		}
+		arguments, err := json.Marshal(read)
+		var own mcp.CallToolRequest
+		if err != nil || json.Unmarshal([]byte(`{"method":"tools/call","params":{"name":"t","arguments":`+string(arguments)+`}}`), &own) != nil {
+			next(r)
+			return
+		}
+		own.Params.RawArguments, own.Params.Arguments, own.Params.Task = r.Params.RawArguments, r.Params.Arguments, r.Params.Task
+		next(own)
+	}},
 	// A request built around a copy of the bytes, and the bytes replaced
 	// by their copy.
 	{"builtRawCopy", 1, true, func(r mcp.CallToolRequest, next func(mcp.CallToolRequest)) {

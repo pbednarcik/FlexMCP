@@ -170,6 +170,12 @@ type taskCheck struct {
 	// same map (unchanged).
 	sentRaw       json.RawMessage
 	sentArguments any
+	// decodeSent and undecodable are the marks the call's own decode left on
+	// its params, by which BindArguments tells whether the bytes bind
+	// (argsdecode.Call's Sent and Undecodable): a request a middleware
+	// decoded itself, given back the call's bytes and map, keeps its own.
+	decodeSent  []byte
+	undecodable bool
 	// held says the bytes BindArguments bound were the ones sent, which
 	// the map validation read held (bindsSent), so that the chain tells a
 	// change in place as it tells one of a call that is not a task.
@@ -192,6 +198,8 @@ type taskToolCheck struct {
 // take records request, the call as validation before its task left it.
 func (c *taskCheck) take(request mcp.CallToolRequest) {
 	c.sentRaw, c.sentArguments = request.Params.RawArguments, request.Params.Arguments
+	call := callOf(request.Params)
+	c.decodeSent, c.undecodable = call.Sent, call.Undecodable
 	if c.held = bindsSent(request.Params); c.held {
 		return
 	}
@@ -201,13 +209,17 @@ func (c *taskCheck) take(request mcp.CallToolRequest) {
 
 // unchanged reports whether request, the call a task's chain hands its
 // innermost link, is the call take recorded, unchanged since: its own
-// bytes, the same array, and its own map, the same one, never a copy, a
-// rebuild or a middleware's own decode, which hold the same and may bind
-// otherwise. A held call must still bind those bytes beside a map that
-// holds them (roundTrip false, bindsSent); any other, its bytes and its map
-// must still encode as take recorded them.
+// bytes, the same array, and its own map, the same one, never a copy or a
+// middleware's own decode, which hold the same and may bind otherwise, and
+// its own decode's marks, which a middleware's own decode given back the
+// call's bytes and map does not have. A held call must still bind those
+// bytes beside a map that holds them (roundTrip false, bindsSent); any
+// other, its bytes and its map must still encode as take recorded them.
 func (c *taskCheck) unchanged(request mcp.CallToolRequest, roundTrip bool) bool {
 	if !sameBytes(request.Params.RawArguments, c.sentRaw) || !sameArguments(request.Params.Arguments, c.sentArguments) {
+		return false
+	}
+	if call := callOf(request.Params); !sameBytes(call.Sent, c.decodeSent) || call.Undecodable != c.undecodable {
 		return false
 	}
 	if c.held {
