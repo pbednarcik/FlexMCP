@@ -205,7 +205,9 @@ type ToolResultContent struct {
 	// RawStructuredContent preserves the original JSON bytes for structuredContent when
 	// unmarshaled from a wire message. They are marshaled in place of
 	// StructuredContent only while they still decode to it, read strictly: a
-	// name given twice or a string that is not UTF-8 never does.
+	// name given twice or a string that is not UTF-8 never does. Set alone,
+	// they are not marshaled, except null, written as null; bytes that are not
+	// JSON fail the marshal.
 	RawStructuredContent json.RawMessage `json:"-"`
 	// Whether the tool use resulted in an error.
 	IsError bool `json:"isError,omitempty"`
@@ -217,7 +219,11 @@ func (ToolResultContent) isContent() {}
 // structuredContent is written from RawStructuredContent while those bytes
 // still decode to StructuredContent, so its numbers go out as they were read;
 // once StructuredContent is changed or replaced, it is written instead.
+// RawStructuredContent that is not JSON is an error.
 func (t ToolResultContent) MarshalJSON() ([]byte, error) {
+	if len(t.RawStructuredContent) > 0 && !json.Valid(t.RawStructuredContent) {
+		return nil, errors.New("tool result raw structured content is not JSON")
+	}
 	type alias ToolResultContent
 	out := struct {
 		alias
