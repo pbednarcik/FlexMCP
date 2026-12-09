@@ -574,7 +574,7 @@ func TestParamHeaders_IntegerSpelledOutsideJSONIsRejected(t *testing.T) {
 // the call binds. A header that only rounds to it as a float64 is refused
 // with 400 and -32020, even when the body spells the same inexact value: a
 // gateway reading the header as an exact JSON number reads another value than
-// the tool binds.
+// the tool binds. So is a body that only rounds to the header's integer.
 func TestParamHeaders_IntegerMatchesTheBoundValueExactly(t *testing.T) {
 	srv := NewMCPServer("header-test", "1.0.0", WithToolCapabilities(true))
 	srv.AddTool(
@@ -607,6 +607,10 @@ func TestParamHeaders_IntegerMatchesTheBoundValueExactly(t *testing.T) {
 		{"0", "-1e-400", ""},
 		{"9007199254740991", "9007199254740990.6", ""},
 		{"16.000000000000001", "16.000000000000001", ""},
+		{"16.000000000000001", "16", ""},
+		{"15.9999999999999999", "16", ""},
+		{"1.6000000000000001e1", "16", ""},
+		{"1e-400", "0", ""},
 		{"16", "0", ""},
 		{"16", "16e18446744073709551616", ""},
 	} {

@@ -495,6 +495,7 @@ func TestParamHeaderRejectsUnsafeIntegers(t *testing.T) {
 	for _, arguments := range []string{
 		`{"n": 9007199254740993}`,
 		`{"n": 1.5}`,
+		`{"n": 16.000000000000001}`,
 	} {
 		params := json.RawMessage(`{"name":"t","arguments":` + arguments + `}`)
 		assert.Empty(t, GenerateParamHeaders(tool, params), "arguments %s", arguments)
@@ -831,6 +832,7 @@ func TestParamHeaderIntegerAndBooleanValuesMustAgreeWithTheBody(t *testing.T) {
 		{"integer outside the safe range in the header", `{"n": 42}`, "N", "9007199254740993", "does not match"},
 		{"body integer outside the safe range", `{"n": 9007199254740993}`, "N", "9007199254740993", "not a primitive type"},
 		{"body number with a fraction", `{"n": 1.5}`, "N", "1.5", "not a primitive type"},
+		{"body number a float64 rounds to an integer", `{"n": 42.000000000000001}`, "N", "42", "not a primitive type"},
 		{"boolean spelled as JSON", `{"b": true}`, "B", "true", ""},
 		{"boolean capitalised", `{"b": true}`, "B", "True", "does not match"},
 		{"boolean as a digit", `{"b": false}`, "B", "0", "does not match"},
@@ -886,8 +888,9 @@ func TestParamHeaderIntegerMatchesOnlyAsAJSONNumber(t *testing.T) {
 
 // An integer header matches when its exact value is the integer the call
 // binds: 16.000000000000001 rounds to 16 as a float64, but a gateway reading
-// the header as an exact JSON number reads another value. That holds when the
-// body spells the same inexact value, since the call binds 16.
+// the header as an exact JSON number reads another value. A body read exactly
+// as well: one that only rounds to an integer is no integer, whatever the
+// header says.
 func TestParamHeaderIntegerMatchesTheBoundValueExactly(t *testing.T) {
 	tool := &Tool{
 		Name:           "t",
@@ -895,33 +898,40 @@ func TestParamHeaderIntegerMatchesTheBoundValueExactly(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		body, header string
-		accepted     bool
+		want         string // "" accepts; otherwise the mismatch reason must contain it
 	}{
-		{"16", "16", true},
-		{"16", "16.0", true},
-		{"16", "1.6e1", true},
-		{"16", "160e-1", true},
-		{"0", "-0", true},
-		{"9007199254740991", "9007199254740991", true},
-		{"16", "16.000000000000001", false},
-		{"16", "15.9999999999999999", false},
-		{"16", "1.6000000000000001e1", false},
-		{"0", "1e-400", false},
-		{"0", "-1e-400", false},
-		{"9007199254740991", "9007199254740990.6", false},
-		{"16.000000000000001", "16.000000000000001", false},
+		{"16", "16", ""},
+		{"16", "16.0", ""},
+		{"16", "1.6e1", ""},
+		{"16", "160e-1", ""},
+		{"0", "-0", ""},
+		{"9007199254740991", "9007199254740991", ""},
+		{"16.0", "16", ""},
+		{"1.6e1", "16", ""},
+		{"-0", "0", ""},
+		{"16", "16.000000000000001", "does not match"},
+		{"16", "15.9999999999999999", "does not match"},
+		{"16", "1.6000000000000001e1", "does not match"},
+		{"0", "1e-400", "does not match"},
+		{"0", "-1e-400", "does not match"},
+		{"9007199254740991", "9007199254740990.6", "does not match"},
+		{"16.000000000000001", "16", "not a primitive type"},
+		{"15.9999999999999999", "16", "not a primitive type"},
+		{"1.6000000000000001e1", "16", "not a primitive type"},
+		{"1e-400", "0", "not a primitive type"},
+		{"16.000000000000001", "16.000000000000001", "not a primitive type"},
 	} {
 		params := json.RawMessage(`{"name":"t","arguments":{"tenant":` + tc.body + `}}`)
 		header := http.Header{}
 		header.Set(HeaderParamPrefix+"Tenant", tc.header)
 		err := ValidateParamHeaders(header.Get, tool, params)
-		if tc.accepted {
+		if tc.want == "" {
 			assert.NoError(t, err, "body %s, header %q", tc.body, tc.header)
 			continue
 		}
 		if assert.Error(t, err, "body %s, header %q", tc.body, tc.header) {
 			assert.True(t, IsHeaderMismatch(err), "body %s, header %q: expected a header mismatch, got %v", tc.body, tc.header, err)
-			assert.ErrorContains(t, err, "does not match", "body %s, header %q", tc.body, tc.header)
+			assert.ErrorContains(t, err, tc.want, "body %s, header %q", tc.body, tc.header)
 		}
 	}
 }

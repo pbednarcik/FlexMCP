@@ -185,6 +185,7 @@ var headerWalkCorpus = []struct {
 	{"number forms", headerWalkMessage(`{"count":4.2e1,"region":0.5,"dry":-9007199254740991}`), true},
 	{"numbers past the safe range", headerWalkMessage(`{"count":9007199254740993,"region":-9007199254740992,"dry":1e400}`), true},
 	{"a fraction", headerWalkMessage(`{"count":42.5}`), true},
+	{"a fraction a float64 rounds away", headerWalkMessage(`{"count":42.000000000000001,"dry":-1e-400}`), true},
 	{"a large exponent", headerWalkMessage(`{"count":1e308,"region":1e-400}`), true},
 	{"booleans", headerWalkMessage(`{"dry":false,"region":true,"count":true}`), true},
 	{"objects and arrays", headerWalkMessage(`{"region":{"a":1},"count":[42],"dry":[],"target":{"zone":{},"rack":[ "r1" ]}}`), true},

@@ -426,7 +426,8 @@ func (w *paramHeaderWalker) compare(headers http.Header, bindings []headerBindin
 // value raw: whether raw is a string, a boolean or a safe integer, and
 // whether the header carries it. An integer compares numerically and
 // exactly, and only from a header spelled as a JSON number (see
-// headervalue.EqualsInteger).
+// headervalue.EqualsInteger); raw is read exactly too, so a body that only
+// rounds to an integer as a float64 is none.
 func (w *paramHeaderWalker) equal(header string, raw []byte) (equal, primitive bool) {
 	switch raw[0] {
 	case '"':
@@ -437,8 +438,9 @@ func (w *paramHeaderWalker) equal(header string, raw []byte) (equal, primitive b
 	case '{', '[':
 		return false, false
 	}
-	body, err := strconv.ParseFloat(string(raw), 64)
-	if err != nil || !safeInteger(body) {
+	literal := string(raw)
+	body, err := strconv.ParseFloat(literal, 64)
+	if err != nil || !safeInteger(body) || !headervalue.EqualsInteger(literal, int64(body)) {
 		return false, false
 	}
 	return headervalue.EqualsInteger(header, int64(body)), true

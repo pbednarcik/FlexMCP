@@ -215,7 +215,8 @@ func primitiveToHeaderString(value any) (string, bool) {
 //
 // Non-integer numbers and integers outside the JavaScript safe range are
 // rejected, because the JSON Schema "number" type is not permitted for
-// x-mcp-header parameters.
+// x-mcp-header parameters. So is a number that only rounds to an integer as
+// a float64, such as 16.000000000000001: its exact value is none.
 func unmarshalHeaderPrimitive(raw json.RawMessage) any {
 	var value any
 	if err := json.Unmarshal(raw, &value); err != nil {
@@ -228,7 +229,7 @@ func unmarshalHeaderPrimitive(raw json.RawMessage) any {
 		if math.IsNaN(v) || math.IsInf(v, 0) || v != math.Trunc(v) {
 			return nil
 		}
-		if v < minSafeInteger || v > maxSafeInteger {
+		if v < minSafeInteger || v > maxSafeInteger || !headervalue.EqualsInteger(string(raw), int64(v)) {
 			return nil
 		}
 		return int64(v)
