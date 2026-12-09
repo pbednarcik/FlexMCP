@@ -50,6 +50,13 @@ func init() {
 		return handed.rejoined(call)
 	}
 	argsdecode.BindsSent = func(p CallToolParams) bool { return p.bindsSent() }
+	argsdecode.BindsBytes = func(p CallToolParams) bool {
+		if len(p.RawArguments) == 0 || p.undecodableBytes() {
+			return false
+		}
+		_, changed := p.changedArguments()
+		return !changed
+	}
 	argsdecode.FollowBytes = func(params any, onDemand func(name string) bool) {
 		p := params.(*CallToolParams)
 		*p = p.followBytes(onDemand)

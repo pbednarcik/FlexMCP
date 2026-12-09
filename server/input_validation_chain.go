@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 
 	"github.com/pbednarcik/flexmcp/internal/argsdecode"
@@ -16,28 +17,30 @@ import (
 // result, its context as the context the handler would have had.
 //
 // Validation reads the call the chain hands it. A middleware that hands down
-// a new map in Params.Arguments has that map validated, read as a hook
-// before the call has its own: one that holds what the bytes decode to is
-// judged as those bytes, one that does not as encoded again. A change made in place to the decoded map is
-// validated only when every number the client sent was exact; when one was
-// not, written with an exponent or over 15 digits, the bytes the client sent
-// are validated and the change reaches the handler unchecked. To change the
-// arguments, hand down a new map. A typed handler binds the arguments a
-// middleware left, new map or changed in place (BindArguments), in the
-// request it was handed or in one it built, as it does wherever validation
-// runs. A middleware that hands down new RawArguments has the Arguments it
-// left validated, not the new bytes, so BindArguments then reads bytes no
-// one validated. Bytes it rewrites in place, in RawArguments' own array, are
-// bound as written but judged as the map they replaced, or as the map the
-// middleware changed beside them. One that clears RawArguments of a call to
-// a tool that reads its arguments on demand has an empty object validated,
-// while the getters read the arguments sent and BindArguments binds none. A
-// before-call hook's bytes are validated, and its cleared RawArguments leave
-// the arguments sent (OnBeforeCallToolFunc). A middleware that answers
-// without calling the rest of the chain leaves the call unvalidated, since
-// no handler runs. A fault of the input validation handler reaches the
-// middleware as an error, which the client gets as an internal error unless
-// a middleware answers it.
+// a new map in Params.Arguments, or changes the decoded map in place, has
+// the map it left validated, read as a hook before the call has its own,
+// whatever numbers the client wrote: one that holds what the bytes decode to
+// is judged as those bytes, one that does not as encoded again, each number
+// as the float64 it holds, an integer past 2^53 the client wrote included. A
+// hook before the call that changes nothing, one that only reads the
+// arguments too, leaves the verdict as it is. A typed handler binds the
+// arguments a middleware left, new map or changed in place (BindArguments),
+// in the request it was handed or in one it built, as it does wherever
+// validation runs. Bytes a middleware leaves that BindArguments binds, not
+// the map, are validated as written, and the map the getters read beside
+// them too: new RawArguments it hands down, bytes it rewrites in place, in
+// RawArguments' own array, and a request it builds around new bytes alone.
+// When both fail, the input validation handler is asked once, about the
+// violations of both, and the default refusal gives the reasons of both. A
+// middleware that clears RawArguments of a call to a tool that reads its
+// arguments on demand has the arguments sent validated, which the getters
+// still read, and what BindArguments binds, none, as an empty object beside
+// them, as validation before the middleware judges it. A before-call hook's
+// bytes are validated, and its cleared RawArguments leave the arguments sent
+// (OnBeforeCallToolFunc). A middleware that answers without calling the rest
+// of the chain leaves the call unvalidated, since no handler runs. A fault of
+// the input validation handler reaches the middleware as an error, which the
+// client gets as an internal error unless a middleware answers it.
 //
 // The middleware now sees calls whose arguments fail the schema, so one that
 // reads Params.Arguments must expect any value there. The task path of the
@@ -58,12 +61,21 @@ func WithInputValidationInsideMiddleware() ServerOption {
 // result and a fault of the input validation handler as the error. Behind a
 // user's middleware it runs behind rejoining, so on the request as the
 // handler gets it. sentRaw and sentArguments are the call's RawArguments and
-// Arguments as the dispatcher held them: a request that still holds both is
-// validated as the dispatcher would have validated it, one whose middleware
-// replaced either as a round trip of its Arguments, as under a hook before
-// the call that changed them, unless the bytes it binds are still the ones
-// the map was decoded from (bindsSent): a new map holding what was sent is
-// judged as those bytes.
+// Arguments as the dispatcher held them: a request that still holds both,
+// unmarked, which no hook or middleware can have seen, is validated as the
+// dispatcher would have validated it; one whose middleware replaced either,
+// or that a hook or middleware may have changed in place (marked,
+// argsdecode.Call.Exposed), as a round trip of its Arguments, as under a hook
+// before the call that changed them, unless the bytes it binds are still the
+// ones the map was decoded from (bindsSent): a map holding what was sent, new
+// or the call's own, is judged as those bytes. When what BindArguments binds
+// is RawArguments other than those (bindsBytes), they are judged as written
+// first, and the map after them, so that neither the bind nor the getters
+// read what was not judged; when both fail, the input validation handler is
+// asked once, about the violations of both. A marked call nothing changed
+// pays bindsSent's pass over its bytes and walk of its map, and no encoding;
+// that walk falls back to a decode of the bytes when they name a member
+// twice or hold a name it cannot read in place.
 //
 // Every parameter is a word or a few, never reassigned, so the closure holds
 // them by value: building it is the one allocation the option adds to a
@@ -72,8 +84,20 @@ func (s *MCPServer) validatingHandler(registered *ServerTool, schema *cachedTool
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		roundTrip := (!sameBytes(request.Params.RawArguments, sentRaw) ||
 			!sameArguments(request.Params.Arguments, sentArguments) ||
-			hooksSeeCallArguments(s.hooks)) && !bindsSent(request.Params)
+			hooksSeeCallArguments(s.hooks) || callOf(request.Params).Exposed) && !bindsSent(request.Params)
+		var ranBytes bool
+		var bytesErr error
+		switch {
+		case roundTrip && bindsBytes(request.Params):
+			ranBytes, bytesErr = s.inputValidator.validateRegistered(registered.Tool, schema, kept, asWritten(request.Params.RawArguments))
+		case roundTrip && bindsNone(request):
+			ranBytes, bytesErr = s.inputValidator.validateRegistered(registered.Tool, schema, kept, callArguments{})
+		}
 		ran, err := s.inputValidator.validateRegistered(registered.Tool, schema, kept, argumentsToValidateAs(request, registered.ArgumentsOnDemand, roundTrip))
+		ran = ran || ranBytes
+		if bytesErr != nil {
+			err = bothFailures(bytesErr, err)
+		}
 		if ran {
 			markRoundTripAs(&request.Params, roundTrip)
 		}
@@ -90,12 +114,46 @@ func (s *MCPServer) validatingHandler(registered *ServerTool, schema *cachedTool
 	}
 }
 
-// callOf and rejoinCall are argsdecode's CallOf and Rejoin, under the types
-// package mcp set them with.
+// callOf and rejoinCall are argsdecode's CallOf and Rejoin, and bindsBytes
+// its BindsBytes, under the types package mcp set them with.
 var (
 	callOf     = argsdecode.CallOf.(func(mcp.CallToolParams) argsdecode.Call)
 	rejoinCall = argsdecode.Rejoin.(func(mcp.CallToolParams, argsdecode.Call) mcp.CallToolParams)
+	bindsBytes = argsdecode.BindsBytes.(func(mcp.CallToolParams) bool)
 )
+
+// bothFailures is the failure of a call whose bytes failed, bytesErr, and
+// whose map the getters read failed too, mapErr, or passed when nil: one
+// failure holding the violations of both, the bytes' first, so that the
+// input validation handler is asked once.
+func bothFailures(bytesErr, mapErr error) error {
+	if mapErr == nil {
+		return bytesErr
+	}
+	first, ok := errors.AsType[*inputInvalid](bytesErr)
+	second, alsoOK := errors.AsType[*inputInvalid](mapErr)
+	if !ok || !alsoOK {
+		return bytesErr
+	}
+	first.also = second
+	return first
+}
+
+// bindsNone reports whether BindArguments binds none of request's arguments
+// while its getters read some: a middleware cleared RawArguments of a call
+// to a tool that reads its arguments on demand, so the bind reads null.
+func bindsNone(request mcp.CallToolRequest) bool {
+	return len(request.Params.RawArguments) == 0 && request.Params.Arguments == nil && request.GetArguments() != nil
+}
+
+// asWritten is what input validation reads of raw, bytes BindArguments
+// binds: their numbers as written, null as an empty object.
+func asWritten(raw json.RawMessage) callArguments {
+	if isNull(raw) {
+		return callArguments{}
+	}
+	return callArguments{raw: raw}
+}
 
 // rejoining returns next, the handler a chain with a middleware of the
 // user's ends in, behind the step that gives the request the chain hands it

@@ -91,10 +91,9 @@ func TestBindArgumentsFollowsBeforeHookRewrite(t *testing.T) {
 
 // A typed handler binds what a tool middleware left, with validation off,
 // before the middleware, where the client's mallory is refused, and inside
-// it. Inside, a change made in place with a number sent inexact has the
-// client's bytes validated, as documented, and is refused. Mutant it catches:
-// BindArguments always reads RawArguments (the inside in-place exact leg
-// among them).
+// it, where the change is validated, made in place too, however the client
+// wrote its numbers. Mutant it catches: BindArguments always reads
+// RawArguments (the inside in-place legs among them).
 func TestBindArgumentsFollowsMiddlewareRewrite(t *testing.T) {
 	for _, placement := range []string{"off", "before", "inside"} {
 		for _, inPlace := range []bool{false, true} {
@@ -115,7 +114,7 @@ func TestBindArgumentsFollowsMiddlewareRewrite(t *testing.T) {
 					srv := NewMCPServer("test", "1.0.0", opts...)
 					srv.AddTools(bindTool(false))
 					got := bindCall(t, srv, sent, false)
-					if placement == "before" || placement == "inside" && inPlace && sent != `{"user":"mallory","count":1000}` {
+					if placement == "before" {
 						assert.Contains(t, got, "refused: ")
 						return
 					}

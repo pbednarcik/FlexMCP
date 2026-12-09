@@ -935,14 +935,15 @@ func (a callArguments) pastCap(value any) bool {
 // object. Sent as raw, they carry their decode too: with no such hook
 // nothing writes Arguments between the request's decode and validation,
 // since middlewares run after it, or, inside the middleware chain, unless one
-// replaced them (validatingHandler).
+// replaced them or changed them in place (validatingHandler).
 //
 // The call of a tool that reads its arguments on demand (onDemand) carries
 // no Arguments unless a hook set them: validation reads the getters' map,
 // built here and shared with the handler, or, for arguments that are not an
 // object, which only a hook can have written since the decode refuses a
 // client's, their decode, as a call decoded at once carries it, so that it
-// reads what it reads without the opt-in.
+// reads what it reads without the opt-in. The getters' map is read when a
+// middleware cleared RawArguments too, since the getters still read it.
 func (s *MCPServer) argumentsToValidate(request mcp.CallToolRequest, onDemand bool) (args callArguments, roundTrip bool) {
 	roundTrip = hooksSeeCallArguments(s.hooks) && !bindsSent(request.Params)
 	return argumentsToValidateAs(request, onDemand, roundTrip), roundTrip
@@ -953,7 +954,7 @@ func (s *MCPServer) argumentsToValidate(request mcp.CallToolRequest, onDemand bo
 func argumentsToValidateAs(request mcp.CallToolRequest, onDemand, roundTrip bool) callArguments {
 	raw := request.Params.RawArguments
 	arguments := request.Params.Arguments
-	if arguments == nil && len(raw) > 0 {
+	if arguments == nil {
 		if m := request.GetArguments(); m != nil {
 			arguments = m
 		}
@@ -1176,28 +1177,41 @@ const validationFailed = "input schema validation failed: "
 // known is false for an error that is neither the validator's nor a
 // pre-check's, whose text the failure only repeats.
 func formatValidationText(err error) (text string, known bool) {
+	reasons, rest, known := validationReasons(err)
+	return reasonsText(reasons, rest), known
+}
+
+// validationReasons are the reasons the text of err gives, one a leaf of the
+// validator's error tree, the first maxValidationMessages of them, and how
+// many it leaves out; known as formatValidationText's.
+func validationReasons(err error) (reasons []string, rest int, known bool) {
 	if outOfRange, ok := errors.AsType[*numberOutOfRange](err); ok {
-		return validationFailed + outOfRange.Error(), true
+		return []string{outOfRange.Error()}, 0, true
 	}
 	if tooDeep, ok := errors.AsType[*nestedTooDeep](err); ok {
-		return validationFailed + tooDeep.Error(), true
+		return []string{tooDeep.Error()}, 0, true
 	}
 	if tooMany, ok := errors.AsType[*tooManyValues](err); ok {
-		return validationFailed + tooMany.Error(), true
+		return []string{tooMany.Error()}, 0, true
 	}
 	var verr *jsonschema.ValidationError
 	if !errors.As(err, &verr) {
-		return validationFailed + err.Error(), false
+		return []string{err.Error()}, 0, false
 	}
-	var parts []string
-	rest := collectValidationMessages(verr, &parts)
-	if len(parts) == 0 {
-		return validationFailed + verr.Error(), true
+	rest = collectValidationMessages(verr, &reasons)
+	if len(reasons) == 0 {
+		return []string{verr.Error()}, 0, true
 	}
+	return reasons, rest, true
+}
+
+// reasonsText is the text of a failure that gives reasons and leaves rest
+// out.
+func reasonsText(reasons []string, rest int) string {
 	if rest > 0 {
-		parts = append(parts, fmt.Sprintf("and %d more", rest))
+		reasons = append(slices.Clip(reasons), fmt.Sprintf("and %d more", rest))
 	}
-	return validationFailed + strings.Join(parts, "; "), true
+	return validationFailed + strings.Join(reasons, "; ")
 }
 
 // collectValidationMessages walks the leaf causes of a validation error tree

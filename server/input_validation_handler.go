@@ -36,7 +36,9 @@ type CallArguments struct {
 	// that failed as the float64 nearest it (WithInputSchemaValidation) is
 	// that float64, and so is every number, integers too, once deciding which
 	// are restricted passes its bound, decided by the call and the schema
-	// alone.
+	// alone. Where bytes a middleware left bind and both they and the map
+	// beside them fail, it is the bytes' object, and the failure lists the
+	// violations of both, each read from its own.
 	Effective map[string]any
 	// Raw is the call's bytes once the before-call and before-any hooks ran,
 	// shared with the request: the client's, unless a hook left others,

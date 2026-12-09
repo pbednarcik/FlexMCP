@@ -3,8 +3,10 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -375,32 +377,21 @@ func inPlaceMiddleware(value any) ServerOption {
 }
 
 // A middleware that hands down a new map has it validated, however the
-// client wrote its numbers. One that changes the decoded map in place has
-// the change validated only when every number the client sent was exact;
-// when one was not, written with an exponent or 16 digits, the bytes the
-// client sent are validated, and the change reaches the handler unchecked.
+// client wrote its numbers. A change made in place is pinned by
+// TestInputValidationInsideMiddlewareInPlaceChangeAsBound.
 func TestInputValidationInsideMiddlewareInPlaceChange(t *testing.T) {
 	for _, leg := range []struct {
-		name    string
-		sent    string
-		set     float64
-		inPlace bool
-		ran     bool
+		name string
+		sent string
+		set  float64
+		ran  bool
 	}{
-		{name: "in place to invalid, exact", sent: `{"n":1}`, set: 11, inPlace: true},
-		{name: "in place to invalid, an exponent sent", sent: `{"n":1e0}`, set: 11, inPlace: true, ran: true},
-		{name: "in place to invalid, 16 digits sent", sent: `{"n":1.000000000000000}`, set: 11, inPlace: true, ran: true},
-		{name: "in place to valid, an exponent sent", sent: `{"n":11e0}`, set: 1, inPlace: true},
 		{name: "new map to invalid, exact", sent: `{"n":1}`, set: 11},
 		{name: "new map to invalid, an exponent sent", sent: `{"n":1e0}`, set: 11},
 		{name: "new map to valid, an exponent sent", sent: `{"n":11e0}`, set: 1, ran: true},
 	} {
 		t.Run(leg.name, func(t *testing.T) {
-			change := rewritingMiddleware(map[string]any{"n": leg.set})
-			if leg.inPlace {
-				change = inPlaceMiddleware(leg.set)
-			}
-			srv, runs := hookServer(t, hookSetup{opts: []ServerOption{WithInputValidationInsideMiddleware(), change}})
+			srv, runs := hookServer(t, hookSetup{opts: []ServerOption{WithInputValidationInsideMiddleware(), rewritingMiddleware(map[string]any{"n": leg.set})}})
 			text, isError := hookAnswer(t, hookCall(t, srv, leg.sent, false))
 			_, handlers := runs.counts()
 			if !leg.ran {
@@ -414,6 +405,354 @@ func TestInputValidationInsideMiddlewareInPlaceChange(t *testing.T) {
 			defer runs.mu.Unlock()
 			assert.Equal(t, leg.set, runs.handled[0].GetFloat("n", 0), "the handler did not get the middleware's value")
 		})
+	}
+}
+
+// Under the option a middleware's change made in place is validated as the
+// handler binds it, whatever numbers the client wrote, in either protocol
+// era, on a tool that decodes its arguments at once or on demand, and a hook
+// before the call that changes nothing leaves the verdict as it is: the
+// getters and BindArguments read what validation judged. Mutant it catches:
+// the call's mark left out of what tells validation to read the map (an
+// inexact number sent with no hook then has the client's bytes judged).
+func TestInputValidationInsideMiddlewareInPlaceChangeAsBound(t *testing.T) {
+	for _, leg := range []struct {
+		name string
+		sent string
+		set  float64
+		ran  bool
+	}{
+		{name: "to invalid, exact", sent: `{"n":1}`, set: 11},
+		{name: "to invalid, an exponent", sent: `{"n":1e0}`, set: 11},
+		{name: "to invalid, 16 digits", sent: `{"n":1.000000000000000}`, set: 11},
+		{name: "to invalid, an exponent elsewhere", sent: `{"n":1,"m":1e0}`, set: 11},
+		{name: "to invalid, 16 digits elsewhere", sent: `{"n":1,"m":0.1000000000000000055511151231257827}`, set: 11},
+		{name: "to invalid, past 2^53 elsewhere", sent: `{"n":1,"m":9007199254740993}`, set: 11},
+		{name: "to valid, exact", sent: `{"n":11}`, set: 1, ran: true},
+		{name: "to valid, an exponent", sent: `{"n":11e0}`, set: 1, ran: true},
+		{name: "to valid, past 2^53", sent: `{"n":9007199254740993}`, set: 1, ran: true},
+	} {
+		for _, modern := range []bool{false, true} {
+			for _, hook := range hookKinds {
+				for _, onDemand := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/modern=%v/hook=%s/onDemand=%v", leg.name, modern, hook, onDemand), func(t *testing.T) {
+						setup := hookSetup{onDemand: onDemand, before: beforeHookOf(hook), opts: []ServerOption{WithInputValidationInsideMiddleware(), inPlaceMiddleware(leg.set)}}
+						srv, runs := hookServer(t, setup)
+						params := `{"name":"t","arguments":` + leg.sent
+						if modern {
+							meta, err := json.Marshal(modernMeta())
+							require.NoError(t, err)
+							params += `,"_meta":` + string(meta)
+						}
+						out, err := json.Marshal(srv.HandleMessage(t.Context(), json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+params+`}}`)))
+						require.NoError(t, err)
+						text, isError := hookAnswer(t, string(out))
+						_, handlers := runs.counts()
+						if !leg.ran {
+							assert.True(t, isError, "the middleware's change passed: %s", text)
+							assert.Zero(t, handlers)
+							return
+						}
+						assert.Equal(t, "ran", text, "answer: %s", out)
+						require.Equal(t, 1, handlers)
+						runs.mu.Lock()
+						handled := runs.handled[0]
+						runs.mu.Unlock()
+						assert.Equal(t, leg.set, handled.GetFloat("n", 0), "the getters did not read the middleware's value")
+						var bound struct {
+							N float64 `json:"n"`
+						}
+						require.NoError(t, handled.BindArguments(&bound))
+						assert.Equal(t, leg.set, bound.N, "BindArguments did not bind the middleware's value")
+					})
+				}
+			}
+		}
+	}
+}
+
+// hookKinds are the hooks before the call no verdict may depend on: none,
+// one that does nothing and one that only reads the arguments.
+var hookKinds = []string{"none", "empty", "read"}
+
+// beforeHookOf returns the hook before the call hookKinds names, nil for
+// none.
+func beforeHookOf(kind string) func(*mcp.CallToolRequest) {
+	switch kind {
+	case "empty":
+		return func(*mcp.CallToolRequest) {}
+	case "read":
+		return func(r *mcp.CallToolRequest) { _ = r.GetArguments() }
+	}
+	return nil
+}
+
+// Under the option bytes a hook left that do not decode, which a middleware
+// then rewrote in their own array, are validated as BindArguments binds
+// them. Mutant it catches: the rewrite told by a sum the undecodable bytes
+// skip.
+func TestInputValidationInsideMiddlewareRewritesUndecodableHookBytes(t *testing.T) {
+	for _, onDemand := range []bool{false, true} {
+		t.Run(fmt.Sprintf("onDemand=%v", onDemand), func(t *testing.T) {
+			srv, runs := hookServer(t, hookSetup{
+				onDemand: onDemand,
+				before:   func(r *mcp.CallToolRequest) { r.Params.RawArguments = json.RawMessage(`{"n":1e999}`) },
+				opts: []ServerOption{WithInputValidationInsideMiddleware(), WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+					return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+						copy(r.Params.RawArguments, `{"n":11.00}`)
+						return next(ctx, r)
+					}
+				})},
+			})
+			text, isError := hookAnswer(t, hookCall(t, srv, `{"n":1}`, false))
+			assert.True(t, isError, "the rewritten bytes passed: %s", text)
+			// hookSchema requires n: an empty object judged in their place
+			// is refused too, for another reason.
+			assert.Contains(t, text, "maximum")
+			_, handlers := runs.counts()
+			assert.Zero(t, handlers)
+		})
+	}
+}
+
+// Under the option bytes a middleware left that bind, which fail, and the
+// map the getters read beside them, which fails too, are judged together:
+// the input validation handler is asked once, about the violations of both,
+// so that one that lets the bytes' failure through still sees the map's.
+// Mutant it catches: the map left unjudged once the bytes failed (the
+// handler lets the call run and the getters read 11).
+func TestInputValidationInsideMiddlewareBytesAndMapAskOnce(t *testing.T) {
+	refuseMaximum := func(_ context.Context, _ mcp.Tool, _ CallArguments, failure InputValidationFailure) (*mcp.CallToolResult, bool) {
+		return nil, slices.ContainsFunc(failure.Violations, func(v InputViolation) bool { return v.Keyword == "maximum" })
+	}
+	for _, leg := range []struct {
+		bytes, keyword string
+		maximums       int
+	}{
+		{`{"n":5.5}`, "type", 1},
+		{`{}`, "required", 1},
+		{`{"n":"5"}`, "type", 1},
+		// The same violation, at the same place with the same value, is
+		// listed once, however the bytes write the number; with another
+		// value there it is another violation.
+		{`{"n":11}`, "maximum", 1},
+		{`{"n":11.0}`, "maximum", 1},
+		{`{"n":1.1e1}`, "maximum", 1},
+		{`{"n":12}`, "maximum", 2},
+	} {
+		for _, onDemand := range []bool{false, true} {
+			for _, hook := range hookKinds {
+				t.Run(fmt.Sprintf("%s/onDemand=%v/hook=%s", leg.bytes, onDemand, hook), func(t *testing.T) {
+					srv, runs := hookServer(t, hookSetup{onDemand: onDemand, before: beforeHookOf(hook), answer: refuseMaximum, opts: []ServerOption{
+						WithInputValidationInsideMiddleware(),
+						WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+							return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+								r.Params.RawArguments = json.RawMessage(leg.bytes)
+								return next(ctx, r)
+							}
+						}),
+					}})
+					text, isError := hookAnswer(t, hookCall(t, srv, `{"n":11}`, false))
+					assert.True(t, isError, "the map's maximum went unjudged: %s", text)
+					assert.Contains(t, text, "maximum")
+					asked, handlers := runs.counts()
+					assert.Zero(t, handlers)
+					require.Equal(t, 1, asked, "the input validation handler is asked once a call")
+					runs.mu.Lock()
+					failure := runs.failures[0]
+					runs.mu.Unlock()
+					keywords := make([]string, 0, len(failure.Violations))
+					for _, v := range failure.Violations {
+						keywords = append(keywords, v.Keyword)
+					}
+					assert.Contains(t, keywords, "maximum")
+					assert.Contains(t, keywords, leg.keyword)
+					if leg.keyword == "maximum" {
+						assert.Equal(t, slices.Repeat([]string{"maximum"}, leg.maximums), keywords)
+						assert.Equal(t, leg.maximums, strings.Count(text, "maximum"), text)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Under the option a middleware that clears RawArguments of a call to a tool
+// that reads its arguments on demand leaves BindArguments binding none, while
+// the getters still read the arguments sent: both are judged, the bind as an
+// empty object, so a required member the bind lacks is refused, as validation
+// before the middleware refuses it. At once the map binds, and the call
+// runs. Mutant it catches: only the getters' map judged (a typed handler
+// binds a zero n).
+func TestInputValidationInsideMiddlewareClearedBytesBindNone(t *testing.T) {
+	for _, onDemand := range []bool{false, true} {
+		for _, hook := range hookKinds {
+			t.Run(fmt.Sprintf("onDemand=%v/hook=%s", onDemand, hook), func(t *testing.T) {
+				srv, runs := hookServer(t, hookSetup{onDemand: onDemand, before: beforeHookOf(hook), opts: []ServerOption{
+					WithInputValidationInsideMiddleware(),
+					WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+						return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+							r.Params.RawArguments = nil
+							return next(ctx, r)
+						}
+					}),
+				}})
+				text, isError := hookAnswer(t, hookCall(t, srv, `{"n":5}`, false))
+				_, handlers := runs.counts()
+				if onDemand {
+					assert.True(t, isError, "the bind of none went unjudged: %s", text)
+					assert.Contains(t, text, "missing property 'n'")
+					assert.Zero(t, handlers)
+					return
+				}
+				assert.False(t, isError, "answer: %s", text)
+				require.Equal(t, 1, handlers)
+				runs.mu.Lock()
+				handled := runs.handled[0]
+				runs.mu.Unlock()
+				var b struct {
+					N float64 `json:"n"`
+				}
+				require.NoError(t, handled.BindArguments(&b))
+				assert.Equal(t, 5.0, b.N) //nolint:testifylint // a whole number
+			})
+		}
+	}
+}
+
+// whatBindsSchema wants n, o.n and each of a at most 10.
+const whatBindsSchema = `{"type":"object","properties":{"n":{"type":"number","maximum":10},"o":{"type":"object","properties":{"n":{"type":"number","maximum":10}}},"a":{"type":"array","items":{"type":"number","maximum":10}}}}`
+
+// Under the option what BindArguments binds is validated, whatever a
+// middleware did to the call: bytes it rewrote in their own array, bytes it
+// replaced, a request it built around new bytes, and a nested map or slice
+// it changed in place, in either protocol era, on a tool that decodes its
+// arguments at once or on demand, with no hook before the call, one that
+// does nothing or one that only reads the arguments. The map the getters
+// read is validated too, the arguments sent that a cleared RawArguments
+// leaves them among them. Mutant it catches: the bytes BindArguments binds
+// left unjudged when they are not the ones the map was decoded from (every
+// bytes leg runs, binding 11 or 9e9).
+func TestInputValidationInsideMiddlewareJudgesWhatBinds(t *testing.T) {
+	for _, leg := range []struct {
+		name   string
+		sent   string
+		change func(mcp.CallToolRequest) mcp.CallToolRequest
+		// ran is set for a call that runs, binding bound as n; a bound below
+		// zero is not checked.
+		ran   bool
+		bound float64
+	}{
+		{name: "bytes rewritten in place, an exponent", sent: `{"n":1e0}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			copy(r.Params.RawArguments, `{"n":9e9}`)
+			return r
+		}},
+		{name: "read, then bytes rewritten in place, an exponent", sent: `{"n":1e0}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			_ = r.GetArguments()
+			copy(r.Params.RawArguments, `{"n":9e9}`)
+			return r
+		}},
+		{name: "bytes cleared, invalid sent", sent: `{"n":11}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			r.Params.RawArguments = nil
+			return r
+		}},
+		{name: "bytes cleared, valid sent", sent: `{"n":1}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			r.Params.RawArguments = nil
+			return r
+		}, ran: true, bound: -1},
+		{name: "bytes rewritten in place, exact", sent: `{"n": 1}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			copy(r.Params.RawArguments, `{"n":11}`)
+			return r
+		}},
+		{name: "bytes replaced, exact sent", sent: `{"n":1}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			r.Params.RawArguments = json.RawMessage(`{"n":11}`)
+			return r
+		}},
+		{name: "bytes replaced, an exponent sent", sent: `{"n":1e0}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			r.Params.RawArguments = json.RawMessage(`{"n":11}`)
+			return r
+		}},
+		{name: "request built around new bytes", sent: `{"n":1e0}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			return mcp.CallToolRequest{Params: mcp.CallToolParams{Name: r.Params.Name, RawArguments: json.RawMessage(`{"n":11}`)}}
+		}},
+		{name: "nested map in place, an exponent elsewhere", sent: `{"o":{"n":1},"m":1e0}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			r.GetArguments()["o"].(map[string]any)["n"] = 11.0
+			return r
+		}},
+		{name: "nested slice in place, an exponent elsewhere", sent: `{"a":[1],"m":1e0}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			r.GetArguments()["a"].([]any)[0] = 11.0
+			return r
+		}},
+		{name: "bytes sent invalid, replaced to valid", sent: `{"n":11}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			r.Params.RawArguments = json.RawMessage(`{"n":1}`)
+			return r
+		}},
+		{name: "bytes rewritten in place to valid", sent: `{"n":2e0}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			copy(r.Params.RawArguments, `{"n":1e0}`)
+			return r
+		}, ran: true, bound: 1},
+		{name: "bytes replaced to valid", sent: `{"n":2}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			r.Params.RawArguments = json.RawMessage(`{"n":1}`)
+			return r
+		}, ran: true, bound: 1},
+		{name: "request built around new valid bytes", sent: `{"n":2e0}`, change: func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			return mcp.CallToolRequest{Params: mcp.CallToolParams{Name: r.Params.Name, RawArguments: json.RawMessage(`{"n":1}`)}}
+		}, ran: true, bound: 1},
+	} {
+		for _, modern := range []bool{false, true} {
+			for _, hook := range hookKinds {
+				for _, onDemand := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/modern=%v/hook=%s/onDemand=%v", leg.name, modern, hook, onDemand), func(t *testing.T) {
+						opts := []ServerOption{WithToolCapabilities(false), WithInputValidationInsideMiddleware(),
+							WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+								return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+									return next(ctx, leg.change(r))
+								}
+							})}
+						if before := beforeHookOf(hook); before != nil {
+							hooks := &Hooks{}
+							hooks.AddBeforeCallTool(func(_ context.Context, _ any, r *mcp.CallToolRequest) { before(r) })
+							opts = append(opts, WithHooks(hooks))
+						}
+						srv := NewMCPServer("test", "1.0.0", opts...)
+						var bound struct {
+							N float64 `json:"n"`
+						}
+						var bindErr error
+						ran := false
+						srv.AddTools(ServerTool{
+							Tool:              mcp.NewToolWithRawSchema("t", "", json.RawMessage(whatBindsSchema)),
+							ArgumentsOnDemand: onDemand,
+							Handler: func(_ context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+								ran = true
+								bindErr = r.BindArguments(&bound)
+								return mcp.NewToolResultText("ran"), nil
+							},
+						})
+						params := `{"name":"t","arguments":` + leg.sent
+						if modern {
+							meta, err := json.Marshal(modernMeta())
+							require.NoError(t, err)
+							params += `,"_meta":` + string(meta)
+						}
+						out, err := json.Marshal(srv.HandleMessage(t.Context(), json.RawMessage(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":`+params+`}}`)))
+						require.NoError(t, err)
+						text, isError := hookAnswer(t, string(out))
+						if !leg.ran {
+							assert.True(t, isError, "the call ran, binding %v: %s", bound.N, text)
+							assert.False(t, ran, "the handler ran, binding %v", bound.N)
+							return
+						}
+						assert.Equal(t, "ran", text, "answer: %s", out)
+						require.True(t, ran)
+						require.NoError(t, bindErr)
+						if leg.bound >= 0 {
+							assert.Equal(t, leg.bound, bound.N)
+						}
+					})
+				}
+			}
+		}
 	}
 }
 
@@ -461,9 +800,9 @@ func TestInputValidationInsideMiddlewareMarksTheRewrite(t *testing.T) {
 	assert.ErrorIs(t, got, mcp.ErrArgumentInexact, "the handler read the rounded number as exact")
 }
 
-// A middleware that replaces only RawArguments has the Arguments it left
-// validated, as a round trip: the bytes it handed down are not, and
-// BindArguments reads them unchecked, where a hook's bytes are validated.
+// A middleware that replaces only RawArguments has the bytes it handed down
+// validated as written, since BindArguments binds them, as a hook's are: the
+// input validation handler is handed the failure, with those bytes as Raw.
 func TestInputValidationInsideMiddlewareRawReplacement(t *testing.T) {
 	srv, runs := hookServer(t, hookSetup{answer: refuseWith(nil), opts: []ServerOption{
 		WithInputValidationInsideMiddleware(),
@@ -475,18 +814,14 @@ func TestInputValidationInsideMiddlewareRawReplacement(t *testing.T) {
 		}),
 	}})
 	text, isError := hookAnswer(t, hookCall(t, srv, `{"n":1}`, false))
-	assert.Equal(t, "ran", text)
-	assert.False(t, isError)
+	assert.True(t, isError, "the replaced bytes passed: %s", text)
 	hooks, handlers := runs.counts()
-	assert.Zero(t, hooks, "the replaced bytes were validated")
-	require.Equal(t, 1, handlers)
+	assert.Equal(t, 1, hooks, "the replaced bytes were not validated")
+	assert.Zero(t, handlers)
 	runs.mu.Lock()
 	defer runs.mu.Unlock()
-	var bound struct {
-		N float64 `json:"n"`
-	}
-	require.NoError(t, runs.handled[0].BindArguments(&bound))
-	assert.Equal(t, float64(11), bound.N, "BindArguments did not read the replaced bytes")
+	require.Len(t, runs.args, 1)
+	assert.JSONEq(t, `{"n":11e0}`, string(runs.args[0].Raw))
 }
 
 // Without a middleware the client gets the same bytes whichever way

@@ -903,3 +903,47 @@ func TestInputValidationUnencodableCallAllocations(t *testing.T) {
 	allocs = testing.AllocsPerRun(1000, func() { _, _ = validateArguments(schema, args) })
 	assert.LessOrEqual(t, allocs, 17.0, "allocations to refuse unencodable arguments")
 }
+
+// A union failure's dedupe compares the values at two sites by value,
+// however each was written and whichever pass decoded it, without encoding
+// the values it compares.
+func TestProjectionSameValue(t *testing.T) {
+	cases := []struct {
+		a, b any
+		same bool
+	}{
+		{json.Number("11"), json.Number("11.0"), true},
+		{json.Number("11"), json.Number("1.1e1"), true},
+		{json.Number("1.1E+1"), json.Number("110e-1"), true},
+		{json.Number("1e308"), 1e308, true},
+		{json.Number("-0"), json.Number("0.0e5"), true},
+		{json.Number("0"), 0.0, true},
+		{json.Number("5"), 5, true},
+		{json.Number("9007199254740993"), float64(9007199254740993), false},
+		{json.Number("9007199254740993"), json.Number("9007199254740992"), false},
+		{json.Number("1e2000000"), json.Number("1e3000000"), false},
+		{json.Number("1e999999"), json.Number("10e999998"), true},
+		{json.Number("1e10000000"), json.Number("1e10000001"), false},
+		{json.Number("abc"), json.Number("0"), false},
+		{json.Number("1"), json.Number("-1"), false},
+		{json.Number("1"), "1", false},
+		{map[string]any{"x": []any{json.Number("1e308"), true, nil}}, map[string]any{"x": []any{1e308, true, nil}}, true},
+		{map[string]any{"x": json.Number("1")}, map[string]any{"y": json.Number("1")}, false},
+		{map[string]any{"x": json.Number("1")}, map[string]any{"x": json.Number("1"), "y": nil}, false},
+		{[]any{json.Number("1")}, []any{json.Number("2")}, false},
+		{[]any{}, map[string]any{}, false},
+		{nil, false, false},
+	}
+	for _, c := range cases {
+		assert.Equal(t, c.same, sameValue(c.a, c.b), "%#v and %#v", c.a, c.b)
+		assert.Equal(t, c.same, sameValue(c.b, c.a), "%#v and %#v", c.b, c.a)
+	}
+	items := make([]any, 1000)
+	other := make([]any, 1000)
+	for i := range items {
+		items[i], other[i] = json.Number("1e308"), 1e308
+	}
+	a, b := map[string]any{"x": items}, map[string]any{"x": other}
+	allocs := testing.AllocsPerRun(10, func() { _ = sameValue(a, b) })
+	assert.LessOrEqual(t, allocs, 1000.0, "allocations to compare a thousand numbers")
+}

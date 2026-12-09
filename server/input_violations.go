@@ -27,7 +27,10 @@ type InputValidationFailure struct {
 	// their keyword. A violation whose pointer is unknown comes after every
 	// other.
 	Violations []InputViolation
-	// Omitted counts the violations left out. It is exact unless Incomplete.
+	// Omitted counts the violations left out. It is exact unless Incomplete,
+	// or the failure is of both the bytes a middleware left and the map
+	// beside them (CallArguments.Effective), where a violation both give
+	// that the list leaves out may count twice.
 	Omitted int
 	// Incomplete reports that validation stopped early, so Omitted is a lower
 	// bound: the arguments were refused before the validator read them.
@@ -149,7 +152,10 @@ const (
 // failure is projected from (projectFailure): the failure validation returned,
 // the instance it read and the schema it read it against, compiled at
 // resourceURL. unencodable marks arguments that could not be read for
-// validation, cause then being the reason.
+// validation, cause then being the reason. also, when set, is a second
+// failure of the same call against the same schema, whose violations the
+// text and the handler's view hold too (projectUnion): the map the getters
+// read beside the bytes a call binds.
 type inputInvalid struct {
 	cause       error
 	instance    any
@@ -157,6 +163,9 @@ type inputInvalid struct {
 	schema      *cachedToolSchema
 	text        string
 	unencodable bool
+	also        *inputInvalid
+	// joined says text holds also's reasons too.
+	joined bool
 }
 
 // Error returns the text of the default refusal, built on its first read: a
@@ -167,7 +176,41 @@ func (e *inputInvalid) Error() string {
 	if e.text == "" {
 		e.text = validationText(e.cause)
 	}
+	if e.also != nil && !e.joined {
+		e.text, e.joined = e.joinedText(), true
+	}
 	return e.text
+}
+
+// joinedText is the text of a refusal for e and e.also, two failures of one
+// call: e's reasons, then each of also's e does not give, at most
+// maxValidationMessages, and how many more there are.
+func (e *inputInvalid) joinedText() string {
+	var reasons []string
+	rest := 0
+	for _, part := range [...]*inputInvalid{e, e.also} {
+		given, more := part.reasons()
+		rest += more
+		for _, reason := range given {
+			switch {
+			case slices.Contains(reasons, reason):
+			case len(reasons) == maxValidationMessages:
+				rest++
+			default:
+				reasons = append(reasons, reason)
+			}
+		}
+	}
+	return reasonsText(reasons, rest)
+}
+
+// reasons are the reasons e's own text gives, and how many it leaves out.
+func (e *inputInvalid) reasons() ([]string, int) {
+	if e.unencodable {
+		return []string{e.text}, 0
+	}
+	reasons, rest, _ := validationReasons(e.cause)
+	return reasons, rest
 }
 
 // Unwrap returns the failure validation returned.
@@ -205,37 +248,92 @@ func unencodableInput(schema *cachedToolSchema, err error) *inputInvalid {
 // projectFailure is inv as an input validation handler sees it: the
 // violations, ordered, within the budgets.
 func projectFailure(inv *inputInvalid) InputValidationFailure {
+	if inv.also != nil {
+		return projectUnion(inv)
+	}
 	p := &projection{inv: inv}
-	if inv.unencodable {
-		message, cut := inv.text, false
-		if len(message) > maxValidationMessageBytes {
-			message, cut = cutAtRune(message, maxValidationMessageBytes)+"...", true
-		}
-		return p.preCheck(fixedPart{keyword: "unencodable", message: message, cut: cut}, nil)
-	}
-	if outOfRange, ok := errors.AsType[*numberOutOfRange](inv.cause); ok {
-		return p.numberOutOfRange(outOfRange)
-	}
-	if tooDeep, ok := errors.AsType[*nestedTooDeep](inv.cause); ok {
-		f := fixedAt(tooDeep.at, "nestedTooDeep", func(w *cappedWriter) {
-			w.WriteString("value is nested deeper than " + strconv.Itoa(maxArgumentDepth) + " levels")
-		})
-		return p.preCheck(f, func(w *violationWriter) {
-			w.str(&w.v.Actual.Kind, instanceKind(valueAt(inv.instance, tooDeep.at)))
-		})
-	}
-	if tooMany, ok := errors.AsType[*tooManyValues](inv.cause); ok {
-		f := fixedAt(nil, "tooManyValues", func(w *cappedWriter) { w.WriteString(tooMany.reason()) })
-		return p.preCheck(f, func(w *violationWriter) {
-			w.number(&w.v.Expected.Limit, tooMany.limit)
-			w.str(&w.v.Actual.Kind, instanceKind(inv.instance))
-		})
+	if f, sides, ok := preCheckPart(inv); ok {
+		return p.preCheck(f, sides)
 	}
 	if verr, ok := errors.AsType[*jsonschema.ValidationError](inv.cause); ok {
 		return p.tree(verr)
 	}
 	// No validation answers another failure: nothing is listed.
 	return InputValidationFailure{Incomplete: true}
+}
+
+// projectUnion is projectFailure of inv and inv.also, two failures of one
+// call against one schema: the violations of both in one list, the least
+// first, within one list's budgets. A violation of the second that the list
+// holds of the first, at the same place with an equal value, numbers equal
+// by value, is listed once; one past the list may count twice in Omitted. A
+// violation refused before the validator ran comes first, and the failure is
+// then Incomplete, as it is when either is a failure no validation answers.
+func projectUnion(inv *inputInvalid) InputValidationFailure {
+	p := &projection{inv: inv}
+	b := newFailureBuilder()
+	listed := 0
+	for i, part := range [...]*inputInvalid{inv, inv.also} {
+		if f, sides, ok := preCheckPart(part); ok {
+			b.add(f, sides)
+			listed++
+			b.failure.Incomplete = true
+			continue
+		}
+		verr, ok := errors.AsType[*jsonschema.ValidationError](part.cause)
+		if !ok {
+			b.failure.Incomplete = true
+			continue
+		}
+		p.inv, p.second = part, i == 1
+		p.walk(verr, nil)
+	}
+	p.inv = inv
+	added := 0
+	for i := range p.kept {
+		if listed+added == maxValidationMessages {
+			break
+		}
+		site := &p.kept[i]
+		b.add(p.fixed(site), func(w *violationWriter) { p.sides(w, site) })
+		added++
+	}
+	b.failure.Omitted += p.total - added
+	b.failure.Cut = b.failure.Cut || b.failure.Omitted > 0
+	return b.failure
+}
+
+// preCheckPart is the one violation of inv, its fixed part and the sides it
+// writes, when its arguments were refused before the validator read them,
+// and whether they were.
+func preCheckPart(inv *inputInvalid) (fixedPart, func(w *violationWriter), bool) {
+	if inv.unencodable {
+		message, cut := inv.text, false
+		if len(message) > maxValidationMessageBytes {
+			message, cut = cutAtRune(message, maxValidationMessageBytes)+"...", true
+		}
+		return fixedPart{keyword: "unencodable", message: message, cut: cut}, nil, true
+	}
+	if outOfRange, ok := errors.AsType[*numberOutOfRange](inv.cause); ok {
+		f, sides := numberOutOfRangePart(inv, outOfRange)
+		return f, sides, true
+	}
+	if tooDeep, ok := errors.AsType[*nestedTooDeep](inv.cause); ok {
+		f := fixedAt(tooDeep.at, "nestedTooDeep", func(w *cappedWriter) {
+			w.WriteString("value is nested deeper than " + strconv.Itoa(maxArgumentDepth) + " levels")
+		})
+		return f, func(w *violationWriter) {
+			w.str(&w.v.Actual.Kind, instanceKind(valueAt(inv.instance, tooDeep.at)))
+		}, true
+	}
+	if tooMany, ok := errors.AsType[*tooManyValues](inv.cause); ok {
+		f := fixedAt(nil, "tooManyValues", func(w *cappedWriter) { w.WriteString(tooMany.reason()) })
+		return f, func(w *violationWriter) {
+			w.number(&w.v.Expected.Limit, tooMany.limit)
+			w.str(&w.v.Actual.Kind, instanceKind(inv.instance))
+		}, true
+	}
+	return fixedPart{}, nil, false
 }
 
 // projection selects the violations of a failure and builds their list.
@@ -251,12 +349,18 @@ type projection struct {
 	// locations indexes a schema holding draft 4 by location; draft4 builds it,
 	// at most once.
 	locations map[string]*jsonschema.Schema
+	// second marks projectUnion's walk of its second failure, whose site
+	// that is a kept site of the first's, with the same value, is not
+	// added (sameViolation).
+	second bool
 }
 
 // violationSite is a node of the validator's error tree that is one
 // violation, with what its ancestors tell of it, and its sort key once read.
 type violationSite struct {
 	node *jsonschema.ValidationError
+	// inv is the failure the node is of, whose instance its sides read.
+	inv *inputInvalid
 	// names is the propertyNames node the violation is under, nil for none:
 	// the node validated a property's name, not a value of the arguments.
 	names *namesPlace
@@ -291,8 +395,9 @@ func (s *violationSite) at() []string {
 	return s.node.InstanceLocation
 }
 
-// numberOutOfRange projects a number refused before the validator read it.
-func (p *projection) numberOutOfRange(e *numberOutOfRange) InputValidationFailure {
+// numberOutOfRangePart is the violation of a number of inv refused before
+// the validator read it.
+func numberOutOfRangePart(inv *inputInvalid, e *numberOutOfRange) (fixedPart, func(w *violationWriter)) {
 	literal, cut := e.literal, false
 	if len(literal) > maxShownNumber {
 		literal, cut = literal[:maxShownNumber], true
@@ -305,11 +410,11 @@ func (p *projection) numberOutOfRange(e *numberOutOfRange) InputValidationFailur
 		}
 		w.WriteString(" is out of range")
 	})
-	return p.preCheck(f, func(w *violationWriter) {
-		w.str(&w.v.Actual.Kind, instanceKind(valueAt(p.inv.instance, e.at)))
+	return f, func(w *violationWriter) {
+		w.str(&w.v.Actual.Kind, instanceKind(valueAt(inv.instance, e.at)))
 		w.str(&w.v.Actual.Value, strings.Clone(literal))
 		w.cut = w.cut || cut
-	})
+	}
 }
 
 // preCheck is the failure of arguments refused before the validator ran: one
@@ -348,14 +453,14 @@ func (p *projection) tree(verr *jsonschema.ValidationError) InputValidationFailu
 func (p *projection) walk(node *jsonschema.ValidationError, names *namesPlace) {
 	switch k := node.ErrorKind.(type) {
 	case *kind.Contains, *kind.MinContains, *kind.MaxContains:
-		p.add(violationSite{node: node, names: names})
+		p.add(violationSite{node: node, inv: p.inv, names: names})
 		return
 	case *kind.PropertyNames:
 		pointer, known := propertyNamesPointer(p.chain, node, p.inv.instance, p.inv.resourceURL)
 		names = &namesPlace{property: k.Property, pointer: pointer, known: known}
 	}
 	if len(node.Causes) == 0 {
-		p.add(violationSite{node: node, names: names, referenced: referencedBy(p.chain, node)})
+		p.add(violationSite{node: node, inv: p.inv, names: names, referenced: referencedBy(p.chain, node)})
 		return
 	}
 	p.chain = append(p.chain, node)
@@ -378,6 +483,13 @@ func referencedBy(chain []*jsonschema.ValidationError, node *jsonschema.Validati
 // add counts s and keeps it if it is among the least so far: a bounded
 // selection, so the walk keeps at most maxValidationMessages sites.
 func (p *projection) add(s violationSite) {
+	if p.second {
+		for i := range p.kept {
+			if p.sameViolation(&s, &p.kept[i]) {
+				return
+			}
+		}
+	}
 	p.total++
 	n := len(p.kept)
 	if n == maxValidationMessages && p.compare(&s, &p.kept[n-1]) >= 0 {
@@ -398,6 +510,152 @@ func (p *projection) add(s violationSite) {
 		p.kept = p.kept[:n-1]
 	}
 	p.kept = slices.Insert(p.kept, lo, s)
+}
+
+// sameViolation reports whether s, a site of projectUnion's second failure,
+// is k, a site of its first: the same place, schema location, keyword and
+// property, and a value there equal to k's, numbers compared by value, as
+// the validator compares them, however each was written.
+func (p *projection) sameViolation(s, k *violationSite) bool {
+	if k.inv == s.inv || p.compare(s, k) != 0 {
+		return false
+	}
+	return sameValue(siteValue(s), siteValue(k))
+}
+
+// siteValue is the value at s's place: under propertyNames the property
+// name that failed.
+func siteValue(s *violationSite) any {
+	if s.names != nil {
+		return s.names.property
+	}
+	return valueAt(s.inv.instance, s.node.InstanceLocation)
+}
+
+// sameValue reports whether a and b are equal values: objects with the same
+// members, arrays item by item, numbers by value however each was written.
+// It stops at the first difference and encodes nothing it can compare.
+func sameValue(a, b any) bool {
+	switch a := a.(type) {
+	case map[string]any:
+		b, ok := b.(map[string]any)
+		if !ok || len(a) != len(b) {
+			return false
+		}
+		for name, item := range a {
+			other, ok := b[name]
+			if !ok || !sameValue(item, other) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		b, ok := b.([]any)
+		if !ok || len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if !sameValue(a[i], b[i]) {
+				return false
+			}
+		}
+		return true
+	case string:
+		b, ok := b.(string)
+		return ok && a == b
+	case bool:
+		b, ok := b.(bool)
+		return ok && a == b
+	case nil:
+		return b == nil
+	}
+	x, xNumber, ok := leafLiteral(a)
+	if !ok {
+		return false
+	}
+	y, yNumber, ok := leafLiteral(b)
+	if !ok || xNumber != yNumber {
+		return false
+	}
+	if xNumber {
+		return sameNumber(x, y)
+	}
+	return x == y
+}
+
+// leafLiteral is v written as JSON, for a value sameValue has no case of,
+// and whether that is a number; ok is false for a value sameValue has a case
+// of, or one that does not encode.
+func leafLiteral(v any) (literal string, number, ok bool) {
+	switch v := v.(type) {
+	case json.Number:
+		return string(v), true, true
+	case float64:
+		return strconv.FormatFloat(v, 'g', -1, 64), true, true
+	case map[string]any, []any, string, bool, nil:
+		return "", false, false
+	}
+	encoded, err := json.Marshal(v)
+	if err != nil || len(encoded) == 0 {
+		return "", false, false
+	}
+	return string(encoded), encoded[0] == '-' || encoded[0] >= '0' && encoded[0] <= '9', true
+}
+
+// sameNumber reports whether the number literals x and y are one value: the
+// same text, else the same decimal, read in place (sameDecimal); a literal
+// that is not a short decimal is read as an exact fraction.
+func sameNumber(x, y string) bool {
+	if x == y {
+		return true
+	}
+	if shortDecimal(x) && shortDecimal(y) {
+		return sameDecimal(decimalOf(x), decimalOf(y))
+	}
+	var rx, ry big.Rat
+	if _, ok := rx.SetString(x); !ok {
+		return false
+	}
+	if _, ok := ry.SetString(y); !ok {
+		return false
+	}
+	return rx.Cmp(&ry) == 0
+}
+
+// shortDecimal reports whether s is a number as JSON writes it, or as
+// strconv's 'e' and 'g' formats do, with an exponent of at most six digits,
+// which decimalOf reads exactly.
+func shortDecimal(s string) bool {
+	s = strings.TrimPrefix(s, "-")
+	digits := func() int {
+		i := 0
+		for i < len(s) && '0' <= s[i] && s[i] <= '9' {
+			i++
+		}
+		s = s[i:]
+		return i
+	}
+	if digits() == 0 {
+		return false
+	}
+	if strings.HasPrefix(s, ".") {
+		s = s[1:]
+		if digits() == 0 {
+			return false
+		}
+	}
+	if s == "" {
+		return true
+	}
+	if s[0] != 'e' && s[0] != 'E' {
+		return false
+	}
+	s = s[1:]
+	if s != "" && (s[0] == '+' || s[0] == '-') {
+		s = s[1:]
+	}
+	n := digits()
+	return n > 0 && n <= 6 && s == ""
 }
 
 // compare orders sites: a known pointer before an unknown one, then by the
@@ -833,7 +1091,7 @@ func (p *projection) sides(w *violationWriter, s *violationSite) {
 	if s.names != nil {
 		instance = s.names.property
 	} else {
-		instance = valueAt(p.inv.instance, s.node.InstanceLocation)
+		instance = valueAt(s.inv.instance, s.node.InstanceLocation)
 	}
 	w.str(&w.v.Actual.Kind, instanceKind(instance))
 	switch instance.(type) {
