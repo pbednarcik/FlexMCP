@@ -275,11 +275,14 @@ func WithRecovery() ServerOption {
 // keyword, the target of $dynamicRef or $recursiveRef and all below it, or a
 // step around a loop of schemas on one value, even one behind a branch of an
 // alternative with another way out, which is stricter than the validator.
-// Members below an anyOf or oneOf with a null branch beside the object
-// (Pydantic's Optional[Model]), or below a union whose object branches do not
-// all type the member integer, are judged both ways, so an integer past 2^53
-// there must meet the schema as its float64 too; a type of ["object","null"]
-// alone keeps an integer member exact.
+// A member or an item below an alternative counts every branch its object or
+// array can pass, leaving out at a member a branch whose type excludes object
+// and at an item one whose type excludes array, so an integer member stays
+// exact below Pydantic's Optional[Model] (an anyOf of the model and null),
+// Union[str, Model] or a nullable object. A member that not every object
+// branch types integer, as a field one variant of a discriminated union
+// names, is judged both ways, so an integer past 2^53 there must meet the
+// schema as its float64 too.
 // What the schema alone decides is worked out once per registered schema, as
 // calls first need it, within a bound that grows with the schema's size, and
 // what a call's keys choose by the call itself, bounded by the number of

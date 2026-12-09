@@ -507,6 +507,151 @@ func TestInputValidationIntegerTypedThroughEverySchemaStaysExact(t *testing.T) {
 	}
 }
 
+// Tool schemas with an optional or nullable model, as generators write them:
+// Pydantic v2 (Optional[Model] as anyOf of a $ref and null, Union[str,
+// Model], dict[str, Optional[Model]], a list of the model and the model
+// itself), OpenAPI 3.1 (oneOf of a $ref and null, a list of oneOf of string
+// and the model, a type list of object and null) and zod-to-json-schema (a
+// draft-07 anyOf of an inline object and null). Each model types id and
+// ref_id int64, up to 2^63-1, and tags a set of integers.
+const (
+	pydanticOptional = `{"$defs":{"Order":{"type":"object","title":"Order","properties":{"id":{"type":"integer","minimum":0,"maximum":9223372036854775807,"title":"Id"},` +
+		`"tags":{"type":"array","items":{"type":"integer"},"uniqueItems":true,"title":"Tags"},"ref_id":{"type":"integer","minimum":0,"maximum":9223372036854775807}},"required":["id"]}},` +
+		`"type":"object","properties":{"order":{"anyOf":[{"$ref":"#/$defs/Order"},{"type":"null"}],"default":null},"orders":{"type":"array","items":{"$ref":"#/$defs/Order"}},` +
+		`"main":{"$ref":"#/$defs/Order"},"label":{"anyOf":[{"type":"string"},{"$ref":"#/$defs/Order"}]},` +
+		`"by_key":{"type":"object","additionalProperties":{"anyOf":[{"$ref":"#/$defs/Order"},{"type":"null"}]}}}}`
+	openAPINullable = `{"$defs":{"Order":{"type":"object","title":"Order","properties":{"id":{"type":"integer","minimum":0,"maximum":9223372036854775807,"title":"Id"},` +
+		`"tags":{"type":"array","items":{"type":"integer"},"uniqueItems":true,"title":"Tags"},"ref_id":{"type":"integer","minimum":0,"maximum":9223372036854775807}},"required":["id"]}},` +
+		`"type":"object","properties":{"order":{"oneOf":[{"$ref":"#/$defs/Order"},{"type":"null"}]},"labels":{"type":"array","items":{"oneOf":[{"type":"string"},{"$ref":"#/$defs/Order"}]}},` +
+		`"plain":{"type":["object","null"],"properties":{"id":{"type":"integer","minimum":0,"maximum":9223372036854775807,"title":"Id"},` +
+		`"tags":{"type":"array","items":{"type":"integer"},"uniqueItems":true,"title":"Tags"},"ref_id":{"type":"integer","minimum":0,"maximum":9223372036854775807}}}}}`
+	zodNullable = `{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{"order":{"anyOf":[{"type":"object","title":"Order",` +
+		`"properties":{"id":{"type":"integer","minimum":0,"maximum":9223372036854775807,"title":"Id"},"tags":{"type":"array","items":{"type":"integer"},"uniqueItems":true,"title":"Tags"},` +
+		`"ref_id":{"type":"integer","minimum":0,"maximum":9223372036854775807}},"required":["id"],"additionalProperties":false},{"type":"null"}]}},"additionalProperties":false}`
+)
+
+// A member or an item is judged as written alone when every branch of an
+// alternative above it that the value holding it can pass restricts it: at a
+// member a branch whose type excludes object is left out, at an item one
+// whose type excludes array, as at a number one whose type lists neither
+// number nor integer. So 2^63-1 passes a maximum of 2^63-1, though its
+// float64 is 2^63, and adjacent snowflake ids pass uniqueItems, though their
+// float64s are equal, below Pydantic's Optional[Model], Union[str, Model] and
+// dict[str, Optional[Model]], OpenAPI's oneOf of the model and null and a
+// list of string or the model, and zod's nullable object, as below the model
+// itself, a list of it or a type list of object and null; and an integer past
+// 2^53 binds whole below Optional[set[int]], Optional[dict[str, int]], then
+// beside an else typed null, and an integer list beside a number map, stepped
+// into as a list. On every validation path. Mutants it catches: no branch
+// left out at a member, or at an item, or the two kinds swapped (each is
+// refused).
+func TestInputValidationBelowAnObjectBranchStaysExact(t *testing.T) {
+	const (
+		big     = "9007199254740995"
+		integer = `{"type":"integer","maximum":` + big + `}`
+		max64   = "9223372036854775807"
+		snow    = "1728930182930910001,1728930182930910002,1728930182930910003"
+	)
+	for _, c := range []struct{ name, schema, arguments, want string }{
+		{"pydantic Optional[Model] id", pydanticOptional, `{"order":{"id":` + max64 + `}}`, ""},
+		{"pydantic Optional[Model] ref_id", pydanticOptional, `{"order":{"id":1,"ref_id":` + max64 + `}}`, ""},
+		{"pydantic Optional[Model] id near 2^63", pydanticOptional, `{"order":{"id":9223372036854775000}}`, ""},
+		{"pydantic Optional[Model] tags", pydanticOptional, `{"order":{"id":1,"tags":[` + snow + `]}}`, ""},
+		{"pydantic list[Model] id", pydanticOptional, `{"orders":[{"id":` + max64 + `}]}`, ""},
+		{"pydantic list[Model] tags", pydanticOptional, `{"orders":[{"id":1,"tags":[` + snow + `]}]}`, ""},
+		{"pydantic Model id", pydanticOptional, `{"main":{"id":` + max64 + `}}`, ""},
+		{"pydantic Union[str, Model] id", pydanticOptional, `{"label":{"id":` + max64 + `}}`, ""},
+		{"pydantic dict[str, Optional[Model]] id", pydanticOptional, `{"by_key":{"a":{"id":` + max64 + `}}}`, ""},
+		{"openapi oneOf of the model and null id", openAPINullable, `{"order":{"id":` + max64 + `}}`, ""},
+		{"openapi list of string or the model id", openAPINullable, `{"labels":["bug",{"id":` + max64 + `}]}`, ""},
+		{"openapi list of string or the model tags", openAPINullable, `{"labels":[{"id":1,"tags":[` + snow + `]}]}`, ""},
+		{"openapi type list of object and null id", openAPINullable, `{"plain":{"id":` + max64 + `}}`, ""},
+		{"zod nullable object id", zodNullable, `{"order":{"id":` + max64 + `}}`, ""},
+		{"zod nullable object tags", zodNullable, `{"order":{"id":1,"tags":[` + snow + `]}}`, ""},
+		{"Optional[set[int]]", `{"type":"object","properties":{"ids":{"anyOf":[{"type":"array","items":{"type":"integer"},"uniqueItems":true},{"type":"null"}]}}}`,
+			`{"ids":[9007199254740993,9007199254740992]}`, "ids=[9007199254740993 9007199254740992]"},
+		{"Optional[dict[str, int]]", `{"type":"object","properties":{"o":{"anyOf":[{"type":"object","additionalProperties":` + integer + `},{"type":"null"}]}}}`,
+			`{"o":{"a":` + big + `}}`, ""},
+		{"then beside an else typed null", `{"type":"object","properties":{"o":{"if":{"type":"object"},"then":{"properties":{"id":` + integer + `}},"else":{"type":"null"}}}}`,
+			`{"o":{"id":` + big + `}}`, ""},
+		{"integer list beside a number map", `{"type":"object","properties":{"ids":{"anyOf":[{"type":"array","items":` + integer + `},` +
+			`{"type":"object","additionalProperties":{"type":"number","maximum":` + big + `}}]}}}`, `{"ids":[` + big + `]}`, "ids=[" + big + "]"},
+	} {
+		want := "ratio=0 id=0 xs=[] ids=[]"
+		if c.want != "" {
+			want = "ratio=0 id=0 xs=[] " + c.want
+		}
+		for _, p := range validationPaths() {
+			t.Run(c.name+"/"+p.name, func(t *testing.T) {
+				srv := NewMCPServer("test", "1.0.0", p.options...)
+				srv.AddTools(unionTool(c.schema, p.onDemand))
+				assert.Equal(t, want, bindCall(t, srv, c.arguments, p.task))
+			})
+		}
+	}
+}
+
+// Below an object branch a number is still judged as its float64 when a
+// branch the value holding it can pass leaves it unrestricted:
+// 0.99999999999999999999, 1 as its float64, fails an exclusiveMaximum of 1
+// typed number below Pydantic's Optional[Model], at each level of it, in a
+// list of the model and in dict[str, Optional[Model]], and below a draft-07
+// optional model that is its $ref alone, and 0.99999999999999999999 beside 1
+// fails uniqueItems in a list of numbers there; 9007199254740995 fails a
+// maximum of itself typed number, or untyped, in the object branch beside
+// null, in a branch typed object or null beside an integer one, in a branch
+// typed array or null beside string and an integer list, in the map branch
+// beside an integer list, stepped into as a map, and in a field one variant
+// of a discriminated union types integer and the other does not name. On
+// every validation path.
+// Mutants it catches: a branch left out whose type lists object or array
+// beside null; a branch left out that cannot name the member (each runs).
+func TestInputValidationBelowAnObjectBranchJudgedAsBound(t *testing.T) {
+	const (
+		one   = "0.99999999999999999999"
+		big   = "9007199254740995"
+		under = `"maximum":` + big
+		model = `{"type":"object","properties":{"id":{"type":"integer"},"ratio":{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":1},` +
+			`"ws":{"type":"array","items":{"type":"number"},"uniqueItems":true},"next":%s}}`
+	)
+	optional := `{"$defs":{"M":` + fmt.Sprintf(model, `{"anyOf":[{"$ref":"#/$defs/M"},{"type":"null"}],"default":null}`) + `},"type":"object","properties":{` +
+		`"order":{"anyOf":[{"$ref":"#/$defs/M"},{"type":"null"}]},"items":{"type":"array","items":{"$ref":"#/$defs/M"}},` +
+		`"by_id":{"type":"object","additionalProperties":{"anyOf":[{"$ref":"#/$defs/M"},{"type":"null"}]}}}}`
+	draft07 := `{"$schema":"http://json-schema.org/draft-07/schema#","definitions":{"M":` + fmt.Sprintf(model, `{"$ref":"#/definitions/M"}`) + `},` +
+		`"type":"object","properties":{"order":{"$ref":"#/definitions/M"}}}`
+	for _, c := range []struct{ name, schema, arguments, at string }{
+		{"Optional[Model]", optional, `{"order":{"ratio":` + one + `}}`, "/order/ratio: exclusiveMaximum"},
+		{"Optional[Model] in Optional[Model]", optional, `{"order":{"next":{"ratio":` + one + `}}}`, "/order/next/ratio: exclusiveMaximum"},
+		{"Optional[Model] in a list", optional, `{"items":[{"next":{"ratio":` + one + `}}]}`, "/items/0/next/ratio: exclusiveMaximum"},
+		{"dict[str, Optional[Model]]", optional, `{"by_id":{"a":{"ratio":` + one + `}}}`, "/by_id/a/ratio: exclusiveMaximum"},
+		{"numbers in Optional[Model]", optional, `{"order":{"ws":[` + one + `,1]}}`, "/order/ws: items at"},
+		{"draft-07 optional model", draft07, `{"order":{"next":{"ratio":` + one + `}}}`, "/order/next/ratio: exclusiveMaximum"},
+		{"number in the object branch beside null", `{"type":"object","properties":{"o":{"anyOf":[{"type":"null"},` +
+			`{"type":"object","properties":{"id":{"type":"number",` + under + `}}}]}}}`, `{"o":{"id":` + big + `}}`, "/o/id: maximum"},
+		{"untyped in the object branch beside null", `{"type":"object","properties":{"o":{"anyOf":[{"type":"null"},` +
+			`{"type":"object","properties":{"id":{` + under + `}}}]}}}`, `{"o":{"id":` + big + `}}`, "/o/id: maximum"},
+		{"branch typed object or null beside an integer one", `{"type":"object","properties":{"o":{"properties":{"id":{` + under + `}},"anyOf":[` +
+			`{"type":["object","null"],"properties":{"id":{}}},{"type":"object","properties":{"id":{"type":"integer"}}}]}}}`, `{"o":{"id":` + big + `}}`, "/o/id: maximum"},
+		{"branch typed array or null beside string and an integer list", `{"type":"object","properties":{"v":{"items":{` + under + `},"anyOf":[{"type":"string"},` +
+			`{"type":["array","null"],"items":{"type":"number"}},{"type":"array","items":{"type":"integer"}}]}}}`, `{"v":[` + big + `]}`, "/v/0: maximum"},
+		{"map branch beside an integer list", `{"type":"object","properties":{"v":{"anyOf":[{"type":"array","items":{"type":"integer"}},` +
+			`{"type":"object","additionalProperties":{"type":"number",` + under + `}}]}}}`, `{"v":{"k":` + big + `}}`, "/v/k: maximum"},
+		{"field one variant names", `{"type":"object","properties":{"pet":{"oneOf":[` +
+			`{"type":"object","properties":{"kind":{"const":"a"},"chip":{"type":"integer",` + under + `}},"required":["kind"]},` +
+			`{"type":"object","properties":{"kind":{"const":"b"}},"required":["kind"]}]}}}`, `{"pet":{"kind":"a","chip":` + big + `}}`, "/pet/chip: maximum"},
+	} {
+		for _, p := range validationPaths() {
+			t.Run(c.name+"/"+p.name, func(t *testing.T) {
+				srv := NewMCPServer("test", "1.0.0", p.options...)
+				srv.AddTools(unionTool(c.schema, p.onDemand))
+				got := bindCall(t, srv, c.arguments, p.task)
+				assert.True(t, strings.HasPrefix(got, "refused: input schema validation failed: "), "%s ran or was refused for another reason: %s", c.arguments, got)
+				assert.Contains(t, got, c.at)
+			})
+		}
+	}
+}
+
 // step is one step down a validator tree: into the member called key, or,
 // when item is not negative, into the item at that index.
 type step struct {
@@ -551,14 +696,18 @@ func restrictedToInteger(compiled *jsonschema.Schema, path []step) bool {
 // (one of them must hold) is never one over two branches (each must), in
 // either order of their names; an alternative two members above a number
 // stays one over its branches; a tuple's length is read through allOf and
-// across every schema a value's formula holds, in either order of them.
-// Mutants it catches: an answer kept by step count or position rather than
-// by schema and step; one decided by the order the loop is entered in; a
-// loop of one schema, or of two, not found (each recurses without end);
-// interning that ignores all or one; a moved formula joined as one of its
-// terms; the tuple read from a schema's own keywords, or from a formula's
-// first term alone; gathering that skips allOf, prefixItems, the schemas of
-// patternProperties, or every pattern but the first (each answers wrongly).
+// across every schema a value's formula holds, in either order of them. A
+// union of a map and a list restricts a member by its object branch alone and
+// an item by its array branch alone; an alternative whose every branch
+// excludes object restricts no member and leaves a member its object types
+// integer restricted. Mutants it catches: an answer kept by step count or
+// position rather than by schema and step; one decided by the order the
+// loop is entered in; a loop of one schema, or of two, not found (each
+// recurses without end); interning that ignores all or one; a moved formula
+// joined as one of its terms; the tuple read from a schema's own keywords,
+// or from a formula's first term alone; gathering that skips allOf,
+// prefixItems, the schemas of patternProperties, or every pattern but the
+// first (each answers wrongly).
 func TestRestrictionWalkAnswersEachPath(t *testing.T) {
 	const loop = `{"$defs":{"d0":{"$ref":"#/$defs/d2"},"d2":{"properties":{"x":{"type":"integer"}},"anyOf":[{"$ref":"#/$defs/d0"},{"type":"object"}]}},` +
 		`"properties":{"a":{"$ref":"#/$defs/d2"},"b":{"$ref":"#/$defs/d0"}}}`
@@ -602,6 +751,15 @@ func TestRestrictionWalkAnswersEachPath(t *testing.T) {
 			[][]step{{{key: "t", item: -1}, {item: 0}, {key: "id", item: -1}}, {{key: "t", item: -1}, {item: 0}, {key: "r", item: -1}}}, []bool{true, false}},
 		{`{"type":"object","patternProperties":{"^t":{"properties":{"id":{"type":"integer"}},"additionalProperties":{"exclusiveMaximum":1}}}}`,
 			[][]step{{{key: "t", item: -1}, {key: "id", item: -1}}, {{key: "t", item: -1}, {key: "r", item: -1}}}, []bool{true, false}},
+		{`{"type":"object","properties":{"v":{"anyOf":[{"type":"object","additionalProperties":{"type":"number"}},{"type":"array","items":{"type":"integer"}}]}}}`,
+			[][]step{{{key: "v", item: -1}, {key: "k", item: -1}}, {{key: "v", item: -1}, {item: 0}}}, []bool{false, true}},
+		{`{"type":"object","properties":{"v":{"oneOf":[{"type":"object","additionalProperties":{"type":"integer"}},{"type":"array","items":{"type":"number"}}]}}}`,
+			[][]step{{{key: "v", item: -1}, {key: "k", item: -1}}, {{key: "v", item: -1}, {item: 0}}}, []bool{true, false}},
+		{`{"type":"object","properties":{"v":{"anyOf":[{"type":"null"},{"type":"string"}],"additionalProperties":{"exclusiveMaximum":1}}}}`,
+			[][]step{{{key: "v", item: -1}, {key: "k", item: -1}}}, []bool{false}},
+		{`{"type":"object","properties":{"v":{"anyOf":[{"type":"null"},{"type":"string"}],"properties":{"k":{"type":"integer"}},` +
+			`"additionalProperties":{"exclusiveMaximum":1}}}}`,
+			[][]step{{{key: "v", item: -1}, {key: "k", item: -1}}, {{key: "v", item: -1}, {key: "r", item: -1}}}, []bool{true, false}},
 	} {
 		compiled, err := compileSchema("t", "input", []byte(tc.schema))
 		require.NoError(t, err)
@@ -2191,6 +2349,38 @@ func TestRestrictionWalkStepsABaseTermOnce(t *testing.T) {
 		srv.AddTools(unionTool(schema, false))
 		got := bindCall(t, srv, call, false)
 		assert.False(t, strings.HasPrefix(got, "refused"), "n %d p %d: %s", c.n, c.p, got)
+	}
+}
+
+// A list of an optional model, an anyOf of a $ref to a model of n integer
+// members and null, spends the same units whichever branch comes first: the
+// null branch is left out before it is stepped into, so it neither voids the
+// alternative nor saves the model's steps. A call of m items, each holding
+// every member at the int64 maximum, spends 46, 10,655 and 103,105 units for
+// n 10, 200 and 1000 and m 1, 50 and 100, and keeps every member as written.
+// Mutant it catches: a branch stepped into before its type is read (null
+// first voids the alternative: 36, 10,455 and 102,105 units, every member
+// judged as its float64 too).
+func TestRestrictionWalkUnitsBelowAnOptionalModelIgnoreBranchOrder(t *testing.T) {
+	for _, c := range []struct{ n, m, units int }{{10, 1, 46}, {200, 50, 10655}, {1000, 100, 103105}} {
+		model := `{"type":"object","properties":{` + each(c.n, func(j string) string {
+			return `"f` + j + `":{"type":"integer","maximum":` + maxInt64 + `}`
+		}) + `}}`
+		object := `{` + each(c.n, func(j string) string { return `"f` + j + `":` + maxInt64 }) + `}`
+		call := `{"list":[` + each(c.m, func(string) string { return object }) + `]}`
+		for _, branches := range []string{`{"$ref":"#/$defs/M"},{"type":"null"}`, `{"type":"null"},{"$ref":"#/$defs/M"}`} {
+			schema := `{"$defs":{"M":` + model + `},"type":"object","properties":{"list":{"type":"array","items":{"anyOf":[` + branches + `]}}}}`
+			compiled, err := compileSchema("t", "input", []byte(schema))
+			require.NoError(t, err)
+			value, err := jsonschema.UnmarshalJSON(strings.NewReader(call))
+			require.NoError(t, err)
+			facts := (&cachedToolSchema{compiled: compiled}).restrictions()
+			require.False(t, facts.past)
+			w := restrictionWalk{facts: facts, budget: walkBudget(countValues(value)) + facts.allowance}
+			_, inexact := w.floats(value, facts.root)
+			assert.Equal(t, c.units, w.spent, "n %d m %d, branches %s", c.n, c.m, branches)
+			assert.False(t, inexact, "n %d m %d, branches %s", c.n, c.m, branches)
+		}
 	}
 }
 

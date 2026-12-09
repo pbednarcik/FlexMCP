@@ -23,9 +23,13 @@ import (
 // is judged as written alone, since one past 2^53 binds whole into an
 // integer field.
 
-// numberTypeBit and integerTypeBit are the bits jsonschema.Types holds for
-// the types number and integer, which it exports no test for.
-var numberTypeBit, integerTypeBit = typeBit("number"), typeBit("integer")
+// numberTypeBit, integerTypeBit, objectTypeBit and arrayTypeBit are the bits
+// jsonschema.Types holds for the types number, integer, object and array,
+// which it exports no test for.
+var (
+	numberTypeBit, integerTypeBit = typeBit("number"), typeBit("integer")
+	objectTypeBit, arrayTypeBit   = typeBit("object"), typeBit("array")
+)
 
 // typeBit returns the bit jsonschema.Types holds for the type called name.
 func typeBit(name string) int {
@@ -82,16 +86,21 @@ func (e *cachedToolSchema) restrictions() *restrictionFacts {
 // as one is left. A member or an item must pass the schemas its parent must
 // pass apply to it: properties, patternProperties, else additionalProperties;
 // prefixItems, else items, or before draft 2020-12 items, else
-// additionalItems. Before draft 2019-09 a schema with $ref is its $ref alone,
-// as the validator takes it (refOnly). Restricting nothing: one branch of an
-// alternative, if, then without else, contains, dependentSchemas,
-// dependencies, the unevaluated keywords, not, the target of $dynamicRef and
-// $recursiveRef and all below it, decided while the value is validated, and
-// a step from a schema to one that leads back to it on the same value (a
-// loop, restrictionNode). The last is a choice, stricter than the validator,
-// which fails a branch that meets a schema again on the same value rather
-// than the value: a loop with an exit through anyOf, oneOf or then and else
-// can admit integers alone and still restricts nothing.
+// additionalItems; and those every branch of such an alternative of its
+// parent's applies, leaving out at a member a branch whose type excludes
+// object and at an item one whose type excludes array, which the parent
+// cannot pass, as {"type":"null"} beside a model (Pydantic's Optional[Model])
+// or {"type":"string"} beside a list, so long as one is left. Before draft
+// 2019-09 a schema with $ref is its $ref alone, as the validator takes it
+// (refOnly). Restricting nothing: one branch of an alternative, if, then
+// without else, contains, dependentSchemas, dependencies, the unevaluated
+// keywords, not, the target of $dynamicRef and $recursiveRef and all below
+// it, decided while the value is validated, and a step from a schema to one
+// that leads back to it on the same value (a loop, restrictionNode). The
+// last is a choice, stricter than the validator, which fails a branch that
+// meets a schema again on the same value rather than the value: a loop with
+// an exit through anyOf, oneOf or then and else can admit integers alone and
+// still restricts nothing.
 //
 // restrictionWalk decides it in one pass down the value, carrying to each
 // value a formula over the schemas that apply to it: an atom holds when its
@@ -633,7 +642,7 @@ func (g *factsGatherer) close(components [][]int32) bool {
 
 // restricts reports whether node n's schema restricts the value it applies
 // to to integer, by its own types, a schema it must pass or every branch of
-// an alternative that can hold a number (holdsNumber), one at least: schemas
+// an alternative that can hold a number (holdsType), one at least: schemas
 // off n's loop, of components already closed.
 func (g *factsGatherer) restricts(n int32) bool {
 	s := g.nodes[n].schema
@@ -930,8 +939,9 @@ func (s *restrictionSteps) matches(e edge, pattern int32) bool {
 
 // below returns the formula for the member or item e steps into of a value
 // node n's schema applies to: the schemas it applies to it, and those that
-// schemas it must pass, or every branch of an alternative, apply; kept for
-// the call when more than one keyword leads to n.
+// schemas it must pass, or every branch of an alternative the value can pass
+// by its type (holdsType: an object at a member, an array at an item), apply;
+// kept for the call when more than one keyword leads to n.
 func (s *restrictionSteps) below(n int32, e edge) *formula {
 	if s.over() {
 		return never
@@ -994,12 +1004,19 @@ func (s *restrictionSteps) below(n int32, e edge) *formula {
 			s.push(s.follow(n, sub, e))
 		}
 	}
+	holds := objectTypeBit
+	if e.item >= 0 {
+		holds = arrayTypeBit
+	}
 	for _, branches := range alternatives(schema) {
 		if len(branches) == 0 {
 			continue
 		}
 		mark := len(s.stack)
 		for _, branch := range branches {
+			if !holdsType(branch, holds) {
+				continue
+			}
 			t := s.follow(n, branch, e)
 			if t == never {
 				s.stack = s.stack[:mark]
@@ -1288,11 +1305,11 @@ func alternatives(schema *jsonschema.Schema) [3][]*jsonschema.Schema {
 }
 
 // everyNumberBranch reports whether some branch can hold a number
-// (holdsNumber) and every one that can is restricted.
+// (holdsType) and every one that can is restricted.
 func everyNumberBranch(branches []*jsonschema.Schema, restricted func(*jsonschema.Schema) bool) bool {
 	some := false
 	for _, b := range branches {
-		if !holdsNumber(b) {
+		if !holdsType(b, numberTypeBit|integerTypeBit) {
 			continue
 		}
 		if !restricted(b) {
@@ -1303,17 +1320,18 @@ func everyNumberBranch(branches []*jsonschema.Schema, restricted func(*jsonschem
 	return some
 }
 
-// holdsNumber reports whether a value schema passes can be a number: false
-// only when the type the validator reads of it lists neither number nor
-// integer. A schema that is its $ref alone (refOnly) is read as that $ref
-// alone: v6.0.3 compiles no type beside $ref before draft 2019-09, so the
-// test guards against a compiler that keeps one the validator ignores.
-func holdsNumber(schema *jsonschema.Schema) bool {
+// holdsType reports whether a value schema passes can be of a type whose
+// bit kinds holds: false only when the type the validator reads of it lists
+// none of them, so no such value passes it. A schema that is its $ref alone
+// (refOnly) is read as that $ref alone: v6.0.3 compiles no type beside $ref
+// before draft 2019-09, so the test guards against a compiler that keeps one
+// the validator ignores.
+func holdsType(schema *jsonschema.Schema, kinds int) bool {
 	if schema.Types == nil || refOnly(schema) {
 		return true
 	}
 	types := int(*schema.Types)
-	return types == 0 || types&(numberTypeBit|integerTypeBit) != 0
+	return types == 0 || types&kinds != 0
 }
 
 // refOnly reports whether schema is its $ref alone, as the validator takes
