@@ -108,8 +108,9 @@ func (s *MCPServer) validatingHandler(registered *ServerTool, schema *cachedTool
 // a call validated before the chain, a call the chain did not change since
 // is not validated again, so that the input validation handler is asked
 // once for it: a call it held (bindsSent) is told as validatingHandler tells
-// one, any other against the snapshot alone, since the bytes sent may bind
-// again where the map validation read was a hook's.
+// one, and is the same only while it binds bytes equal to the ones sent; any
+// other against the snapshot alone, since the bytes sent may bind again
+// where the map validation read was a hook's.
 //
 // When both the bytes it binds and the map the getters read fail, the input
 // validation handler is asked once, about the violations of both.
@@ -124,7 +125,11 @@ func (s *MCPServer) judgeInChain(ctx context.Context, tool *mcp.Tool, schema *ca
 		sent.RawArguments = sentRaw
 		roundTrip = !bindsSent(sent)
 	}
-	if since != nil && (since.held && !roundTrip || since.unchanged(*request)) {
+	if since != nil && (since.held && !roundTrip && bytes.Equal(request.Params.RawArguments, since.sentRaw) || since.unchanged(*request)) {
+		// A held call still binds the bytes sent, beside a map that holds
+		// them: what the request binds and reads was judged. A request
+		// a middleware decoded itself from other bytes binds what its own
+		// decode holds, never judged.
 		return nil, nil
 	}
 	var ranBytes bool

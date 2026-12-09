@@ -149,6 +149,29 @@ var vmMiddlewares = []vmMiddleware{
 		again.Params.Arguments = map[string]any{"n": 4.0}
 		next(again)
 	}},
+	// A request the middleware decoded itself, from other bytes, and from
+	// the params as it was handed them with its bytes then rewritten in
+	// place.
+	{"ownDecode", 1, true, func(r mcp.CallToolRequest, next func(mcp.CallToolRequest)) {
+		var own mcp.CallToolRequest
+		own.Request = r.Request
+		if json.Unmarshal([]byte(`{"name":"t","arguments":{"n":11}}`), &own.Params) == nil {
+			next(own)
+		}
+	}},
+	{"ownDecodeRewrite", 1, true, func(r mcp.CallToolRequest, next func(mcp.CallToolRequest)) {
+		params, err := json.Marshal(r.Params)
+		var own mcp.CallToolRequest
+		own.Request = r.Request
+		if err != nil || json.Unmarshal(params, &own.Params) != nil {
+			next(r) // the params do not decode: an undecodable hook's bytes
+			return
+		}
+		if raw := own.Params.RawArguments; len(raw) >= 8 {
+			copy(raw, `{"n":99`+strings.Repeat(" ", len(raw)-8)+`}`)
+		}
+		next(own)
+	}},
 }
 
 // vmHandlers are the input validation handlers: none, one that lets every

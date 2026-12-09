@@ -1179,3 +1179,55 @@ func TestInputValidationInsideMiddlewareJoinedTextOnePrefix(t *testing.T) {
 	assert.Equal(t, "input schema validation failed: /n: maximum: got 99, want 10; <root>: invalid arguments: json: unsupported value: NaN", text)
 	assert.Equal(t, 1, strings.Count(text, "input schema validation failed: "), text)
 }
+
+// ownDecoded is a request a middleware decoded itself from other arguments
+// than r's: n 11, which hookSchema refuses.
+func ownDecoded(t testing.TB, r mcp.CallToolRequest) mcp.CallToolRequest {
+	var own mcp.CallToolRequest
+	own.Request = r.Request
+	require.NoError(t, json.Unmarshal([]byte(`{"name":"t","arguments":{"n":11}}`), &own.Params))
+	return own
+}
+
+// Under the option a middleware that hands down a request it decoded itself
+// from other bytes has them judged in the chain, a task's too, a task tool's
+// and one of a tool that reads its arguments on demand, with a hook that
+// reads them or none: its own decode's map holds its own bytes, not the
+// ones validation before the task judged. Mutant it catches: a task's chain
+// skipping a call whose map holds the bytes beside it, whatever bytes they
+// are.
+func TestInputValidationInsideMiddlewareOwnDecodeJudged(t *testing.T) {
+	for _, onDemand := range []bool{false, true} {
+		for _, hook := range []string{"none", "read"} {
+			for _, task := range []bool{false, true} {
+				t.Run(fmt.Sprintf("onDemand=%v/hook=%s/task=%v", onDemand, hook, task), func(t *testing.T) {
+					srv, runs := hookServer(t, hookSetup{onDemand: onDemand, before: beforeHookOf(hook), opts: []ServerOption{
+						WithInputValidationInsideMiddleware(),
+						WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+							return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+								return next(ctx, ownDecoded(t, r))
+							}
+						}),
+					}})
+					text, isError := hookAnswer(t, hookCall(t, srv, `{"n":1}`, task))
+					assert.True(t, isError, text)
+					assert.Equal(t, "input schema validation failed: /n: maximum: got 11, want 10", text)
+					_, handlers := runs.counts()
+					assert.Zero(t, handlers, "the handler ran on arguments never judged")
+				})
+			}
+		}
+	}
+	t.Run("taskTool", func(t *testing.T) {
+		bound := make(chan float64, 1)
+		srv := taskToolServer(nil, nil, func(next TaskToolHandlerFunc) TaskToolHandlerFunc {
+			return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+				return next(ctx, ownDecoded(t, r))
+			}
+		}, bound)
+		text, isError := hookAnswer(t, hookCall(t, srv, `{"n":1}`, true))
+		assert.True(t, isError, text)
+		assert.Equal(t, "input schema validation failed: /n: maximum: got 11, want 10", text)
+		assert.Empty(t, bound, "the task tool's handler bound arguments never judged")
+	})
+}
