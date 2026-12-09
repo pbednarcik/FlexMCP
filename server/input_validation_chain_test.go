@@ -749,8 +749,8 @@ func TestInputValidationInsideMiddlewareBytesAndMapAskOnce(t *testing.T) {
 	// equal value, is listed once, the bytes' line naming the number they
 	// sent; one with another value there is listed twice, though its reason
 	// does not show the value: the text and the handler's list agree.
-	// Mutant it catches: the text comparing the object a propertyNames
-	// violation is of, not the name.
+	// Mutant it catches: the text joined from each failure's own lines,
+	// comparing the object a propertyNames violation is of, not the name.
 	for _, leg := range []struct {
 		name, schema, bytes, sent string
 		lines                     []string
@@ -1160,8 +1160,9 @@ func TestInputValidationPlacementsAnswerAlike(t *testing.T) {
 
 // When the bytes a middleware left fail and the map beside them cannot be
 // encoded, the default text gives both under one prefix, the map's failure
-// as a reason at the root; either alone reads as before. Mutant it catches:
-// the map's own text joined as a reason, a second prefix inside the first.
+// as a reason at the root, first, as the handler's list orders it; either
+// alone reads as before. Mutant it catches: the map's own text joined as a
+// reason, a second prefix inside the first.
 func TestInputValidationInsideMiddlewareJoinedTextOnePrefix(t *testing.T) {
 	srv, _ := hookServer(t, hookSetup{opts: []ServerOption{
 		WithInputValidationInsideMiddleware(),
@@ -1176,7 +1177,7 @@ func TestInputValidationInsideMiddlewareJoinedTextOnePrefix(t *testing.T) {
 	}})
 	text, isError := hookAnswer(t, hookCall(t, srv, `{"n": 1}`, false))
 	assert.True(t, isError, text)
-	assert.Equal(t, "input schema validation failed: /n: maximum: got 99, want 10; <root>: invalid arguments: json: unsupported value: NaN", text)
+	assert.Equal(t, "input schema validation failed: <root>: invalid arguments: json: unsupported value: NaN; /n: maximum: got 99, want 10", text)
 	assert.Equal(t, 1, strings.Count(text, "input schema validation failed: "), text)
 }
 
@@ -1230,4 +1231,64 @@ func TestInputValidationInsideMiddlewareOwnDecodeJudged(t *testing.T) {
 		assert.Equal(t, "input schema validation failed: /n: maximum: got 11, want 10", text)
 		assert.Empty(t, bound, "the task tool's handler bound arguments never judged")
 	})
+}
+
+// Under the option the refusal of a call whose bytes and map both fail
+// gives the list the input validation handler is given, line for line: the
+// same violations in the same order, the same cap and the same count of the
+// rest. A violation both fail before the validator reads them, nested too
+// deep or past the values validated, is listed once. Mutants it catches: the
+// text joined from each failure's own lines, and a refusal of both before
+// the validator listed twice.
+func TestInputValidationInsideMiddlewareJoinedTextIsTheList(t *testing.T) {
+	var props, sent12, bytes11 []string
+	for i := 1; i <= 12; i++ {
+		props = append(props, fmt.Sprintf(`"p%02d":{"type":"integer","maximum":10}`, i))
+		sent12 = append(sent12, fmt.Sprintf(`"p%02d":12`, i))
+		bytes11 = append(bytes11, fmt.Sprintf(`"p%02d":11`, i))
+	}
+	deep := strings.Repeat(`[`, 130) + `1` + strings.Repeat(`]`, 130)
+	for _, leg := range []struct {
+		name, schema, sent, bytes string
+		opts                      []ServerOption
+		// listed is how many violations the list holds, when the leg pins it.
+		listed int
+	}{
+		{"overCap", `{"type":"object","properties":{` + strings.Join(props, ",") + `}}`, "{" + strings.Join(sent12, ",") + "}", "{" + strings.Join(bytes11, ",") + "}", nil, 10},
+		{"bothTooDeep", hookSchema, `{"n":1,"a":` + deep + `}`, `{"n":1, "a":` + deep + `}`, nil, 1},
+		{"bytesMaximumMapTooDeep", hookSchema, `{"n":1,"a":` + deep + `}`, `{"n":11}`, nil, 2},
+		{"bothTooMany", hookSchema, `{"n":11,"a":[1,2,3,4,5]}`, `{"n":12,"a":[1,2,3,4,5,6]}`, []ServerOption{WithMaxValidatedValues(3)}, 1},
+		{"contains", `{"type":"object","properties":{"x":{"contains":{"type":"string"}}}}`, `{"x":[1,3]}`, `{"x":[1,2]}`, nil, 2},
+	} {
+		t.Run(leg.name, func(t *testing.T) {
+			var failures []InputValidationFailure
+			srv := NewMCPServer("test", "1.0.0", append([]ServerOption{WithToolCapabilities(false), WithInputValidationInsideMiddleware(),
+				WithInputValidationHandler(func(_ context.Context, _ mcp.Tool, _ CallArguments, f InputValidationFailure) (*mcp.CallToolResult, bool) {
+					failures = append(failures, f)
+					return nil, true // the default refusal
+				}),
+				WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+					return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+						r.Params.RawArguments = json.RawMessage(leg.bytes)
+						return next(ctx, r)
+					}
+				})}, leg.opts...)...)
+			srv.AddTools(ServerTool{Tool: mcp.NewToolWithRawSchema("t", "", json.RawMessage(leg.schema)), Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("ran"), nil
+			}})
+			text, isError := hookAnswer(t, hookCall(t, srv, leg.sent, false))
+			assert.True(t, isError, text)
+			require.Len(t, failures, 1)
+			f := failures[0]
+			assert.Len(t, f.Violations, leg.listed)
+			lines := make([]string, 0, len(f.Violations)+1)
+			for _, v := range f.Violations {
+				lines = append(lines, v.Message)
+			}
+			if f.Omitted > 0 {
+				lines = append(lines, fmt.Sprintf("and %d more", f.Omitted))
+			}
+			assert.Equal(t, "input schema validation failed: "+strings.Join(lines, "; "), text)
+		})
+	}
 }

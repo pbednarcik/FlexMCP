@@ -168,8 +168,9 @@ type inputInvalid struct {
 	text        string
 	unencodable bool
 	also        *inputInvalid
-	// joined says text holds also's reasons too.
-	joined bool
+	// union, built on the first read of Error, is the text of a refusal
+	// for the failure and also (joinedText).
+	union string
 	// sent, set on a failure of the second pass, is the arguments as sent,
 	// instance holding the float64 each number is judged as there
 	// (floatArguments): a line names the number and its float64
@@ -198,133 +199,71 @@ const minFloatNote = len(" (sent 0, judged as the float64 0)")
 // empty, and e stays with the goroutine that handles the call, since a handler
 // is given what projectFailure makes of e, never e.
 func (e *inputInvalid) Error() string {
+	if e.also != nil {
+		if e.union == "" {
+			e.union = e.joinedText()
+		}
+		return e.union
+	}
 	if e.text == "" && e.sent != nil {
-		reasons, rest := e.reasons()
-		e.text = reasonsText(reasonLines(reasons), rest)
+		if verr, ok := errors.AsType[*jsonschema.ValidationError](e.cause); ok {
+			var lines []string
+			if rest := collectValidationLines(verr, &lines, e.leafLine); len(lines) > 0 {
+				e.text = reasonsText(lines, rest)
+			}
+		}
 	}
 	if e.text == "" {
 		e.text = validationText(e.cause)
-	}
-	if e.also != nil && !e.joined {
-		e.text, e.joined = e.joinedText(), true
 	}
 	return e.text
 }
 
 // joinedText is the text of a refusal for e and e.also, two failures of one
-// call: e's reasons, then each of also's that gives no violation e gives
-// (reason.sameAs), at most maxValidationMessages, and how many more there
-// are, under one prefix.
+// call: the list projectUnion gives the input validation handler, a line for
+// each of its violations, its Message, in the list's order, and how many it
+// leaves out, under one prefix, so that the text and the handler's list
+// agree. A violation of arguments that could not be encoded, whose Message
+// names no place, reads at the root. A failure the list holds nothing of,
+// one no validation answers, adds its own reasons.
 func (e *inputInvalid) joinedText() string {
-	var kept []reason
-	rest := 0
+	union := projectUnion(e)
+	lines := make([]string, 0, len(union.Violations))
+	for _, v := range union.Violations {
+		if v.Keyword == "unencodable" {
+			lines = append(lines, "<root>: "+v.Message)
+			continue
+		}
+		lines = append(lines, v.Message)
+	}
+	rest := union.Omitted
 	for _, part := range [...]*inputInvalid{e, e.also} {
-		given, more := part.reasons()
-		rest += more
-		for i := range given {
-			r := &given[i]
-			switch {
-			case r.givenIn(kept):
-			case len(kept) == maxValidationMessages:
-				rest++
-			default:
-				kept = append(kept, *r)
-			}
+		if !listable(part) {
+			more, left, _ := validationReasons(part.cause)
+			lines = append(lines, more...)
+			rest += left
 		}
 	}
-	return reasonsText(reasonLines(kept), rest)
+	return reasonsText(lines, rest)
 }
 
-// reason is a line of a failure's text, and site the leaf of the
-// validator's error tree it is of, placed as projection.walk places a
-// violation, under the failure; the site's node is nil for a failure
-// refused before the validator ran.
-type reason struct {
-	line string
-	site violationSite
-}
-
-// givenIn reports whether a reason of kept gives the violation r gives
-// (sameAs).
-func (r *reason) givenIn(kept []reason) bool {
-	for i := range kept {
-		if r.sameAs(&kept[i]) {
-			return true
-		}
+// listable reports whether projectFailure lists inv's violations: arguments
+// refused before the validator read them, or the validator's failure.
+func listable(inv *inputInvalid) bool {
+	if inv.unencodable {
+		return true
 	}
-	return false
-}
-
-// sameAs reports whether r and o, reasons of a call's two failures, give
-// one violation, as projectUnion lists it once (projection.sameViolation),
-// whatever the reasons' lines show of it or their notes say. A reason
-// without a leaf is the same as one with its line; two reasons of one
-// failure are never the same.
-func (r *reason) sameAs(o *reason) bool {
-	if r.site.inv == o.site.inv {
-		return false
+	if _, ok := errors.AsType[*numberOutOfRange](inv.cause); ok {
+		return true
 	}
-	if r.site.node == nil || o.site.node == nil {
-		return r.line == o.line
+	if _, ok := errors.AsType[*nestedTooDeep](inv.cause); ok {
+		return true
 	}
-	p := projection{inv: r.site.inv}
-	return p.sameViolation(&r.site, &o.site)
-}
-
-// reasonLines are the lines of reasons.
-func reasonLines(reasons []reason) []string {
-	lines := make([]string, len(reasons))
-	for i, r := range reasons {
-		lines[i] = r.line
+	if _, ok := errors.AsType[*tooManyValues](inv.cause); ok {
+		return true
 	}
-	return lines
-}
-
-// reasons are the reasons e's own text gives and how many it leaves out.
-// Arguments that could not be encoded give their text as a reason at the
-// root, so that a text joining it to another failure's reasons has one
-// prefix.
-func (e *inputInvalid) reasons() (reasons []reason, rest int) {
-	if e.unencodable {
-		return []reason{{line: "<root>: " + e.text, site: violationSite{inv: e}}}, 0
-	}
-	if verr, ok := errors.AsType[*jsonschema.ValidationError](e.cause); ok {
-		rest = e.leafReasons(verr, nil, nil, &reasons)
-		if len(reasons) > 0 {
-			return reasons, rest
-		}
-	}
-	lines, rest, _ := validationReasons(e.cause)
-	for _, line := range lines {
-		reasons = append(reasons, reason{line: line, site: violationSite{inv: e}})
-	}
-	return reasons, rest
-}
-
-// leafReasons appends to out the reasons of the leaves under node, as
-// collectValidationMessages writes their lines, the first
-// maxValidationMessages of them, and returns how many it left out. chain is
-// node's ancestors and names the propertyNames node it is under, nil for
-// none, as projection.walk reads them.
-func (e *inputInvalid) leafReasons(node *jsonschema.ValidationError, chain []*jsonschema.ValidationError, names *namesPlace, out *[]reason) int {
-	if k, ok := node.ErrorKind.(*kind.PropertyNames); ok {
-		pointer, known := propertyNamesPointer(chain, node, e.instance, e.resourceURL)
-		names = &namesPlace{property: k.Property, pointer: pointer, known: known}
-	}
-	if len(node.Causes) == 0 {
-		if len(*out) >= maxValidationMessages {
-			return 1
-		}
-		site := violationSite{node: node, inv: e, names: names, referenced: referencedBy(chain, node)}
-		*out = append(*out, reason{line: e.leafLine(node), site: site})
-		return 0
-	}
-	rest := 0
-	chain = append(chain, node)
-	for _, cause := range node.Causes {
-		rest += e.leafReasons(cause, chain, names, out)
-	}
-	return rest
+	_, ok := errors.AsType[*jsonschema.ValidationError](inv.cause)
+	return ok
 }
 
 // leafLine is the line of leaf, a leaf of e's failure, as formatLeafMessage
@@ -435,17 +374,23 @@ func projectFailure(inv *inputInvalid) InputValidationFailure {
 // first, within one list's budgets. A violation of the second that the list
 // holds of the first, at the same place with an equal value, numbers equal
 // by value, is listed once; one past the list may count twice in Omitted. A
-// violation refused before the validator ran comes first, and the failure is
-// then Incomplete, as it is when either is a failure no validation answers.
+// violation refused before the validator ran comes first, once when both
+// were refused so, at one place for one reason, and the failure is then
+// Incomplete, as it is when either is a failure no validation answers.
 func projectUnion(inv *inputInvalid) InputValidationFailure {
 	p := &projection{inv: inv}
 	b := newFailureBuilder()
 	listed := 0
+	var refused fixedPart
 	for i, part := range [...]*inputInvalid{inv, inv.also} {
 		if f, sides, ok := preCheckPart(part); ok {
+			b.failure.Incomplete = true
+			if listed > 0 && f.keyword == refused.keyword && f.pointer == refused.pointer && f.message == refused.message {
+				continue
+			}
 			b.add(f, sides)
 			listed++
-			b.failure.Incomplete = true
+			refused = f
 			continue
 		}
 		verr, ok := errors.AsType[*jsonschema.ValidationError](part.cause)

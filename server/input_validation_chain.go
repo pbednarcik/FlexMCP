@@ -32,7 +32,8 @@ import (
 // them too: new RawArguments it hands down, bytes it rewrites in place, in
 // RawArguments' own array, and a request it builds around new bytes alone.
 // When both fail, the input validation handler is asked once, about the
-// violations of both, and the default refusal gives the reasons of both. A
+// violations of both, and the default refusal gives the list it is given,
+// line for line: a violation both give, once, in the list's order. A
 // middleware that clears RawArguments of a call to a tool that reads its
 // arguments on demand has the arguments sent validated, which the getters
 // still read, and what BindArguments binds, none, as an empty object beside
