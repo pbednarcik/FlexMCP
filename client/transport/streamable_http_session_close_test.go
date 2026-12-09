@@ -608,3 +608,78 @@ func TestStreamableHTTP_TheSessionDeleteOutlastsAStalledTokenLookup(t *testing.T
 	assert.Empty(t, h.Get("Authorization"))
 	assert.Less(t, time.Since(start), 4*time.Second, "Close waited past the lookup's bound")
 }
+
+// closingTokenStore calls Close on the transport from its token lookup, as a
+// store that ends the session it serves may.
+type closingTokenStore struct {
+	trans  **StreamableHTTP
+	nested chan<- struct{}
+}
+
+func (s closingTokenStore) GetToken(context.Context) (*Token, error) {
+	_ = (*s.trans).Close()
+	s.nested <- struct{}{}
+	return nil, ErrNoToken
+}
+
+func (closingTokenStore) SaveToken(context.Context, *Token) error { return nil }
+
+// A header func or a token store that calls Close while Close ends the
+// session finds Close done and returns, and the one DELETE still goes out:
+// the DELETE is sent after Close's once, never inside it.
+func TestStreamableHTTP_CloseCalledWhileTheSessionDeleteIsBuilt(t *testing.T) {
+	tests := []struct {
+		name string
+		opts func(trans **StreamableHTTP, nested chan<- struct{}) []StreamableHTTPCOption
+	}{
+		{"from the header func", func(trans **StreamableHTTP, nested chan<- struct{}) []StreamableHTTPCOption {
+			return []StreamableHTTPCOption{WithHTTPHeaderFunc(func(context.Context) map[string]string {
+				_ = (*trans).Close()
+				nested <- struct{}{}
+				return nil
+			})}
+		}},
+		{"from the token lookup", func(trans **StreamableHTTP, nested chan<- struct{}) []StreamableHTTPCOption {
+			return []StreamableHTTPCOption{WithHTTPOAuth(OAuthConfig{TokenStore: closingTokenStore{trans: trans, nested: nested}})}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var deletes []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodDelete {
+					mu.Lock()
+					deletes = append(deletes, r.Header.Get(HeaderKeySessionID))
+					mu.Unlock()
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(server.Close)
+			var trans *StreamableHTTP
+			nested := make(chan struct{}, 1)
+			trans, err := NewStreamableHTTP(server.URL+"/mcp", append([]StreamableHTTPCOption{WithSession("sess-1")}, tt.opts(&trans, nested)...)...)
+			require.NoError(t, err)
+			trans.SetProtocolVersion(mcp.LATEST_LEGACY_PROTOCOL_VERSION)
+
+			closed := make(chan struct{})
+			go func() {
+				_ = trans.Close()
+				close(closed)
+			}()
+			select {
+			case <-closed:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Close did not return: the Close called within it waits on it")
+			}
+			select {
+			case <-nested:
+			default:
+				t.Fatal("the Close called while the DELETE was built did not return")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, []string{"sess-1"}, deletes, "the DELETEs the server received")
+		})
+	}
+}

@@ -364,6 +364,7 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 // before Close's critical section is ended here, and one that arrives after
 // it is ended by its publisher.
 func (c *StreamableHTTP) Close() error {
+	sessionID := ""
 	c.closeOnce.Do(func() {
 		// Cancel all in-flight requests
 		c.closeTransport()
@@ -376,14 +377,15 @@ func (c *StreamableHTTP) Close() error {
 		// The session ID is forgotten whatever the protocol version, which
 		// may have changed since the ID was published.
 		c.sessionMu.Lock()
-		sessionID := c.sessionID.Load().(string)
+		sessionID = c.sessionID.Load().(string)
 		c.sessionID.Store("")
 		c.sessionMu.Unlock()
-		// The DELETE goes out after the lock is released, never under it;
-		// on protocol version 2026-07-28, which removed protocol-level
-		// sessions, none goes out.
-		c.deleteSession(sessionID)
 	})
+	// The DELETE goes out after the lock is released, never under it, and
+	// after the once, so a header func or token store that calls Close
+	// finds it done; on protocol version 2026-07-28, which removed
+	// protocol-level sessions, none goes out.
+	c.deleteSession(sessionID)
 	return nil
 }
 
