@@ -94,9 +94,11 @@ func (s *MCPServer) handleToolCallAsTask(
 	// handler creates no task. A tool registered with SkipInputValidation is
 	// not validated; a task tool's regularTool is the zero tool, so it is.
 	//
-	// Under WithInputValidationInsideMiddleware, with a middleware of the
-	// user's, the task's chain validates the call again behind it (check),
-	// when it changed what the handler binds or reads.
+	// Under WithInputValidationInsideMiddleware the task's chain validates
+	// the call again behind a middleware of the user's (check), when it
+	// changed what the handler binds or reads. The check is kept whatever
+	// the middlewares now, since one may be added before the task's
+	// goroutine builds its chain; that goroutine's count decides the link.
 	var invalid *mcp.CallToolResult
 	var check *taskCheck
 	if s.inputValidator != nil && !regularTool.SkipInputValidation {
@@ -104,7 +106,7 @@ func (s *MCPServer) handleToolCallAsTask(
 		if hasTaskHandler {
 			toolDef = toolToUse.Tool
 		}
-		if s.validateInChain && s.userToolMiddlewares.Load() > 0 {
+		if s.validateInChain {
 			if hasTaskHandler {
 				// A task tool's registration is held by value here: the check
 				// keeps its tool beside it, in one allocation.

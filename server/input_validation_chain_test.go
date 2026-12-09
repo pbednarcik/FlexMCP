@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1291,4 +1292,149 @@ func TestInputValidationInsideMiddlewareJoinedTextIsTheList(t *testing.T) {
 			assert.Equal(t, "input schema validation failed: "+strings.Join(lines, "; "), text)
 		})
 	}
+}
+
+// optionalSchema is hookSchema without wanting n.
+const optionalSchema = `{"type":"object","properties":{"n":{"type":"integer","maximum":10}}}`
+
+// taskChainServer serves the tool "t" under the option, wanting schema, as a
+// regular tool that takes task augmentation or as a task tool, behind hook
+// before the call and a middleware handing next what pass makes of the
+// request; ran counts the handler's runs and asked the input validation
+// handler's asks, which lets every failure through, when answer is set.
+func taskChainServer(schema string, taskTool, answer bool, hook func(*mcp.CallToolRequest), pass func(mcp.CallToolRequest) mcp.CallToolRequest) (srv *MCPServer, ran, asked *atomic.Int32) {
+	ran, asked = &atomic.Int32{}, &atomic.Int32{}
+	opts := []ServerOption{WithToolCapabilities(false), WithTaskCapabilities(true, true, true), WithInputValidationInsideMiddleware()}
+	if hook != nil {
+		hooks := &Hooks{}
+		hooks.AddBeforeCallTool(func(_ context.Context, _ any, r *mcp.CallToolRequest) { hook(r) })
+		opts = append(opts, WithHooks(hooks))
+	}
+	if answer {
+		opts = append(opts, WithInputValidationHandler(func(context.Context, mcp.Tool, CallArguments, InputValidationFailure) (*mcp.CallToolResult, bool) {
+			asked.Add(1)
+			return nil, false
+		}))
+	}
+	tool := mcp.NewToolWithRawSchema("t", "", json.RawMessage(schema))
+	if taskTool {
+		srv = NewMCPServer("test", "1.0.0", opts...)
+		tool.Execution = &mcp.ToolExecution{TaskSupport: mcp.TaskSupportRequired}
+		srv.AddTaskTool(tool, func(context.Context, mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+			ran.Add(1)
+			return &mcp.CreateTaskResult{Content: []mcp.Content{mcp.NewTextContent("ran")}}, nil
+		})
+		srv.UseForTaskTools(func(next TaskToolHandlerFunc) TaskToolHandlerFunc {
+			return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+				return next(ctx, pass(r))
+			}
+		})
+		return srv, ran, asked
+	}
+	srv = NewMCPServer("test", "1.0.0", append(opts, WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+		return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return next(ctx, pass(r))
+		}
+	}))...)
+	tool.Execution = &mcp.ToolExecution{TaskSupport: mcp.TaskSupportOptional}
+	srv.AddTool(tool, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		ran.Add(1)
+		return mcp.NewToolResultText("ran"), nil
+	})
+	return srv, ran, asked
+}
+
+// Under the option a task's chain that hands down a copy of the bytes, in a
+// request built around it or in place of the bytes, has the copy judged,
+// though it holds what was judged before the task: a copy may bind what the
+// call's own bytes did not, the arguments a hook cleared or bytes a hook left
+// that do not decode. Mutant it catches: a task's call told unchanged by its
+// bytes' content.
+func TestInputValidationInsideMiddlewareTaskCopyJudged(t *testing.T) {
+	builtCopy := func(r mcp.CallToolRequest) mcp.CallToolRequest {
+		return mcp.CallToolRequest{Params: mcp.CallToolParams{Name: r.Params.Name, Task: r.Params.Task, RawArguments: bytes.Clone(r.Params.RawArguments)}}
+	}
+	copyAssigned := func(r mcp.CallToolRequest) mcp.CallToolRequest {
+		r.Params.RawArguments = bytes.Clone(r.Params.RawArguments)
+		return r
+	}
+	for _, leg := range []struct {
+		name, sent string
+		hook       func(*mcp.CallToolRequest)
+		pass       func(mcp.CallToolRequest) mcp.CallToolRequest
+	}{
+		{"argumentsClearedBuiltCopy", `{"n":11}`, func(r *mcp.CallToolRequest) { r.Params.Arguments = nil }, builtCopy},
+		{"undecodableCopyAssigned", `{"n":10}`, func(r *mcp.CallToolRequest) { r.Params.RawArguments = json.RawMessage(`{"n":1e999}`) }, copyAssigned},
+		{"undecodableBuiltCopy", `{"n":10}`, func(r *mcp.CallToolRequest) { r.Params.RawArguments = json.RawMessage(`{"n":1e999}`) }, builtCopy},
+	} {
+		for _, taskTool := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/taskTool=%v", leg.name, taskTool), func(t *testing.T) {
+				srv, ran, _ := taskChainServer(optionalSchema, taskTool, false, leg.hook, leg.pass)
+				text, isError := hookAnswer(t, hookCall(t, srv, leg.sent, true))
+				assert.True(t, isError, text)
+				assert.Contains(t, text, "/n: maximum: got ")
+				assert.Zero(t, ran.Load(), "the handler bound a copy never judged")
+			})
+		}
+	}
+}
+
+// Under the option the input validation handler is asked once for a task
+// call its chain hands down unchanged, before the task, and again for one
+// whose chain hands down a copy of its bytes, which is judged in the chain.
+// Mutant it catches: a task's call told unchanged by its bytes' content.
+func TestInputValidationInsideMiddlewareTaskAsks(t *testing.T) {
+	for _, leg := range []struct {
+		name  string
+		pass  func(mcp.CallToolRequest) mcp.CallToolRequest
+		asked int32
+	}{
+		{"unchanged", func(r mcp.CallToolRequest) mcp.CallToolRequest { return r }, 1},
+		{"copy", func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			r.Params.RawArguments = bytes.Clone(r.Params.RawArguments)
+			return r
+		}, 2},
+	} {
+		for _, taskTool := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/taskTool=%v", leg.name, taskTool), func(t *testing.T) {
+				srv, ran, asked := taskChainServer(hookSchema, taskTool, true, nil, leg.pass)
+				text, isError := hookAnswer(t, hookCall(t, srv, `{"n":11}`, true))
+				assert.False(t, isError, text)
+				assert.Equal(t, int32(1), ran.Load())
+				assert.Equal(t, leg.asked, asked.Load())
+			})
+		}
+	}
+}
+
+// Under the option a middleware added after a task call was validated, and
+// before its task's chain is built, is followed by validation in that chain,
+// as one added before the call is. Mutant it catches: no check kept for a
+// task call while no middleware is added.
+func TestInputValidationInsideMiddlewareTaskMiddlewareAddedLate(t *testing.T) {
+	var srv *MCPServer
+	var once sync.Once
+	taskHooks := &TaskHooks{}
+	taskHooks.AddOnTaskCreated(func(context.Context, TaskMetrics) {
+		once.Do(func() {
+			srv.Use(func(next ToolHandlerFunc) ToolHandlerFunc {
+				return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					r.Params.Arguments = map[string]any{"n": 11.0}
+					return next(ctx, r)
+				}
+			})
+		})
+	})
+	srv = NewMCPServer("test", "1.0.0", WithToolCapabilities(false), WithTaskCapabilities(true, true, true), WithInputValidationInsideMiddleware(), WithTaskHooks(taskHooks))
+	var ran atomic.Int32
+	tool := mcp.NewToolWithRawSchema("t", "", json.RawMessage(hookSchema))
+	tool.Execution = &mcp.ToolExecution{TaskSupport: mcp.TaskSupportOptional}
+	srv.AddTool(tool, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		ran.Add(1)
+		return mcp.NewToolResultText("ran"), nil
+	})
+	text, isError := hookAnswer(t, hookCall(t, srv, `{"n":10}`, true))
+	assert.True(t, isError, text)
+	assert.Equal(t, "input schema validation failed: /n: maximum: got 11, want 10", text)
+	assert.Zero(t, ran.Load())
 }

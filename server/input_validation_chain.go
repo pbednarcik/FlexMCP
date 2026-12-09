@@ -50,11 +50,13 @@ import (
 // created, and before the middleware; when a middleware of its chain changed
 // what the handler binds or reads since, the call is validated again as the
 // chain's innermost link, as a call that is not a task is, and a refusal
-// there is the task's result. A call no middleware changed is not; one a
-// middleware changed is validated in two passes, before its task is created
-// and in its chain, and the input validation handler is asked once a pass,
-// so twice for such a call that fails both. Its order among the options
-// doesn't matter.
+// there is the task's result. A call no middleware changed is not, its own
+// bytes and map handed down, the same array and the same map: a copy, a
+// request built anew or one a middleware decoded itself is a change, though
+// it holds the same. One a middleware changed is validated in two passes,
+// before its task is created and in its chain, and the input validation
+// handler is asked once a pass, so twice for such a call that fails both.
+// Its order among the options doesn't matter.
 func WithInputValidationInsideMiddleware() ServerOption {
 	return func(s *MCPServer) {
 		s.validateInChain = true
@@ -108,10 +110,8 @@ func (s *MCPServer) validatingHandler(registered *ServerTool, schema *cachedTool
 // it, or the input validation handler's fault. With since, the snapshot of
 // a call validated before the chain, a call the chain did not change since
 // is not validated again, so that the input validation handler is asked
-// once for it: a call it held (bindsSent) is told as validatingHandler tells
-// one, and is the same only while it binds bytes equal to the ones sent; any
-// other against the snapshot alone, since the bytes sent may bind again
-// where the map validation read was a hook's.
+// once for it (taskCheck.unchanged); a copy, a rebuild or a middleware's own
+// decode is.
 //
 // When both the bytes it binds and the map the getters read fail, the input
 // validation handler is asked once, about the violations of both.
@@ -126,11 +126,7 @@ func (s *MCPServer) judgeInChain(ctx context.Context, tool *mcp.Tool, schema *ca
 		sent.RawArguments = sentRaw
 		roundTrip = !bindsSent(sent)
 	}
-	if since != nil && (since.held && !roundTrip && bytes.Equal(request.Params.RawArguments, since.sentRaw) || since.unchanged(*request)) {
-		// A held call still binds the bytes sent, beside a map that holds
-		// them: what the request binds and reads was judged. A request
-		// a middleware decoded itself from other bytes binds what its own
-		// decode holds, never judged.
+	if since != nil && since.unchanged(*request, roundTrip) {
 		return nil, nil
 	}
 	var ranBytes bool
@@ -169,14 +165,17 @@ type taskCheck struct {
 	tool           *mcp.Tool
 	schema         *cachedToolSchema
 	kept, onDemand bool
-	sentRaw        json.RawMessage
-	sentArguments  any
+	// sentRaw and sentArguments are the call's own bytes and map, which a
+	// call the chain did not change still holds, the same array and the
+	// same map (unchanged).
+	sentRaw       json.RawMessage
+	sentArguments any
 	// held says the bytes BindArguments bound were the ones sent, which
 	// the map validation read held (bindsSent), so that the chain tells a
-	// change as it tells one of a call that is not a task. Otherwise, a
-	// hook's map or none sent, raw is a copy of RawArguments and read the
-	// encoding of the map the getters read, readOK whether there was one,
-	// to tell a change by: a middleware that puts the sent values back in a
+	// change in place as it tells one of a call that is not a task.
+	// Otherwise, a hook's map or none sent, raw is a copy of RawArguments
+	// and read the encoding of the map the getters read, readOK whether
+	// there was one, to tell a change by: a middleware that puts the sent values back in a
 	// map a hook changed has the bytes sent bind again, never judged. Such a
 	// call pays a copy of its bytes and an encoding of its map when its task
 	// starts, and another encoding when its chain reaches the link.
@@ -201,11 +200,20 @@ func (c *taskCheck) take(request mcp.CallToolRequest) {
 }
 
 // unchanged reports whether request, the call a task's chain hands its
-// innermost link, binds and reads what it did when take recorded it, for a
-// call that was not held: the same bytes and a map that encodes the same.
-// A held call answers false, its change told by the caller.
-func (c *taskCheck) unchanged(request mcp.CallToolRequest) bool {
-	if c.held || !c.readOK || !bytes.Equal(request.Params.RawArguments, c.raw) {
+// innermost link, is the call take recorded, unchanged since: its own
+// bytes, the same array, and its own map, the same one, never a copy, a
+// rebuild or a middleware's own decode, which hold the same and may bind
+// otherwise. A held call must still bind those bytes beside a map that
+// holds them (roundTrip false, bindsSent); any other, its bytes and its map
+// must still encode as take recorded them.
+func (c *taskCheck) unchanged(request mcp.CallToolRequest, roundTrip bool) bool {
+	if !sameBytes(request.Params.RawArguments, c.sentRaw) || !sameArguments(request.Params.Arguments, c.sentArguments) {
+		return false
+	}
+	if c.held {
+		return !roundTrip
+	}
+	if !c.readOK || !bytes.Equal(request.Params.RawArguments, c.raw) {
 		return false
 	}
 	read, ok := encodedRead(request)

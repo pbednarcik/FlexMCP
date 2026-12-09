@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,17 +18,21 @@ import (
 	"github.com/pbednarcik/flexmcp/mcp"
 )
 
-// The matrix of input validation inside the middleware chain: tool mode x
-// call kind x the client's arguments x a hook before the call x a middleware
-// x an input validation handler. Each cell is one call; what its handler
+// The matrix of input validation inside the middleware chain: schema x tool
+// mode x call kind x the client's arguments x a hook before the call x a
+// middleware x an input validation handler. Each cell is one call; what its handler
 // bound and its getters read on each run, the answer and the handler's asks
 // are held against four rules (TestInputValidationInsideMiddlewareMatrix).
 
 // vmSchema wants n, an integer at most 10, o.k one too, and big an integer
-// at most 2^53.
-const vmSchema = `{"type":"object","properties":{"n":{"type":"integer","maximum":10},` +
-	`"o":{"type":"object","properties":{"k":{"type":"integer","maximum":10}}},` +
-	`"big":{"type":"integer","maximum":9007199254740992}},"required":["n"]}`
+// at most 2^53; vmOptionalSchema is vmSchema without wanting n.
+const (
+	vmProperties = `"properties":{"n":{"type":"integer","maximum":10},` +
+		`"o":{"type":"object","properties":{"k":{"type":"integer","maximum":10}}},` +
+		`"big":{"type":"integer","maximum":9007199254740992}}`
+	vmSchema         = `{"type":"object",` + vmProperties + `,"required":["n"]}`
+	vmOptionalSchema = `{"type":"object",` + vmProperties + `}`
+)
 
 var vmArgs = []struct{ name, text string }{
 	{"omitted", ""},
@@ -64,6 +69,7 @@ var vmHooks = []vmHook{
 		r.Params.RawArguments = json.RawMessage(`{"n":4}`)
 	}},
 	{"undecodable", func(r *mcp.CallToolRequest) { r.Params.RawArguments = json.RawMessage(`{"n":1e999}`) }},
+	{"argsNil", func(r *mcp.CallToolRequest) { r.Params.Arguments = nil }},
 }
 
 // vmMiddleware is a middleware's body: it hands next the requests it
@@ -149,10 +155,17 @@ var vmMiddlewares = []vmMiddleware{
 		again.Params.Arguments = map[string]any{"n": 4.0}
 		next(again)
 	}},
-	// A request the middleware decoded itself, from other bytes, and from
-	// the params as it was handed them with its bytes then rewritten in
-	// place.
+	// A request the middleware decoded itself, whole or its params, from
+	// other bytes, and from the params as it was handed them with its bytes
+	// then rewritten in place.
 	{"ownDecode", 1, true, func(r mcp.CallToolRequest, next func(mcp.CallToolRequest)) {
+		var own mcp.CallToolRequest
+		if json.Unmarshal([]byte(`{"method":"tools/call","params":{"name":"t","arguments":{"n":11}}}`), &own) == nil {
+			own.Params.Task = r.Params.Task
+			next(own)
+		}
+	}},
+	{"ownDecodeParams", 1, true, func(r mcp.CallToolRequest, next func(mcp.CallToolRequest)) {
 		var own mcp.CallToolRequest
 		own.Request = r.Request
 		if json.Unmarshal([]byte(`{"name":"t","arguments":{"n":11}}`), &own.Params) == nil {
@@ -172,6 +185,15 @@ var vmMiddlewares = []vmMiddleware{
 		}
 		next(own)
 	}},
+	// A request built around a copy of the bytes, and the bytes replaced
+	// by their copy.
+	{"builtRawCopy", 1, true, func(r mcp.CallToolRequest, next func(mcp.CallToolRequest)) {
+		next(mcp.CallToolRequest{Params: mcp.CallToolParams{Name: r.Params.Name, Task: r.Params.Task, RawArguments: bytes.Clone(r.Params.RawArguments)}})
+	}},
+	{"rawCopyAssigned", 1, true, func(r mcp.CallToolRequest, next func(mcp.CallToolRequest)) {
+		r.Params.RawArguments = bytes.Clone(r.Params.RawArguments)
+		next(r)
+	}},
 }
 
 // vmHandlers are the input validation handlers: none, one that lets every
@@ -184,6 +206,7 @@ var vmKinds = []string{"sync", "task", "taskTool", "modern"}
 
 // vmCell is one cell of the matrix.
 type vmCell struct {
+	optional   bool
 	onDemand   bool
 	kind       string
 	args       int
@@ -193,7 +216,7 @@ type vmCell struct {
 }
 
 func (c vmCell) String() string {
-	return fmt.Sprintf("onDemand=%v/%s/%s/hook=%s/mw=%s/vh=%s", c.onDemand, c.kind, vmArgs[c.args].name,
+	return fmt.Sprintf("optional=%v/onDemand=%v/%s/%s/hook=%s/mw=%s/vh=%s", c.optional, c.onDemand, c.kind, vmArgs[c.args].name,
 		vmHooks[c.hook].name, vmMiddlewares[c.middleware].name, vmHandlers[c.handler])
 }
 
@@ -266,7 +289,11 @@ func vmServer(c vmCell, rec *vmRecord) *MCPServer {
 		}))
 	}
 	srv := NewMCPServer("test", "1.0.0", opts...)
-	tool := mcp.NewToolWithRawSchema("t", "", json.RawMessage(vmSchema))
+	schema := vmSchema
+	if c.optional {
+		schema = vmOptionalSchema
+	}
+	tool := mcp.NewToolWithRawSchema("t", "", json.RawMessage(schema))
 	if c.kind == "taskTool" {
 		tool.Execution = &mcp.ToolExecution{TaskSupport: mcp.TaskSupportRequired}
 		srv.AddTaskTool(tool, func(_ context.Context, r mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
@@ -377,8 +404,9 @@ func vmRunCell(t *testing.T, c vmCell) vmOutcome {
 }
 
 // vmViolations are the keywords text, arguments as bound or read, fails
-// under vmSchema: none or null as an empty object.
-func vmViolations(text string) []string {
+// under vmSchema, or vmOptionalSchema when optional: none or null as an
+// empty object.
+func vmViolations(text string, optional bool) []string {
 	if text == "" || text == "null" {
 		text = "{}"
 	}
@@ -410,7 +438,7 @@ func vmViolations(text string) []string {
 	ten := big.NewRat(10, 1)
 	if n, ok := m["n"]; ok {
 		bounded(n, ten)
-	} else {
+	} else if !optional {
 		kws = append(kws, "required")
 	}
 	if o, ok := m["o"]; ok {
@@ -504,16 +532,18 @@ func vmBound(o vmOutcome) []string {
 // cells each is held against.
 func TestInputValidationInsideMiddlewareMatrix(t *testing.T) {
 	var all []vmCell
-	for _, onDemand := range []bool{false, true} {
-		for _, kind := range vmKinds {
-			if kind == "taskTool" && onDemand {
-				continue // a task tool cannot read its arguments on demand
-			}
-			for a := range vmArgs {
-				for h := range vmHooks {
-					for m := range vmMiddlewares {
-						for v := range vmHandlers {
-							all = append(all, vmCell{onDemand, kind, a, h, m, v})
+	for _, optional := range []bool{false, true} {
+		for _, onDemand := range []bool{false, true} {
+			for _, kind := range vmKinds {
+				if kind == "taskTool" && onDemand {
+					continue // a task tool cannot read its arguments on demand
+				}
+				for a := range vmArgs {
+					for h := range vmHooks {
+						for m := range vmMiddlewares {
+							for v := range vmHandlers {
+								all = append(all, vmCell{optional, onDemand, kind, a, h, m, v})
+							}
 						}
 					}
 				}
@@ -580,7 +610,7 @@ func TestInputValidationInsideMiddlewareMatrix(t *testing.T) {
 	for _, c := range targets {
 		o := outcomes[c]
 		for i, run := range o.runs {
-			bad := append(vmViolations(run.bound), vmViolations(run.getters)...)
+			bad := append(vmViolations(run.bound, c.optional), vmViolations(run.getters, c.optional)...)
 			if len(bad) == 0 {
 				continue
 			}
