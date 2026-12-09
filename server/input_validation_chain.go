@@ -117,6 +117,13 @@ func (s *MCPServer) judgeInChain(ctx context.Context, tool *mcp.Tool, schema *ca
 	roundTrip := (!sameBytes(request.Params.RawArguments, sentRaw) ||
 		!sameArguments(request.Params.Arguments, sentArguments) ||
 		hooksSeeCallArguments(s.hooks) || callOf(request.Params).Exposed) && !bindsSent(request.Params)
+	if roundTrip && len(sentRaw) > 0 && !sameBytes(request.Params.RawArguments, sentRaw) && bytes.Equal(request.Params.RawArguments, sentRaw) {
+		// A copy of the bytes sent, beside a map that holds their decode,
+		// binds and reads what the call sent: it is judged as those bytes.
+		sent := request.Params
+		sent.RawArguments = sentRaw
+		roundTrip = !bindsSent(sent)
+	}
 	if since != nil && (since.held && !roundTrip || since.unchanged(*request)) {
 		return nil, nil
 	}
