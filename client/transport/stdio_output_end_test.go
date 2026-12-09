@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/pbednarcik/flexmcp/mcp"
 )
 
 // When the server's output ends, done is closed before the handlers of its
@@ -26,8 +28,11 @@ func TestStdio_NothingIsWrittenAfterTheServersOutputEnds(t *testing.T) {
 				t.Cleanup(func() { _ = client.Close() })
 				ended := make(chan struct{})
 				var started, running sync.WaitGroup
+				// The request on the tail's line is served too; its handler
+				// waits for the end like the others but is not counted.
+				tailID := mcp.NewRequestId(int64(99)).String()
 				client.SetRequestHandler(func(ctx context.Context, request JSONRPCRequest) (*JSONRPCResponse, error) {
-					if request.ID.String() != "99" {
+					if request.ID.String() != tailID {
 						started.Done()
 						defer running.Done()
 					}
