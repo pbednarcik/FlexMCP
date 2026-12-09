@@ -359,6 +359,11 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 
 // Close closes the all the HTTP connections to the server.
 //
+// Only the first call sends the session DELETE and waits for it. A call at
+// the same time, or one made from inside the first (a header func or token
+// store that calls Close), returns once the first has taken the session,
+// without waiting for the DELETE.
+//
 // Close and publishSessionID decide under sessionMu which of them ends a
 // session. closed is set before Close takes the lock, so a session published
 // before Close's critical section is ended here, and one that arrives after

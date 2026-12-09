@@ -357,7 +357,11 @@ need code are marked **(code)**.
   `GetClientCapabilities` still returns it as configured.
 - A tool call refused for a stale `Mcp-Param-*` header lists the tools again
   and retries once. A complete `IterTools` walk replaces the tool cache, as
-  `ListTools` does; one stopped early merges what it read.
+  `ListTools` does; one stopped early merges what it read. The cache keeps at
+  most 4,096 tools with header bindings and 8 MiB of their names and bindings;
+  a tool listed past that is called without its `Mcp-Param-*` headers, so a
+  server that checks them refuses the call with `-32020` after the one
+  re-list and retry.
   `WithInvalidToolHandler` is told of each tool excluded for invalid
   `x-mcp-header` annotations.
 - `WaitForTask` also returns a task in `input_required`, which only the

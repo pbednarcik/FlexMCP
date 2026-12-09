@@ -279,7 +279,10 @@ func WithRecovery() ServerOption {
 // array can pass, leaving out at a member a branch whose type excludes object
 // and at an item one whose type excludes array, so an integer member stays
 // exact below Pydantic's Optional[Model] (an anyOf of the model and null),
-// Union[str, Model] or a nullable object. A member that not every object
+// Union[str, Model] or a nullable object. A branch with no type, such as
+// {"const": null}, an enum of scalars or a not, still counts, so an integer
+// member below an anyOf of the model and {"const": null} is judged both
+// ways: type the branch, {"type": "null"}, to keep it exact. A member that not every object
 // branch types integer, as a field one variant of a discriminated union
 // names, is judged both ways, so an integer past 2^53 there must meet the
 // schema as its float64 too.
