@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"slices"
@@ -351,6 +352,76 @@ func writeQuoted(w *cappedWriter, s string) bool {
 		i += size
 	}
 	return w.WriteString("'")
+}
+
+// writeFloated writes, after the reason of a failure of the second pass at at,
+// the number as sent at at, or the first below it in pointer order, whose
+// float64 is another value (numberAsFloat), and that float64, as
+// " (sent 0.99999999999999999999, judged as the float64 1)", with the
+// number's pointer when it is below at. It writes nothing when at holds no
+// such number.
+func writeFloated(w *cappedWriter, sent, floats any, at []string) {
+	var below []string
+	literal, f, ok := firstFloated(valueAt(sent, at), valueAt(floats, at), &below)
+	if !ok || pastLine(w) {
+		return
+	}
+	w.WriteString(" (")
+	if len(below) > 0 {
+		writePointer(w, append(slices.Clip(at), below...))
+		w.WriteString(" ")
+	}
+	w.WriteString("sent ")
+	if len(literal) > maxShownNumber {
+		w.WriteString(literal[:maxShownNumber])
+		w.WriteString("...")
+	} else {
+		w.WriteString(literal)
+	}
+	w.WriteString(", judged as the float64 ")
+	var buf [32]byte
+	w.WriteString(string(appendJSONFloat(buf[:0], f)))
+	w.WriteString(")")
+}
+
+// firstFloated finds in sent, a validator tree, the first number, members in
+// byte order and items in order, that floats, the tree the second pass read,
+// holds as a float64 of another value, and appends its place below sent to
+// below.
+func firstFloated(sent, floats any, below *[]string) (literal string, f float64, ok bool) {
+	try := func(segment string, sent, floats any) bool {
+		*below = append(*below, segment)
+		if literal, f, ok = firstFloated(sent, floats, below); ok {
+			return true
+		}
+		*below = (*below)[:len(*below)-1]
+		return false
+	}
+	switch s := sent.(type) {
+	case json.Number:
+		f, ok = floats.(float64)
+		if _, exact := numberAsFloat(string(s)); !ok || exact {
+			return "", 0, false
+		}
+		return string(s), f, true
+	case []any:
+		if items, isArray := floats.([]any); isArray && len(items) == len(s) {
+			for i := range s {
+				if try(strconv.Itoa(i), s[i], items[i]) {
+					return literal, f, true
+				}
+			}
+		}
+	case map[string]any:
+		if members, isObject := floats.(map[string]any); isObject {
+			for _, name := range slices.Sorted(maps.Keys(s)) {
+				if try(name, s[name], members[name]) {
+					return literal, f, true
+				}
+			}
+		}
+	}
+	return "", 0, false
 }
 
 // writeDisplay writes v as kind.go's display does: a string quoted, a

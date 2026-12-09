@@ -166,6 +166,11 @@ type inputInvalid struct {
 	also        *inputInvalid
 	// joined says text holds also's reasons too.
 	joined bool
+	// sent, set on a failure of the second pass, is the arguments as sent,
+	// instance holding the float64 each number is judged as there
+	// (floatArguments): a line names the number and its float64
+	// (writeFloated).
+	sent any
 }
 
 // Error returns the text of the default refusal, built on its first read: a
@@ -173,6 +178,9 @@ type inputInvalid struct {
 // empty, and e stays with the goroutine that handles the call, since a handler
 // is given what projectFailure makes of e, never e.
 func (e *inputInvalid) Error() string {
+	if e.text == "" && e.sent != nil {
+		e.text = reasonsText(e.reasons())
+	}
 	if e.text == "" {
 		e.text = validationText(e.cause)
 	}
@@ -209,8 +217,28 @@ func (e *inputInvalid) reasons() ([]string, int) {
 	if e.unencodable {
 		return []string{e.text}, 0
 	}
+	if verr, ok := errors.AsType[*jsonschema.ValidationError](e.cause); ok && e.sent != nil {
+		var reasons []string
+		rest := collectValidationLines(verr, &reasons, func(leaf *jsonschema.ValidationError) string {
+			return cappedValidationLine(leaf.InstanceLocation, func(w *cappedWriter) { e.leafText(leaf, w) })
+		})
+		if len(reasons) > 0 {
+			return reasons, rest
+		}
+	}
 	reasons, rest, _ := validationReasons(e.cause)
 	return reasons, rest
+}
+
+// leafText writes the reason of leaf, a node of e's failure, as kindText
+// does, and on a failure of the second pass the number as sent at leaf's
+// place, or the first below it, that is judged as another float64, and that
+// float64.
+func (e *inputInvalid) leafText(leaf *jsonschema.ValidationError, w *cappedWriter) {
+	kindText(leaf.ErrorKind, w)
+	if e.sent != nil {
+		writeFloated(w, e.sent, e.instance, leaf.InstanceLocation)
+	}
 }
 
 // Unwrap returns the failure validation returned.
@@ -1069,7 +1097,7 @@ func (p *projection) fixed(s *violationSite) fixedPart {
 	}
 	f.property, cut = cappedText(s.property)
 	f.cut = f.cut || cut
-	f.message, cut = violationMessage(s.node.InstanceLocation, func(w *cappedWriter) { kindText(s.node.ErrorKind, w) })
+	f.message, cut = violationMessage(s.node.InstanceLocation, func(w *cappedWriter) { s.inv.leafText(s.node, w) })
 	f.cut = f.cut || cut
 	return f
 }

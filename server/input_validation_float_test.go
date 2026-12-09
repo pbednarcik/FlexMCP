@@ -2596,3 +2596,51 @@ func TestRestrictionStepSetIsExact(t *testing.T) {
 		}
 	}
 }
+
+// A failure of the second pass, the number judged as the float64 nearest it,
+// names the number as sent and that float64, in the default refusal and in
+// the Message a handler reads: the reason alone can read as got equal to
+// want. A number under the failing value is named with its pointer. The
+// refusal is the same result otherwise, and a failure of the number as
+// written reads as before. Mutant it catches: the second pass's failure
+// written as the first's.
+func TestInputValidationFloatPassNamesTheNumber(t *testing.T) {
+	const failed = "input schema validation failed: "
+	legs := []struct {
+		name, schema, arguments, line string
+	}{
+		{"maximum", `{"type":"object","properties":{"id":{"maximum":9223372036854775807}}}`, `{"id":9223372036854775807}`,
+			"/id: maximum: got 9.223372036854776×10¹⁸, want 9.223372036854776×10¹⁸ (sent 9223372036854775807, judged as the float64 9223372036854776000)"},
+		{"exclusiveMaximum", `{"type":"object","properties":{"x":{"type":"number","exclusiveMaximum":1}}}`, `{"x":0.99999999999999999999}`,
+			"/x: exclusiveMaximum: got 1, want 1 (sent 0.99999999999999999999, judged as the float64 1)"},
+		{"uniqueItems", `{"type":"object","properties":{"ids":{"uniqueItems":true}}}`, `{"ids":[9007199254740993,9007199254740992]}`,
+			"/ids: items at 0 and 1 are equal (/ids/0 sent 9007199254740993, judged as the float64 9007199254740992)"},
+		// Refused as written: the text is the first pass's.
+		{"asWritten", `{"type":"object","properties":{"id":{"maximum":9223372036854775807}}}`, `{"id":9223372036854775808}`,
+			"/id: maximum: got 9.223372036854776×10¹⁸, want 9.223372036854776×10¹⁸"},
+	}
+	for _, leg := range legs {
+		t.Run(leg.name, func(t *testing.T) {
+			tool := ServerTool{Tool: mcp.NewToolWithRawSchema("t", "", json.RawMessage(leg.schema)), Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("ran"), nil
+			}}
+			srv := NewMCPServer("test", "1.0.0", WithToolCapabilities(false), WithInputSchemaValidation())
+			srv.AddTools(tool)
+			want, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{
+				"content": []any{map[string]any{"type": "text", "text": failed + leg.line}}, "isError": true,
+			}})
+			require.NoError(t, err)
+			assert.JSONEq(t, string(want), hookCall(t, srv, leg.arguments, false))
+
+			var seen []InputViolation
+			srv = NewMCPServer("test", "1.0.0", WithToolCapabilities(false), WithInputValidationHandler(func(_ context.Context, _ mcp.Tool, _ CallArguments, f InputValidationFailure) (*mcp.CallToolResult, bool) {
+				seen = f.Violations
+				return nil, false
+			}))
+			srv.AddTools(tool)
+			hookCall(t, srv, leg.arguments, false)
+			require.Len(t, seen, 1)
+			assert.Equal(t, leg.line, seen[0].Message)
+		})
+	}
+}

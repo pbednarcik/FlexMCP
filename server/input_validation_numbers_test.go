@@ -156,7 +156,8 @@ type numbersTally struct {
 // read before it read either the decoded Arguments or raw in one pass:
 // jsonschema.UnmarshalJSON's, and, once that passes, a number the schema
 // does not restrict to integer, the items numbersSchema leaves untyped among
-// them, as the float64 it binds (floatArguments).
+// them, as the float64 it binds (floatArguments), the refusal then naming the
+// number as sent and its float64.
 func validatedAsBefore(t testing.TB, compiled *jsonschema.Schema, raw []byte) string {
 	t.Helper()
 	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
@@ -171,7 +172,9 @@ func validatedAsBefore(t testing.TB, compiled *jsonschema.Schema, raw []byte) st
 	}
 	if floats, inexact := floatArguments(&cachedToolSchema{compiled: compiled}, value); inexact {
 		if err := validateRead(compiled, floats); err != nil {
-			return validationOutcome(true, formatValidationError(err))
+			inv := invalidInput(&cachedToolSchema{compiled: compiled}, floats, err)
+			inv.sent = value
+			return validationOutcome(true, inv)
 		}
 	}
 	return validationOutcome(true, nil)
