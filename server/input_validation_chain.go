@@ -153,7 +153,7 @@ func (s *MCPServer) judgeInChain(ctx context.Context, tool *mcp.Tool, schema *ca
 // registration kept it, whether it reads its arguments on demand, and the
 // call as validation before the task left it (take).
 type taskCheck struct {
-	tool           mcp.Tool
+	tool           *mcp.Tool
 	schema         *cachedToolSchema
 	kept, onDemand bool
 	sentRaw        json.RawMessage
@@ -169,6 +169,12 @@ type taskCheck struct {
 	// starts, and another encoding when its chain reaches the link.
 	held, readOK bool
 	raw, read    []byte
+}
+
+// taskToolCheck is a task tool's taskCheck with the tool it points at.
+type taskToolCheck struct {
+	taskCheck
+	def mcp.Tool
 }
 
 // take records request, the call as validation before its task left it.
@@ -211,7 +217,7 @@ func encodedRead(request mcp.CallToolRequest) ([]byte, bool) {
 // changed (judgeInChain): a refusal is the task's result.
 func (s *MCPServer) validatingTaskHandler(check *taskCheck, next ToolHandlerFunc) ToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		refusal, fault := s.judgeInChain(ctx, &check.tool, check.schema, check.kept, check.onDemand, check.sentRaw, check.sentArguments, &request, check)
+		refusal, fault := s.judgeInChain(ctx, check.tool, check.schema, check.kept, check.onDemand, check.sentRaw, check.sentArguments, &request, check)
 		if fault != nil {
 			return nil, fault
 		}
@@ -228,7 +234,7 @@ func (s *MCPServer) validatingTaskHandler(check *taskCheck, next ToolHandlerFunc
 // as bytes alone is carried as those bytes.
 func (s *MCPServer) validatingTaskToolHandler(check *taskCheck, next TaskToolHandlerFunc) TaskToolHandlerFunc {
 	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
-		refusal, fault := s.judgeInChain(ctx, &check.tool, check.schema, check.kept, check.onDemand, check.sentRaw, check.sentArguments, &request, check)
+		refusal, fault := s.judgeInChain(ctx, check.tool, check.schema, check.kept, check.onDemand, check.sentRaw, check.sentArguments, &request, check)
 		if fault != nil {
 			return nil, fault
 		}

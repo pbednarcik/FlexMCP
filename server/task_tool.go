@@ -105,7 +105,19 @@ func (s *MCPServer) handleToolCallAsTask(
 			toolDef = toolToUse.Tool
 		}
 		if s.validateInChain && s.userToolMiddlewares.Load() > 0 {
-			check = &taskCheck{tool: toolDef, schema: called.inputSchema, kept: called.inputSchemaKept, onDemand: onDemand}
+			if hasTaskHandler {
+				// A task tool's registration is held by value here: the check
+				// keeps its tool beside it, in one allocation.
+				owned := &taskToolCheck{def: toolToUse.Tool}
+				owned.tool = &owned.def
+				check = &owned.taskCheck
+			} else {
+				// A registration is never changed once added; one added again
+				// under the name replaces it, so the task keeps the tool it
+				// was called for.
+				check = &taskCheck{tool: &called.registered.Tool}
+			}
+			check.schema, check.kept, check.onDemand = called.inputSchema, called.inputSchemaKept, onDemand
 		}
 		args, roundTrip := s.argumentsToValidate(request, onDemand)
 		ran, err := s.inputValidator.validateRegistered(toolDef, called.inputSchema, called.inputSchemaKept, args)
