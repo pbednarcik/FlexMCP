@@ -47,7 +47,12 @@ func (r CallToolRequest) GetRawArguments() any {
 // exact. A typed handler binds the arguments a before-hook or middleware
 // left, new map or changed in place, in the request a middleware was handed
 // or in one it built; a replacement of RawArguments alone is read as the new
-// bytes, and when both changed, the map is bound. Bytes rewritten where they
+// bytes, and when both changed, the map is bound. Where the client sent no
+// arguments and a before-call or before-any hook set both, the map is told
+// against the hook's bytes instead: one that holds what they decode to, each
+// number as the float64 nearest it, leaves the bytes bound as written, and
+// only a map that differs from them is bound; where a middleware set both
+// there, its bytes are bound and the map is not. Bytes rewritten where they
 // lie, in RawArguments' own array, are bound as they stand, even when the
 // map changed too; in a request a middleware decoded itself they go
 // unnoticed and the map it decoded is bound, so replace RawArguments rather
@@ -61,8 +66,9 @@ func (r CallToolRequest) GetRawArguments() any {
 // those bytes reach the bind as the hook left them it fails even where they
 // would bind, with the error of binding them or else of decoding them, its
 // target left as it was. Bytes a middleware leaves, new, copied or rewritten
-// in place, those included, are bound as they stand but read by neither
-// (see server.WithInputValidationInsideMiddleware).
+// in place, those included, are bound as they stand; the getters do not read
+// them, and input validation judges them, as written, only where it runs
+// inside the middleware chain (see server.WithInputValidationInsideMiddleware).
 // Arguments that name a member twice are bound from their decode, which
 // keeps the last of each whole and every number as written, as validation
 // and the getters read them. Only the server's hooks, middlewares and input
@@ -114,7 +120,7 @@ func bindJSONNoted(data []byte, target any, repeat repeatState) error {
 		if err != nil {
 			return err
 		}
-		return bindValue(decoded, target)
+		return bindDecoded(decoded, target)
 	}
 	return unmarshalArguments(data, target)
 }
@@ -167,9 +173,21 @@ func bindUndecodable(raw []byte, target any) error {
 	return errors.New("arguments do not decode")
 }
 
-// bindValue binds v, arguments as the getters read them, into target.
+// bindValue binds v, arguments as the getters read them, into target. JSON
+// text v holds, a json.RawMessage a hook or middleware put in a map, may name
+// a member twice: v's encoding is bound as bindJSON binds it.
 func bindValue(v, target any) error {
 	data, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("failed to marshal arguments: %w", err)
+	}
+	return bindJSON(data, target)
+}
+
+// bindDecoded binds decoded, decodeLast's value, which names no member twice,
+// into target.
+func bindDecoded(decoded, target any) error {
+	data, err := json.Marshal(decoded)
 	if err != nil {
 		return fmt.Errorf("failed to marshal arguments: %w", err)
 	}

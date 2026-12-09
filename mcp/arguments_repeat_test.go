@@ -186,3 +186,30 @@ func TestBindArgumentsRepeatedNameKeepsNumbersExact(t *testing.T) {
 		assert.Error(t, bind(arguments), arguments)
 	}
 }
+
+// A map, as a hook or middleware sets it, that holds JSON text naming a
+// member twice binds that member's last value whole, as validation and the
+// getters read it, not merged from both. Mutant it catches: bindValue
+// without bindJSON's repeat handling.
+func TestBindArgumentsMapHoldingRepeatedRawBindsTheLast(t *testing.T) {
+	for _, path := range []string{"map", "changed-map"} {
+		var r CallToolRequest
+		arguments := map[string]any{"o": json.RawMessage(`{"x":{"a":1},"x":{"b":2}}`)}
+		switch path {
+		case "map":
+			r.Params.Arguments = arguments
+		case "changed-map":
+			r.Params.RawArguments = json.RawMessage(`{"sent":0}`)
+			r.Params.sent = r.Params.RawArguments
+			argsdecode.MarkExposed(&r.Params)
+			r.Params.Arguments = arguments
+		}
+		var got struct {
+			O struct {
+				X map[string]any `json:"x"`
+			} `json:"o"`
+		}
+		require.NoError(t, r.BindArguments(&got), path)
+		assert.Equal(t, map[string]any{"b": float64(2)}, got.O.X, path)
+	}
+}
