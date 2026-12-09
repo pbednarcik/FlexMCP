@@ -1438,3 +1438,18 @@ func TestInputValidationInsideMiddlewareTaskMiddlewareAddedLate(t *testing.T) {
 	assert.Equal(t, "input schema validation failed: /n: maximum: got 11, want 10", text)
 	assert.Zero(t, ran.Load())
 }
+
+// Under the option a request a middleware builds around bytes alone, valid
+// ones, reads no map: the getters read none, judged as an empty object, so a
+// member the schema requires is refused though the bytes hold it, as before
+// the option judged such a request. Mutant it catches: the map beside bytes
+// left unjudged when the request holds none.
+func TestInputValidationInsideMiddlewareBuiltAroundBytesAlone(t *testing.T) {
+	srv, ran, _ := taskChainServer(hookSchema, false, false, nil, func(r mcp.CallToolRequest) mcp.CallToolRequest {
+		return mcp.CallToolRequest{Params: mcp.CallToolParams{Name: r.Params.Name, RawArguments: json.RawMessage(`{"n":9}`)}}
+	})
+	text, isError := hookAnswer(t, hookCall(t, srv, `{"n":10}`, false))
+	assert.True(t, isError, text)
+	assert.Equal(t, "input schema validation failed: <root>: missing property 'n'", text)
+	assert.Zero(t, ran.Load())
+}
