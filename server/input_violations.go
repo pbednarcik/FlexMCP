@@ -20,7 +20,10 @@ import (
 // whatever the request and the schema hold: at most 10 violations, 16 KiB and
 // 512 values written in previews. The budgets count the bytes of the field
 // values, each string's bytes and each number's decimal digits; their JSON
-// encoding may take more where characters are escaped.
+// encoding may take more where characters are escaped. The note a Message of
+// a number judged as its float64 ends with counts against none, so that it
+// never leaves a violation or an entry out: with notes the field values take
+// at most 21 KiB.
 type InputValidationFailure struct {
 	// Violations holds at most 10 violations, the least first: by their
 	// pointer's segments in byte order, then their schema location, then
@@ -42,7 +45,8 @@ type InputValidationFailure struct {
 // InputViolation is one way a call's arguments fail the tool's input schema.
 // Each string is at most 256 bytes, cut on a UTF-8 boundary, but Message;
 // each list holds at most 20 entries, and the field values take at most 2 KiB,
-// though their JSON encoding may take more where characters are escaped. A
+// and Message's float note under 512 bytes more, though their JSON encoding
+// may take more where characters are escaped. A
 // preview is JSON text; a cut preview is a prefix of it, not JSON.
 type InputViolation struct {
 	// Pointer is an RFC 6901 JSON Pointer into the arguments validation
@@ -171,15 +175,19 @@ type inputInvalid struct {
 	// (floatArguments): a line names the number and its float64
 	// (floatNote).
 	sent any
-	// notes holds the note of each leaf of the failure once worked out, for
-	// the text and the handler's view alike.
-	notes []leafNote
+	// notes holds the note of each place of the failure once worked out,
+	// for the text and the handler's view alike.
+	notes []placeNote
 }
 
-// leafNote is the note of a leaf of a failure of the second pass.
-type leafNote struct {
-	leaf *jsonschema.ValidationError
-	note string
+// placeNote is the note of the lines of a failure of the second pass at
+// at: for uniqueItems, of the lines naming duplicates, else of every line
+// but a type's.
+type placeNote struct {
+	at         []string
+	unique     bool
+	duplicates [2]int
+	note       string
 }
 
 // minFloatNote is the length of the shortest note floatNote writes.
@@ -213,45 +221,54 @@ func (e *inputInvalid) joinedText() string {
 	for _, part := range [...]*inputInvalid{e, e.also} {
 		given, more := part.reasons()
 		rest += more
-		for _, r := range given {
+		for i := range given {
+			r := &given[i]
 			switch {
-			case slices.ContainsFunc(kept, r.sameAs):
+			case r.givenIn(kept):
 			case len(kept) == maxValidationMessages:
 				rest++
 			default:
-				kept = append(kept, r)
+				kept = append(kept, *r)
 			}
 		}
 	}
 	return reasonsText(reasonLines(kept), rest)
 }
 
-// reason is a line of a failure's text, with the leaf of the validator's
-// error tree it is of, nil for a failure refused before the validator ran,
-// and the failure, whose instance holds the value at the leaf's place.
+// reason is a line of a failure's text, and site the leaf of the
+// validator's error tree it is of, placed as projection.walk places a
+// violation, under the failure; the site's node is nil for a failure
+// refused before the validator ran.
 type reason struct {
 	line string
-	leaf *jsonschema.ValidationError
-	inv  *inputInvalid
+	site violationSite
+}
+
+// givenIn reports whether a reason of kept gives the violation r gives
+// (sameAs).
+func (r *reason) givenIn(kept []reason) bool {
+	for i := range kept {
+		if r.sameAs(&kept[i]) {
+			return true
+		}
+	}
+	return false
 }
 
 // sameAs reports whether r and o, reasons of a call's two failures, give
-// one violation, as projectUnion lists it once: the same place, schema
-// location and keyword, and a value there equal to o's, numbers by value,
+// one violation, as projectUnion lists it once (projection.sameViolation),
 // whatever the reasons' lines show of it or their notes say. A reason
 // without a leaf is the same as one with its line; two reasons of one
 // failure are never the same.
-func (r reason) sameAs(o reason) bool {
-	if r.inv == o.inv {
+func (r *reason) sameAs(o *reason) bool {
+	if r.site.inv == o.site.inv {
 		return false
 	}
-	if r.leaf == nil || o.leaf == nil {
+	if r.site.node == nil || o.site.node == nil {
 		return r.line == o.line
 	}
-	return slices.Equal(r.leaf.InstanceLocation, o.leaf.InstanceLocation) &&
-		r.leaf.SchemaURL == o.leaf.SchemaURL &&
-		slices.Equal(r.leaf.ErrorKind.KeywordPath(), o.leaf.ErrorKind.KeywordPath()) &&
-		sameValue(valueAt(r.inv.instance, r.leaf.InstanceLocation), valueAt(o.inv.instance, o.leaf.InstanceLocation))
+	p := projection{inv: r.site.inv}
+	return p.sameViolation(&r.site, &o.site)
 }
 
 // reasonLines are the lines of reasons.
@@ -269,24 +286,45 @@ func reasonLines(reasons []reason) []string {
 // prefix.
 func (e *inputInvalid) reasons() (reasons []reason, rest int) {
 	if e.unencodable {
-		return []reason{{line: "<root>: " + e.text, inv: e}}, 0
+		return []reason{{line: "<root>: " + e.text, site: violationSite{inv: e}}}, 0
 	}
 	if verr, ok := errors.AsType[*jsonschema.ValidationError](e.cause); ok {
-		var lines []string
-		rest = collectValidationLines(verr, &lines, func(leaf *jsonschema.ValidationError) string {
-			line := e.leafLine(leaf)
-			reasons = append(reasons, reason{line: line, leaf: leaf, inv: e})
-			return line
-		})
+		rest = e.leafReasons(verr, nil, nil, &reasons)
 		if len(reasons) > 0 {
 			return reasons, rest
 		}
 	}
 	lines, rest, _ := validationReasons(e.cause)
 	for _, line := range lines {
-		reasons = append(reasons, reason{line: line, inv: e})
+		reasons = append(reasons, reason{line: line, site: violationSite{inv: e}})
 	}
 	return reasons, rest
+}
+
+// leafReasons appends to out the reasons of the leaves under node, as
+// collectValidationMessages writes their lines, the first
+// maxValidationMessages of them, and returns how many it left out. chain is
+// node's ancestors and names the propertyNames node it is under, nil for
+// none, as projection.walk reads them.
+func (e *inputInvalid) leafReasons(node *jsonschema.ValidationError, chain []*jsonschema.ValidationError, names *namesPlace, out *[]reason) int {
+	if k, ok := node.ErrorKind.(*kind.PropertyNames); ok {
+		pointer, known := propertyNamesPointer(chain, node, e.instance, e.resourceURL)
+		names = &namesPlace{property: k.Property, pointer: pointer, known: known}
+	}
+	if len(node.Causes) == 0 {
+		if len(*out) >= maxValidationMessages {
+			return 1
+		}
+		site := violationSite{node: node, inv: e, names: names, referenced: referencedBy(chain, node)}
+		*out = append(*out, reason{line: e.leafLine(node), site: site})
+		return 0
+	}
+	rest := 0
+	chain = append(chain, node)
+	for _, cause := range node.Causes {
+		rest += e.leafReasons(cause, chain, names, out)
+	}
+	return rest
 }
 
 // leafLine is the line of leaf, a leaf of e's failure, as formatLeafMessage
@@ -300,15 +338,19 @@ func (e *inputInvalid) leafLine(leaf *jsonschema.ValidationError) string {
 
 // leafText writes the reason of leaf, a node of e's failure, as kindText
 // does, and on a failure of the second pass its note (floatNote), whole,
-// when the line has room for it after the whole pointer and the reason.
-func (e *inputInvalid) leafText(leaf *jsonschema.ValidationError, w *cappedWriter) {
+// when the line has room for it after the whole pointer and the reason,
+// and returns the note's length, 0 for none.
+func (e *inputInvalid) leafText(leaf *jsonschema.ValidationError, w *cappedWriter) int {
 	kindText(leaf.ErrorKind, w)
 	if e.sent == nil || w.Cut() || !noteFits(leaf.InstanceLocation, len(w.buf), minFloatNote) {
-		return
+		return 0
 	}
-	if note := e.note(leaf); note != "" && noteFits(leaf.InstanceLocation, len(w.buf), len(note)) {
-		w.WriteString(note)
+	note := e.note(leaf)
+	if note == "" || !noteFits(leaf.InstanceLocation, len(w.buf), len(note)) {
+		return 0
 	}
+	w.WriteString(note)
+	return len(note)
 }
 
 // noteFits reports whether a line at at whose reason takes reason bytes has
@@ -318,16 +360,25 @@ func noteFits(at []string, reason, note int) bool {
 	return room >= 0 && !pointerLonger(at, room)
 }
 
-// note is the note of leaf, worked out on its first read.
+// note is the note of leaf, worked out once for its place, and for
+// uniqueItems the duplicates it names; a type's failure has none.
 func (e *inputInvalid) note(leaf *jsonschema.ValidationError) string {
+	key := placeNote{at: leaf.InstanceLocation}
+	switch k := leaf.ErrorKind.(type) {
+	case *kind.Type:
+		// The float64 is a number as its literal is: it changed no type.
+		return ""
+	case *kind.UniqueItems:
+		key.unique, key.duplicates = true, k.Duplicates
+	}
 	for _, known := range e.notes {
-		if known.leaf == leaf {
+		if known.unique == key.unique && known.duplicates == key.duplicates && slices.Equal(known.at, key.at) {
 			return known.note
 		}
 	}
-	note := floatNote(e.sent, e.instance, leaf)
-	e.notes = append(e.notes, leafNote{leaf: leaf, note: note})
-	return note
+	key.note = floatNote(e.sent, e.instance, leaf)
+	e.notes = append(e.notes, key)
+	return key.note
 }
 
 // Unwrap returns the failure validation returned.
@@ -1168,8 +1219,10 @@ func unhex(c byte) byte {
 }
 
 // fixedPart is what a violation always carries, whatever room its sides get.
+// note is the length of the float note message ends with, 0 for none.
 type fixedPart struct {
 	pointer, keyword, location, property, message string
+	note                                          int
 	unknown, cut                                  bool
 }
 
@@ -1186,7 +1239,7 @@ func (p *projection) fixed(s *violationSite) fixedPart {
 	}
 	f.property, cut = cappedText(s.property)
 	f.cut = f.cut || cut
-	f.message, cut = violationMessage(s.node.InstanceLocation, func(w *cappedWriter) { s.inv.leafText(s.node, w) })
+	f.message, cut = violationMessage(s.node.InstanceLocation, func(w *cappedWriter) { f.note = s.inv.leafText(s.node, w) })
 	f.cut = f.cut || cut
 	return f
 }
@@ -1299,9 +1352,13 @@ func newFailureBuilder() *failureBuilder {
 // add appends the violation of f and the sides sides writes, or, when f does
 // not fit the smaller of maxViolationBytes and what the list has left, counts
 // it as omitted: a violation goes in whole or not at all. The sides take what
-// is left of that, entry by entry.
+// is left of that, entry by entry. A message's float note counts against
+// neither, so it never leaves a violation or an entry out. A note is under
+// maxValidationMessageBytes, the message holding it whole (noteFits), so a
+// list's field values take at most maxFailureBytes and
+// maxValidationMessages times that.
 func (b *failureBuilder) add(f fixedPart, sides func(w *violationWriter)) {
-	size := 0
+	size := -f.note
 	for _, s := range [...]string{f.pointer, f.keyword, f.location, f.property, f.message} {
 		size += len(s)
 	}

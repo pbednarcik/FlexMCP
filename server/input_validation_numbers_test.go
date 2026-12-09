@@ -160,9 +160,9 @@ type numbersTally struct {
 // jsonschema.UnmarshalJSON's, and, once that passes, a number the schema
 // does not restrict to integer, the items numbersSchema leaves untyped among
 // them, as the float64 it binds (floatArguments). Its lines carry no note
-// (checkFloatNotes judges those); floated reports that the second pass
-// refused, and value is the tree as sent.
-func validatedAsBefore(t testing.TB, compiled *jsonschema.Schema, raw []byte) (outcome string, floated bool, value any) {
+// (checkFloatNotes judges those); value is the tree as sent and floats, set
+// when the second pass refused, the tree it read.
+func validatedAsBefore(t testing.TB, compiled *jsonschema.Schema, raw []byte) (outcome string, value, floats any) {
 	t.Helper()
 	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 	require.NoError(t, err, "%s", raw)
@@ -172,14 +172,14 @@ func validatedAsBefore(t testing.TB, compiled *jsonschema.Schema, raw []byte) (o
 		}
 	}()
 	if err := validateTree(compiled, value); err != nil {
-		return validationOutcome(true, formatValidationError(err)), false, value
+		return validationOutcome(true, formatValidationError(err)), value, nil
 	}
 	if floats, inexact := floatArguments(&cachedToolSchema{compiled: compiled}, value); inexact {
 		if err := validateRead(compiled, floats); err != nil {
-			return validationOutcome(true, formatValidationError(err)), true, value
+			return validationOutcome(true, formatValidationError(err)), value, floats
 		}
 	}
-	return validationOutcome(true, nil), false, value
+	return validationOutcome(true, nil), value, nil
 }
 
 // floatNoteText matches the note a line of the second pass ends with: the
@@ -207,8 +207,8 @@ func withoutNotes(outcome string) string {
 
 // checkFloatNotes fails t unless each line of outcome, a validationOutcome
 // of args, carries the note expectedFloatNote works out for it when the
-// second pass refused them (floated), and none otherwise.
-func checkFloatNotes(t testing.TB, args, outcome string, floated bool, value any) {
+// second pass refused them, reading floats, and none otherwise.
+func checkFloatNotes(t testing.TB, args, outcome string, value, floats any) {
 	t.Helper()
 	_, rest, _ := strings.Cut(outcome, " ")
 	if rest == "ok" {
@@ -220,8 +220,8 @@ func checkFloatNotes(t testing.TB, args, outcome string, floated bool, value any
 			continue
 		}
 		want := ""
-		if floated {
-			want = expectedFloatNote(value, place, reason)
+		if floats != nil {
+			want = expectedFloatNote(value, floats, place, reason)
 		}
 		if got := floatNoteText.FindString(line); got != want || want == "" && strings.Contains(line, "judged as") {
 			t.Fatalf("arguments %s: line %q carries the note %q, want %q", args, line, got, want)
@@ -231,25 +231,28 @@ func checkFloatNotes(t testing.TB, args, outcome string, floated bool, value any
 
 // expectedFloatNote is the note a line of the second pass at place, an RFC
 // 6901 pointer or <root>, giving reason, ends with: for a number there as
-// sent, in value, that is not the float64 nearest it, which encoding/json
-// writes, the literal and that float64; for uniqueItems, the items the
-// reason names that are so, each with its pointer; none for a type failure.
-// It is worked out from the literals alone, by exact fractions.
-func expectedFloatNote(value any, place, reason string) string {
-	at := valueAtPlace(value, place)
+// sent, in value, that the pass read, in floats, as a float64, the literal
+// and the float64 nearest it, which encoding/json writes, when that is
+// another value; for uniqueItems, the items the reason names that are so,
+// each with its pointer; none for a type failure. Whether the pass judged a
+// number as a float64 is floats'; the float64 and whether it is another
+// value are worked out from the literal alone, by exact fractions.
+func expectedFloatNote(value, floats any, place, reason string) string {
+	at, judged := valueAtPlace(value, place), valueAtPlace(floats, place)
 	if strings.HasPrefix(reason, "got ") {
 		return ""
 	}
 	if m := equalItems.FindStringSubmatch(reason); m != nil {
 		items, _ := at.([]any)
+		judgedItems, _ := judged.([]any)
 		var named []string
 		shown := ""
 		for _, index := range m[1:] {
 			i, err := strconv.Atoi(index)
-			if err != nil || i >= len(items) {
+			if err != nil || i >= len(items) || i >= len(judgedItems) {
 				return ""
 			}
-			if written, f, ok := judgedAsAnother(items[i]); ok {
+			if written, f, ok := judgedAsAnother(items[i], judgedItems[i]); ok {
 				pointer := place
 				if pointer == "<root>" {
 					pointer = ""
@@ -263,7 +266,7 @@ func expectedFloatNote(value any, place, reason string) string {
 		}
 		return " (" + strings.Join(named, ", ") + ", judged as the float64 " + shown + ")"
 	}
-	written, f, ok := judgedAsAnother(at)
+	written, f, ok := judgedAsAnother(at, judged)
 	if !ok {
 		return ""
 	}
@@ -294,12 +297,12 @@ func valueAtPlace(value any, place string) any {
 	return value
 }
 
-// judgedAsAnother reports whether value is a number whose float64, which
-// encoding/json writes as f, is another value, with its literal as a note
-// writes it: cut at 64 bytes.
-func judgedAsAnother(value any) (written, f string, ok bool) {
+// judgedAsAnother reports whether value is a number the pass read as judged,
+// a float64, whose float64, which encoding/json writes as f, is another
+// value, with its literal as a note writes it: cut at 64 bytes.
+func judgedAsAnother(value, judged any) (written, f string, ok bool) {
 	literal, isNumber := value.(json.Number)
-	if !isNumber {
+	if _, isFloat := judged.(float64); !isNumber || !isFloat {
 		return "", "", false
 	}
 	parsed, err := strconv.ParseFloat(string(literal), 64)
@@ -338,12 +341,12 @@ func checkNumbers(t testing.TB, compiled *jsonschema.Schema, args string, tally 
 	require.NoError(t, json.Unmarshal(p.RawArguments, &before))
 	now := validated(t, compiled, callArguments{raw: p.RawArguments, decoded: p.Arguments})
 	sent := validated(t, compiled, callArguments{raw: p.RawArguments})
-	asBefore, floated, value := validatedAsBefore(t, compiled, p.RawArguments)
+	asBefore, value, floats := validatedAsBefore(t, compiled, p.RawArguments)
 	if withoutNotes(now) != asBefore || withoutNotes(sent) != asBefore {
 		t.Fatalf("arguments %s:\n validated now  %s\n as sent now    %s\n as sent before %s", args, now, sent, asBefore)
 	}
-	checkFloatNotes(t, args, now, floated, value)
-	checkFloatNotes(t, args, sent, floated, value)
+	checkFloatNotes(t, args, now, value, floats)
+	checkFloatNotes(t, args, sent, value, floats)
 	if !reflect.DeepEqual(p.Arguments, before) {
 		t.Fatalf("arguments %s: validation changed them to %#v", args, p.Arguments)
 	}
@@ -414,7 +417,8 @@ var numbersLiterals = []string{
 
 // The differential: every keyword, both types, every literal in every place,
 // and arguments whose Arguments came from encoding/json rather than the
-// one-pass reader (invalid UTF-8, past 64 KiB).
+// one-pass reader (invalid UTF-8, past 64 KiB); and every keyword on an
+// integer beside an untyped number that fail only in the second pass.
 func TestInputValidationOfTheDecodedArgumentsMatchesTheSecondDecode(t *testing.T) {
 	var tally numbersTally
 	pad := strings.Repeat("x", 70_000)
@@ -429,6 +433,14 @@ func TestInputValidationOfTheDecodedArgumentsMatchesTheSecondDecode(t *testing.T
 				checkNumbers(t, compiled, `{"s":"\ud800","a":[`+n+`]}`, &tally)
 				checkNumbers(t, compiled, `{"s":"`+pad+`","o":{"x":[[`+n+`]]}}`, &tally)
 			}
+		}
+		// Lines of the second pass at n, typed integer and so judged as
+		// written, and at m, judged as its float64: t takes then's branch
+		// only as its float64.
+		then := compileNumbersSchema(t, `{"type":"object","properties":{"t":{},"n":{"type":"integer"},"m":{}},`+
+			`"if":{"properties":{"t":{"const":1}},"required":["t"]},"then":{"properties":{"n":{`+kw+`},"m":{`+kw+`}}}}`)
+		for _, n := range numbersLiterals {
+			checkNumbers(t, then, `{"t":1.00000000000000000001,"n":`+n+`,"m":`+n+`}`, &tally)
 		}
 	}
 	t.Logf("validated from Arguments %d, from a second decode %d, of which Arguments would differ %d",

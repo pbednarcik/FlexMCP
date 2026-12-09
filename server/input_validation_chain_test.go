@@ -744,11 +744,13 @@ func TestInputValidationInsideMiddlewareBytesAndMapAskOnce(t *testing.T) {
 			}
 		}
 	}
-	// The bytes fail as the float64 they are judged as and the map as
-	// written. The same violation, at the same place with an equal value, is
-	// listed once, the bytes' line naming the number they sent; one with
-	// another value there is listed twice, though its reason does not show
-	// the value: the text and the handler's list agree.
+	// The bytes fail as the float64 they are judged as, or as written, and
+	// the map as written. The same violation, at the same place with an
+	// equal value, is listed once, the bytes' line naming the number they
+	// sent; one with another value there is listed twice, though its reason
+	// does not show the value: the text and the handler's list agree.
+	// Mutant it catches: the text comparing the object a propertyNames
+	// violation is of, not the name.
 	for _, leg := range []struct {
 		name, schema, bytes, sent string
 		lines                     []string
@@ -762,6 +764,18 @@ func TestInputValidationInsideMiddlewareBytesAndMapAskOnce(t *testing.T) {
 		{"enumOtherValue", `{"type":"object","properties":{"x":{"enum":[9007199254740993,"s"]}}}`,
 			`{"x":9007199254740993}`, `{"x":5}`,
 			[]string{"/x: value must be one of 9007199254740993, 's' (sent 9007199254740993, judged as the float64 9007199254740992)", "/x: value must be one of 9007199254740993, 's'"}},
+		// Under propertyNames the value is the property's name, whatever
+		// else the object holds: the same name is one violation, another
+		// name another, though the lines read alike.
+		{"propertyNamesOtherMember", `{"type":"object","properties":{"o":{"propertyNames":{"maxLength":3}}}}`,
+			`{"o":{"aaaa":2}}`, `{"o":{"aaaa":1}}`,
+			[]string{"<root>: maxLength: got 4, want 3"}},
+		{"propertyNamesAtTheRoot", `{"type":"object","propertyNames":{"pattern":"^[a-z]+$"}}`,
+			`{"A":1}`, `{"A":2}`,
+			[]string{"<root>: 'A' does not match pattern '^[a-z]+$'"}},
+		{"propertyNamesOtherName", `{"type":"object","properties":{"o":{"propertyNames":{"maxLength":3}}}}`,
+			`{"o":{"aaaa":1}}`, `{"o":{"bbbb":1}}`,
+			[]string{"<root>: maxLength: got 4, want 3", "<root>: maxLength: got 4, want 3"}},
 	} {
 		t.Run(leg.name, func(t *testing.T) {
 			var failures []InputValidationFailure

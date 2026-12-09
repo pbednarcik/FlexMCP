@@ -1222,12 +1222,6 @@ func reasonsText(reasons []string, rest int) string {
 // don't carry useful information for the model (they're aggregator nodes
 // like "anyOf failed").
 func collectValidationMessages(verr *jsonschema.ValidationError, out *[]string) int {
-	return collectValidationLines(verr, out, formatLeafMessage)
-}
-
-// collectValidationLines is collectValidationMessages with line writing
-// each leaf's line.
-func collectValidationLines(verr *jsonschema.ValidationError, out *[]string, line func(*jsonschema.ValidationError) string) int {
 	if verr == nil {
 		return 0
 	}
@@ -1235,12 +1229,12 @@ func collectValidationLines(verr *jsonschema.ValidationError, out *[]string, lin
 		if len(*out) >= maxValidationMessages {
 			return 1
 		}
-		*out = append(*out, line(verr))
+		*out = append(*out, formatLeafMessage(verr))
 		return 0
 	}
 	rest := 0
 	for _, cause := range verr.Causes {
-		rest += collectValidationLines(cause, out, line)
+		rest += collectValidationMessages(cause, out)
 	}
 	return rest
 }

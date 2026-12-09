@@ -1011,7 +1011,7 @@ The list is built within fixed budgets, whatever the request or the schema holds
 
 `Omitted` counts the violations left out. `Cut` is set on the failure, or on a violation, when a budget shortened a field or dropped an entry.
 
-The budgets count the raw bytes of the field values, each string's bytes and each number's decimal digits; their JSON encoding may take more where characters are escaped.
+The budgets count the raw bytes of the field values, each string's bytes and each number's decimal digits; their JSON encoding may take more where characters are escaped. The note a `Message` ends with when it names a number judged as its `float64` counts against none of them, so it never leaves a violation or a value out: with it a violation's field values take at most 2.5 KiB and the list's at most 21 KiB.
 
 #### PointerUnknown
 

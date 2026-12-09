@@ -358,16 +358,12 @@ func writeQuoted(w *cappedWriter, s string) bool {
 // number as sent and that float64, as
 // " (sent 0.99999999999999999999, judged as the float64 1)". For uniqueItems
 // it names the equal items so judged, each with its pointer; for any other
-// failure of an object or an array, or a failure of a type, it is "",
-// whatever numbers they hold.
+// failure of an object or an array it is "", whatever numbers they hold. A
+// type's failure takes none (inputInvalid.note).
 // sent is the arguments as sent and floats the tree the pass read, which
 // holds a float64 only where it changed a number (floatArguments). A literal
 // is cut at maxShownNumber; a note longer than a line is "".
 func floatNote(sent, floats any, leaf *jsonschema.ValidationError) string {
-	if _, isType := leaf.ErrorKind.(*kind.Type); isType {
-		// The float64 is a number as its literal is: it changed no type.
-		return ""
-	}
 	at := leaf.InstanceLocation
 	var text [maxValidationMessageBytes]byte
 	w := cappedWriter{buf: text[:0], limit: maxValidationMessageBytes}

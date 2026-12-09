@@ -2603,13 +2603,13 @@ func TestRestrictionStepSetIsExact(t *testing.T) {
 // refusal and in the Message a handler reads, where the reason alone can read
 // as got equal to want. A failure of an object or an array for any other
 // keyword names none, whatever numbers it holds: the note never names a
-// number that did not fail. The note comes whole, its literal cut at 64
-// bytes, or not at all: only in the room the whole pointer and the reason
-// leave. The refusal is the same result otherwise, and a failure of the
-// number as written reads as before. Mutants it catches: the note left out,
-// a container's failure naming a number below it, a uniqueItems failure
-// naming an item it does not, the literal written whole, the note written
-// past the room left.
+// number that did not fail, nor one judged as written. The note comes whole,
+// its literal cut at 64 bytes, or not at all: only in the room the whole
+// pointer and the reason leave. The refusal is the same result otherwise,
+// and a failure of the number as written reads as before. Mutants it
+// catches: the note left out, a container's failure naming a number below
+// it, a uniqueItems failure naming an item it does not, any inexact literal
+// named, the literal written whole, the note written past the room left.
 func TestInputValidationFloatPassNamesTheNumber(t *testing.T) {
 	const failed = "input schema validation failed: "
 	long := strings.Repeat("p", 440)
@@ -2647,6 +2647,11 @@ func TestInputValidationFloatPassNamesTheNumber(t *testing.T) {
 			"/x: value must be one of 9007199254740993, '" + strings.Repeat("a", 440) + "'"},
 		{"longPointer", `{"type":"object","properties":{"` + long + `":{"type":"number","exclusiveMaximum":1}}}`, `{"` + long + `":0.99999999999999999999}`,
 			"/" + long + ": exclusiveMaximum: got 1, want 1"},
+		// A line of the second pass at a number judged as written names
+		// none: here /x took then's branch as its float64, and /y, typed
+		// integer, failed as sent.
+		{"integerOnThen", `{"type":"object","properties":{"x":{},"y":{"type":"integer"}},"if":{"properties":{"x":{"const":1}},"required":["x"]},"then":{"properties":{"y":{"maximum":0}}}}`, `{"x":1.00000000000000000001,"y":9007199254740993}`,
+			"/y: maximum: got 9.007199254740992×10¹⁵, want 0"},
 		// Refused as written: the text is the first pass's.
 		{"asWritten", `{"type":"object","properties":{"id":{"maximum":9223372036854775807}}}`, `{"id":9223372036854775808}`,
 			"/id: maximum: got 9.223372036854776×10¹⁸, want 9.223372036854776×10¹⁸"},
@@ -2688,4 +2693,83 @@ func TestInputValidationFloatPassLeavesTypeUnnoted(t *testing.T) {
 	text, isError := hookAnswer(t, hookCall(t, srv, `{"x":0.99999999999999999999}`, false))
 	assert.True(t, isError, text)
 	assert.Equal(t, "input schema validation failed: /x: exclusiveMaximum: got 1, want 1 (sent 0.99999999999999999999, judged as the float64 1); /x: got number, want string", text)
+}
+
+// Each place's note is worked out once, whatever keywords fail there, for
+// the text and the handler's view alike, and a type failure there gets none.
+// Mutant it catches: the note worked out per leaf.
+func TestInputValidationFloatNoteOncePerPlace(t *testing.T) {
+	inv := invalidCall(t, `{"type":"object","properties":{"x":{"oneOf":[{"allOf":[{"enum":[0.99999999999999999999]},{"exclusiveMaximum":1}]},{"type":"string"}]}}}`, `{"x":0.99999999999999999999}`)
+	const note = " (sent 0.99999999999999999999, judged as the float64 1)"
+	lines := strings.Split(strings.TrimPrefix(inv.Error(), failed), "; ")
+	require.Len(t, lines, 3, inv.Error())
+	noted := 0
+	for _, line := range lines {
+		if strings.HasSuffix(line, note) {
+			noted++
+		}
+	}
+	assert.Equal(t, 2, noted, inv.Error())
+	assert.Contains(t, lines, "/x: got number, want string")
+	failure := projectFailure(inv)
+	require.Len(t, failure.Violations, 3)
+	for _, v := range failure.Violations {
+		assert.Equal(t, v.Keyword != "type", strings.HasSuffix(v.Message, note), v.Message)
+	}
+	assert.Len(t, inv.notes, 1, "the note of /x worked out once")
+}
+
+// A note takes nothing from the handler's list: a failure of the second pass
+// lists the violations, sides and omissions a failure as written lists, its
+// Messages each ending with the note. Mutant it catches: the note's bytes
+// counted against a violation's or the list's budget, which leaves a
+// violation or an expected value out.
+func TestInputValidationFloatNoteLeavesTheListAsIs(t *testing.T) {
+	const note = " (sent 9007199254740993, judged as the float64 9007199254740992)"
+	failure := func(schema, args string) InputValidationFailure {
+		var seen InputValidationFailure
+		srv := NewMCPServer("test", "1.0.0", WithToolCapabilities(false), WithInputValidationHandler(func(_ context.Context, _ mcp.Tool, _ CallArguments, f InputValidationFailure) (*mcp.CallToolResult, bool) {
+			seen = f
+			return nil, false
+		}))
+		srv.AddTools(ServerTool{Tool: mcp.NewToolWithRawSchema("t", "", json.RawMessage(schema)), Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText("ran"), nil
+		}})
+		hookCall(t, srv, args, false)
+		return seen
+	}
+	// Ten members fill the list's budget, one with a longer key a
+	// violation's: each enum's objects grow by size.
+	for _, c := range []struct{ members, key, size int }{{10, 250, 36}, {10, 250, 38}, {10, 250, 46}, {10, 250, 48}, {1, 300, 50}, {1, 300, 52}} {
+		t.Run(fmt.Sprintf("members=%d/size=%d", c.members, c.size), func(t *testing.T) {
+			var objects, properties []string
+			for i := range 19 {
+				objects = append(objects, fmt.Sprintf(`{"k%02d":"%s"}`, i, strings.Repeat("a", c.size)))
+			}
+			arguments := func(n string) string {
+				var members []string
+				for m := range c.members {
+					members = append(members, fmt.Sprintf(`"p%d%s":%s`, m, strings.Repeat("k", c.key), n))
+				}
+				return "{" + strings.Join(members, ",") + "}"
+			}
+			for m := range c.members {
+				properties = append(properties, fmt.Sprintf(`"p%d%s":{"enum":[9007199254740993,%s]}`, m, strings.Repeat("k", c.key), strings.Join(objects, ",")))
+			}
+			schema := `{"type":"object","properties":{` + strings.Join(properties, ",") + `}}`
+			// 9007199254740995 fails as written, 9007199254740993 as its
+			// float64: previews of one length.
+			written, judged := failure(schema, arguments("9007199254740995")), failure(schema, arguments("9007199254740993"))
+			require.Len(t, judged.Violations, len(written.Violations))
+			assert.Equal(t, written.Omitted, judged.Omitted)
+			assert.Equal(t, written.Cut, judged.Cut)
+			for i := range written.Violations {
+				w, j := written.Violations[i], judged.Violations[i]
+				assert.Equal(t, w.Message+note, j.Message)
+				assert.LessOrEqual(t, len(j.Message), maxValidationMessageBytes)
+				w.Message, j.Message, w.Actual.Value, j.Actual.Value = "", "", "", ""
+				assert.Equal(t, w, j)
+			}
+		})
+	}
 }
