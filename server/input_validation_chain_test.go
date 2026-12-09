@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math"
 	"reflect"
 	"slices"
 	"strings"
@@ -743,39 +744,58 @@ func TestInputValidationInsideMiddlewareBytesAndMapAskOnce(t *testing.T) {
 			}
 		}
 	}
-	// The bytes fail as the float64 they are judged as, the map, which
-	// holds that float64, as written: the same violation, listed once, the
-	// bytes' line naming the number they sent.
-	t.Run("floatPass", func(t *testing.T) {
-		const schema = `{"type":"object","properties":{"x":{"type":"number","exclusiveMaximum":1}}}`
-		var failures []InputValidationFailure
-		for _, answer := range []InputValidationHandler{nil, func(_ context.Context, _ mcp.Tool, _ CallArguments, f InputValidationFailure) (*mcp.CallToolResult, bool) {
-			failures = append(failures, f)
-			return nil, false
-		}} {
-			opts := []ServerOption{WithToolCapabilities(false), WithInputValidationInsideMiddleware(), WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
-				return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-					r.Params.RawArguments = json.RawMessage(`{"x":0.999999999999999999999}`)
-					return next(ctx, r)
+	// The bytes fail as the float64 they are judged as and the map as
+	// written. The same violation, at the same place with an equal value, is
+	// listed once, the bytes' line naming the number they sent; one with
+	// another value there is listed twice, though its reason does not show
+	// the value: the text and the handler's list agree.
+	for _, leg := range []struct {
+		name, schema, bytes, sent string
+		lines                     []string
+	}{
+		{"floatPass", `{"type":"object","properties":{"x":{"type":"number","exclusiveMaximum":1}}}`,
+			`{"x":0.999999999999999999999}`, `{"x":0.99999999999999999999}`,
+			[]string{"/x: exclusiveMaximum: got 1, want 1 (sent 0.999999999999999999999, judged as the float64 1)"}},
+		{"uniqueItemsOtherValue", `{"type":"object","properties":{"ids":{"uniqueItems":true}}}`,
+			`{"ids":[9007199254740993,9007199254740992]}`, `{"ids":[1,1]}`,
+			[]string{"/ids: items at 0 and 1 are equal (/ids/0 sent 9007199254740993, judged as the float64 9007199254740992)", "/ids: items at 0 and 1 are equal"}},
+		{"enumOtherValue", `{"type":"object","properties":{"x":{"enum":[9007199254740993,"s"]}}}`,
+			`{"x":9007199254740993}`, `{"x":5}`,
+			[]string{"/x: value must be one of 9007199254740993, 's' (sent 9007199254740993, judged as the float64 9007199254740992)", "/x: value must be one of 9007199254740993, 's'"}},
+	} {
+		t.Run(leg.name, func(t *testing.T) {
+			var failures []InputValidationFailure
+			for _, answer := range []InputValidationHandler{nil, func(_ context.Context, _ mcp.Tool, _ CallArguments, f InputValidationFailure) (*mcp.CallToolResult, bool) {
+				failures = append(failures, f)
+				return nil, false
+			}} {
+				opts := []ServerOption{WithToolCapabilities(false), WithInputValidationInsideMiddleware(), WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+					return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+						r.Params.RawArguments = json.RawMessage(leg.bytes)
+						return next(ctx, r)
+					}
+				})}
+				if answer != nil {
+					opts = append(opts, WithInputValidationHandler(answer))
 				}
-			})}
-			if answer != nil {
-				opts = append(opts, WithInputValidationHandler(answer))
+				srv := NewMCPServer("test", "1.0.0", opts...)
+				srv.AddTools(ServerTool{Tool: mcp.NewToolWithRawSchema("t", "", json.RawMessage(leg.schema)), Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					return mcp.NewToolResultText("ran"), nil
+				}})
+				text, isError := hookAnswer(t, hookCall(t, srv, leg.sent, false))
+				if answer == nil {
+					assert.True(t, isError, text)
+					assert.Equal(t, "input schema validation failed: "+strings.Join(leg.lines, "; "), text)
+				}
 			}
-			srv := NewMCPServer("test", "1.0.0", opts...)
-			srv.AddTools(ServerTool{Tool: mcp.NewToolWithRawSchema("t", "", json.RawMessage(schema)), Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				return mcp.NewToolResultText("ran"), nil
-			}})
-			text, isError := hookAnswer(t, hookCall(t, srv, `{"x":0.99999999999999999999}`, false))
-			if answer == nil {
-				assert.True(t, isError, text)
-				assert.Equal(t, "input schema validation failed: /x: exclusiveMaximum: got 1, want 1 (sent 0.999999999999999999999, judged as the float64 1)", text)
+			require.Len(t, failures, 1, "the input validation handler is asked once a call")
+			messages := make([]string, 0, len(failures[0].Violations))
+			for _, v := range failures[0].Violations {
+				messages = append(messages, v.Message)
 			}
-		}
-		require.Len(t, failures, 1, "the input validation handler is asked once a call")
-		require.Len(t, failures[0].Violations, 1)
-		assert.Equal(t, "/x: exclusiveMaximum: got 1, want 1 (sent 0.999999999999999999999, judged as the float64 1)", failures[0].Violations[0].Message)
-	})
+			assert.ElementsMatch(t, leg.lines, messages, "the handler lists what the text gives")
+		})
+	}
 }
 
 // Under the option a middleware that clears RawArguments of a call to a tool
@@ -1122,4 +1142,26 @@ func TestInputValidationPlacementsAnswerAlike(t *testing.T) {
 			assert.NotContains(t, outs[0], `"text":"ran"`, "the leg reached the handler")
 		})
 	}
+}
+
+// When the bytes a middleware left fail and the map beside them cannot be
+// encoded, the default text gives both under one prefix, the map's failure
+// as a reason at the root; either alone reads as before. Mutant it catches:
+// the map's own text joined as a reason, a second prefix inside the first.
+func TestInputValidationInsideMiddlewareJoinedTextOnePrefix(t *testing.T) {
+	srv, _ := hookServer(t, hookSetup{opts: []ServerOption{
+		WithInputValidationInsideMiddleware(),
+		WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+			return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				// Bytes rewritten in place bind as they stand, beside the map.
+				copy(r.Params.RawArguments, `{"n":99}`)
+				r.Params.Arguments = map[string]any{"n": math.NaN()}
+				return next(ctx, r)
+			}
+		}),
+	}})
+	text, isError := hookAnswer(t, hookCall(t, srv, `{"n": 1}`, false))
+	assert.True(t, isError, text)
+	assert.Equal(t, "input schema validation failed: /n: maximum: got 99, want 10; <root>: invalid arguments: json: unsupported value: NaN", text)
+	assert.Equal(t, 1, strings.Count(text, "input schema validation failed: "), text)
 }

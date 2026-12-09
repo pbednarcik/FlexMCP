@@ -191,8 +191,8 @@ const minFloatNote = len(" (sent 0, judged as the float64 0)")
 // is given what projectFailure makes of e, never e.
 func (e *inputInvalid) Error() string {
 	if e.text == "" && e.sent != nil {
-		reasons, _, rest := e.reasons()
-		e.text = reasonsText(reasons, rest)
+		reasons, rest := e.reasons()
+		e.text = reasonsText(reasonLines(reasons), rest)
 	}
 	if e.text == "" {
 		e.text = validationText(e.cause)
@@ -204,71 +204,111 @@ func (e *inputInvalid) Error() string {
 }
 
 // joinedText is the text of a refusal for e and e.also, two failures of one
-// call: e's reasons, then each of also's e does not give, at most
-// maxValidationMessages, and how many more there are.
+// call: e's reasons, then each of also's that gives no violation e gives
+// (reason.sameAs), at most maxValidationMessages, and how many more there
+// are, under one prefix.
 func (e *inputInvalid) joinedText() string {
-	var reasons, kept []string
+	var kept []reason
 	rest := 0
 	for _, part := range [...]*inputInvalid{e, e.also} {
-		given, bare, more := part.reasons()
+		given, more := part.reasons()
 		rest += more
-		for i, reason := range given {
-			// A reason is the same as another without its note: a number
-			// the bytes sent beside the float64 the map holds.
-			key := reason
-			if bare != nil {
-				key = reason[:bare[i]]
-			}
+		for _, r := range given {
 			switch {
-			case slices.Contains(kept, key):
-			case len(reasons) == maxValidationMessages:
+			case slices.ContainsFunc(kept, r.sameAs):
+			case len(kept) == maxValidationMessages:
 				rest++
 			default:
-				reasons = append(reasons, reason)
-				kept = append(kept, key)
+				kept = append(kept, r)
 			}
 		}
 	}
-	return reasonsText(reasons, rest)
+	return reasonsText(reasonLines(kept), rest)
 }
 
-// reasons are the reasons e's own text gives and how many it leaves out;
-// bare, nil when no reason carries a note, is the length of each without its
-// note.
-func (e *inputInvalid) reasons() (reasons []string, bare []int, rest int) {
-	if e.unencodable {
-		return []string{e.text}, nil, 0
+// reason is a line of a failure's text, with the leaf of the validator's
+// error tree it is of, nil for a failure refused before the validator ran,
+// and the failure, whose instance holds the value at the leaf's place.
+type reason struct {
+	line string
+	leaf *jsonschema.ValidationError
+	inv  *inputInvalid
+}
+
+// sameAs reports whether r and o, reasons of a call's two failures, give
+// one violation, as projectUnion lists it once: the same place, schema
+// location and keyword, and a value there equal to o's, numbers by value,
+// whatever the reasons' lines show of it or their notes say. A reason
+// without a leaf is the same as one with its line; two reasons of one
+// failure are never the same.
+func (r reason) sameAs(o reason) bool {
+	if r.inv == o.inv {
+		return false
 	}
-	if verr, ok := errors.AsType[*jsonschema.ValidationError](e.cause); ok && e.sent != nil {
-		rest = collectValidationLines(verr, &reasons, func(leaf *jsonschema.ValidationError) string {
-			noted := 0
-			line := cappedValidationLine(leaf.InstanceLocation, func(w *cappedWriter) { noted = e.leafText(leaf, w) })
-			bare = append(bare, len(line)-noted)
+	if r.leaf == nil || o.leaf == nil {
+		return r.line == o.line
+	}
+	return slices.Equal(r.leaf.InstanceLocation, o.leaf.InstanceLocation) &&
+		r.leaf.SchemaURL == o.leaf.SchemaURL &&
+		slices.Equal(r.leaf.ErrorKind.KeywordPath(), o.leaf.ErrorKind.KeywordPath()) &&
+		sameValue(valueAt(r.inv.instance, r.leaf.InstanceLocation), valueAt(o.inv.instance, o.leaf.InstanceLocation))
+}
+
+// reasonLines are the lines of reasons.
+func reasonLines(reasons []reason) []string {
+	lines := make([]string, len(reasons))
+	for i, r := range reasons {
+		lines[i] = r.line
+	}
+	return lines
+}
+
+// reasons are the reasons e's own text gives and how many it leaves out.
+// Arguments that could not be encoded give their text as a reason at the
+// root, so that a text joining it to another failure's reasons has one
+// prefix.
+func (e *inputInvalid) reasons() (reasons []reason, rest int) {
+	if e.unencodable {
+		return []reason{{line: "<root>: " + e.text, inv: e}}, 0
+	}
+	if verr, ok := errors.AsType[*jsonschema.ValidationError](e.cause); ok {
+		var lines []string
+		rest = collectValidationLines(verr, &lines, func(leaf *jsonschema.ValidationError) string {
+			line := e.leafLine(leaf)
+			reasons = append(reasons, reason{line: line, leaf: leaf, inv: e})
 			return line
 		})
 		if len(reasons) > 0 {
-			return reasons, bare, rest
+			return reasons, rest
 		}
 	}
-	reasons, rest, _ = validationReasons(e.cause)
-	return reasons, nil, rest
+	lines, rest, _ := validationReasons(e.cause)
+	for _, line := range lines {
+		reasons = append(reasons, reason{line: line, inv: e})
+	}
+	return reasons, rest
+}
+
+// leafLine is the line of leaf, a leaf of e's failure, as formatLeafMessage
+// writes it, with its note on a failure of the second pass.
+func (e *inputInvalid) leafLine(leaf *jsonschema.ValidationError) string {
+	if e.sent == nil {
+		return formatLeafMessage(leaf)
+	}
+	return cappedValidationLine(leaf.InstanceLocation, func(w *cappedWriter) { e.leafText(leaf, w) })
 }
 
 // leafText writes the reason of leaf, a node of e's failure, as kindText
 // does, and on a failure of the second pass its note (floatNote), whole,
-// when the line has room for it after the whole pointer and the reason. It
-// returns the note's length, 0 for none.
-func (e *inputInvalid) leafText(leaf *jsonschema.ValidationError, w *cappedWriter) int {
+// when the line has room for it after the whole pointer and the reason.
+func (e *inputInvalid) leafText(leaf *jsonschema.ValidationError, w *cappedWriter) {
 	kindText(leaf.ErrorKind, w)
 	if e.sent == nil || w.Cut() || !noteFits(leaf.InstanceLocation, len(w.buf), minFloatNote) {
-		return 0
+		return
 	}
-	note := e.note(leaf)
-	if note == "" || !noteFits(leaf.InstanceLocation, len(w.buf), len(note)) {
-		return 0
+	if note := e.note(leaf); note != "" && noteFits(leaf.InstanceLocation, len(w.buf), len(note)) {
+		w.WriteString(note)
 	}
-	w.WriteString(note)
-	return len(note)
 }
 
 // noteFits reports whether a line at at whose reason takes reason bytes has
