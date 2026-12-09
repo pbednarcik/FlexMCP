@@ -52,12 +52,13 @@ import (
 // what the handler binds or reads since, the call is validated again as the
 // chain's innermost link, as a call that is not a task is, and a refusal
 // there is the task's result. A call no middleware changed is not, its own
-// bytes and map handed down, the same array and the same map: a copy, a
-// request built anew or one a middleware decoded itself is a change, though
-// it holds the same. One a middleware changed is validated in two passes,
-// before its task is created and in its chain, and the input validation
-// handler is asked once a pass, so twice for such a call that fails both.
-// Its order among the options doesn't matter.
+// bytes and map handed down, the same array and the same map, in a request
+// rebuilt around them too: a copy of the bytes or the map, or a request a
+// middleware decoded itself, given back the call's bytes and map or not, is
+// a change, though it holds the same. One a middleware changed is
+// validated in two passes, before its task is created and in its chain, and
+// the input validation handler is asked once a pass, so twice for such a
+// call that fails both. Its order among the options doesn't matter.
 func WithInputValidationInsideMiddleware() ServerOption {
 	return func(s *MCPServer) {
 		s.validateInChain = true
@@ -111,8 +112,8 @@ func (s *MCPServer) validatingHandler(registered *ServerTool, schema *cachedTool
 // it, or the input validation handler's fault. With since, the snapshot of
 // a call validated before the chain, a call the chain did not change since
 // is not validated again, so that the input validation handler is asked
-// once for it (taskCheck.unchanged); a copy, a rebuild or a middleware's own
-// decode is.
+// once for it (taskCheck.unchanged); a copy or a middleware's own decode
+// is.
 //
 // When both the bytes it binds and the map the getters read fail, the input
 // validation handler is asked once, about the violations of both.

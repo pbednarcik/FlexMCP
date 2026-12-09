@@ -1438,7 +1438,8 @@ func TestInputValidationInsideMiddlewareTaskOwnDecodeRestoredJudged(t *testing.T
 }
 
 // Under the option the input validation handler is asked once for a task
-// call its chain hands down unchanged, before the task, and again for one
+// call its chain hands down unchanged, in a request rebuilt around its own
+// bytes and map too, before the task, and again for one
 // whose chain hands down a copy of its bytes, which is judged in the chain.
 // Mutant it catches: a task's call told unchanged by its bytes' content.
 func TestInputValidationInsideMiddlewareTaskAsks(t *testing.T) {
@@ -1448,6 +1449,9 @@ func TestInputValidationInsideMiddlewareTaskAsks(t *testing.T) {
 		asked int32
 	}{
 		{"unchanged", func(r mcp.CallToolRequest) mcp.CallToolRequest { return r }, 1},
+		{"rebuiltAroundOwn", func(r mcp.CallToolRequest) mcp.CallToolRequest {
+			return mcp.CallToolRequest{Params: mcp.CallToolParams{Name: r.Params.Name, Task: r.Params.Task, RawArguments: r.Params.RawArguments, Arguments: r.Params.Arguments}}
+		}, 1},
 		{"copy", func(r mcp.CallToolRequest) mcp.CallToolRequest {
 			r.Params.RawArguments = bytes.Clone(r.Params.RawArguments)
 			return r
