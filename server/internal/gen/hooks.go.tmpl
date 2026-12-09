@@ -87,17 +87,22 @@ type OnRequestInitializationFunc func(ctx context.Context, id any, message any) 
 // middlewares, the hooks after the call and BindArguments read them.
 // Validation judges the bytes the call binds, the client's or a hook's, as
 // written, as with no hook, and a map that no longer holds what the bytes
-// decode to as encoded again. Bytes
-// that do not decode leave no arguments, and BindArguments fails on them,
-// even where they would bind. New bytes beside a new or changed map leave
-// the map the call's arguments (mcp.CallToolRequest.BindArguments). A hook
-// that clears RawArguments leaves the call with the arguments sent; on a
-// tool that reads them on demand, one that wrote into the bytes sent before
-// any getter read them leaves it with none. Until every hook before the call
-// ran, the getters read the arguments the client sent: every later hook, in
-// this list or in OnBeforeCallTool after an OnBeforeAny hook that set the
-// bytes, reads those, not the new bytes; on demand, bytes rewritten in
-// RawArguments' own array before any getter ran are what it reads.
+// decode to as encoded again. Bytes that do not decode leave no arguments,
+// and BindArguments fails on them, even where they would bind. New bytes
+// beside a map that no longer holds what the client sent leave the map the
+// call's arguments (mcp.CallToolRequest.BindArguments). Where the client left
+// arguments out, a map the hooks before the call set, not a middleware's, is
+// told against the new bytes instead: one that holds what they decode to,
+// each number as the float64 nearest it, leaves the bytes the call's
+// arguments, judged and bound as written, and only a map that differs from
+// them is the call's. A hook that clears RawArguments leaves the call with
+// the arguments sent; on a tool that reads them on demand, one that wrote
+// into the bytes sent before any getter read them leaves it with none. Until
+// every hook before the call ran, the getters read the arguments the client
+// sent: every later hook, in this list or in OnBeforeCallTool after an
+// OnBeforeAny hook that set the bytes, reads those, not the new bytes; on
+// demand, bytes rewritten in RawArguments' own array before any getter ran
+// are what it reads.
 {{- end}}
 type OnBefore{{.HookName}}Func func(ctx context.Context, id any, message *mcp.{{.ParamType}})
 
