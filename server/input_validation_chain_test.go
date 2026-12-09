@@ -743,6 +743,39 @@ func TestInputValidationInsideMiddlewareBytesAndMapAskOnce(t *testing.T) {
 			}
 		}
 	}
+	// The bytes fail as the float64 they are judged as, the map, which
+	// holds that float64, as written: the same violation, listed once, the
+	// bytes' line naming the number they sent.
+	t.Run("floatPass", func(t *testing.T) {
+		const schema = `{"type":"object","properties":{"x":{"type":"number","exclusiveMaximum":1}}}`
+		var failures []InputValidationFailure
+		for _, answer := range []InputValidationHandler{nil, func(_ context.Context, _ mcp.Tool, _ CallArguments, f InputValidationFailure) (*mcp.CallToolResult, bool) {
+			failures = append(failures, f)
+			return nil, false
+		}} {
+			opts := []ServerOption{WithToolCapabilities(false), WithInputValidationInsideMiddleware(), WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+				return func(ctx context.Context, r mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					r.Params.RawArguments = json.RawMessage(`{"x":0.999999999999999999999}`)
+					return next(ctx, r)
+				}
+			})}
+			if answer != nil {
+				opts = append(opts, WithInputValidationHandler(answer))
+			}
+			srv := NewMCPServer("test", "1.0.0", opts...)
+			srv.AddTools(ServerTool{Tool: mcp.NewToolWithRawSchema("t", "", json.RawMessage(schema)), Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("ran"), nil
+			}})
+			text, isError := hookAnswer(t, hookCall(t, srv, `{"x":0.99999999999999999999}`, false))
+			if answer == nil {
+				assert.True(t, isError, text)
+				assert.Equal(t, "input schema validation failed: /x: exclusiveMaximum: got 1, want 1 (sent 0.999999999999999999999, judged as the float64 1)", text)
+			}
+		}
+		require.Len(t, failures, 1, "the input validation handler is asked once a call")
+		require.Len(t, failures[0].Violations, 1)
+		assert.Equal(t, "/x: exclusiveMaximum: got 1, want 1 (sent 0.999999999999999999999, judged as the float64 1)", failures[0].Violations[0].Message)
+	})
 }
 
 // Under the option a middleware that clears RawArguments of a call to a tool

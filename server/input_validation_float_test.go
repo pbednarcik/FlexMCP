@@ -2598,14 +2598,25 @@ func TestRestrictionStepSetIsExact(t *testing.T) {
 }
 
 // A failure of the second pass, the number judged as the float64 nearest it,
-// names the number as sent and that float64, in the default refusal and in
-// the Message a handler reads: the reason alone can read as got equal to
-// want. A number under the failing value is named with its pointer. The
-// refusal is the same result otherwise, and a failure of the number as
-// written reads as before. Mutant it catches: the second pass's failure
-// written as the first's.
+// names the number as sent and that float64 when the failing place holds it,
+// or, for uniqueItems, the equal items that were judged so: in the default
+// refusal and in the Message a handler reads, where the reason alone can read
+// as got equal to want. A failure of an object or an array for any other
+// keyword names none, whatever numbers it holds: the note never names a
+// number that did not fail. The note comes whole, its literal cut at 64
+// bytes, or not at all: only in the room the whole pointer and the reason
+// leave. The refusal is the same result otherwise, and a failure of the
+// number as written reads as before. Mutants it catches: the note left out,
+// a container's failure naming a number below it, a uniqueItems failure
+// naming an item it does not, the literal written whole, the note written
+// past the room left.
 func TestInputValidationFloatPassNamesTheNumber(t *testing.T) {
 	const failed = "input schema validation failed: "
+	long := strings.Repeat("p", 440)
+	nines := "0." + strings.Repeat("9", 1000)
+	enumOf := func(n int) string {
+		return `{"type":"object","properties":{"x":{"enum":[9007199254740993,"` + strings.Repeat("a", n) + `"]}}}`
+	}
 	legs := []struct {
 		name, schema, arguments, line string
 	}{
@@ -2615,6 +2626,27 @@ func TestInputValidationFloatPassNamesTheNumber(t *testing.T) {
 			"/x: exclusiveMaximum: got 1, want 1 (sent 0.99999999999999999999, judged as the float64 1)"},
 		{"uniqueItems", `{"type":"object","properties":{"ids":{"uniqueItems":true}}}`, `{"ids":[9007199254740993,9007199254740992]}`,
 			"/ids: items at 0 and 1 are equal (/ids/0 sent 9007199254740993, judged as the float64 9007199254740992)"},
+		// The equal items are named, not an inexact number before them.
+		{"uniqueItemsNamesTheEqualItems", `{"type":"object","properties":{"ids":{"uniqueItems":true}}}`, `{"ids":[1.00000000000000000001,5,9007199254740993,9007199254740992]}`,
+			"/ids: items at 2 and 3 are equal (/ids/2 sent 9007199254740993, judged as the float64 9007199254740992)"},
+		{"uniqueItemsBothJudged", `{"type":"object","properties":{"ids":{"uniqueItems":true}}}`, `{"ids":[9007199254740993,9007199254740992.6]}`,
+			"/ids: items at 0 and 1 are equal (/ids/0 sent 9007199254740993, /ids/1 sent 9007199254740992.6, judged as the float64 9007199254740992)"},
+		// A failure of a container for another keyword names no number:
+		// here /x failed as its float64, and /a caused nothing.
+		{"ifThen", `{"type":"object","if":{"properties":{"x":{"const":1}},"required":["x"]},"then":{"required":["y"]}}`, `{"a":0.10000000000000000001,"x":1.00000000000000000001}`,
+			"<root>: missing property 'y'"},
+		{"not", `{"type":"object","properties":{"o":{"not":{"properties":{"z":{"const":1}},"required":["z"]}}}}`, `{"o":{"z":1.00000000000000000001,"b":0.10000000000000000001,"a":0.5}}`,
+			"/o: 'not' failed"},
+		{"longLiteral", `{"type":"object","properties":{"x":{"type":"number","exclusiveMaximum":1}}}`, `{"x":` + nines + `}`,
+			"/x: exclusiveMaximum: got 1, want 1 (sent " + nines[:64] + "..., judged as the float64 1)"},
+		// A note that fits after the reason is written; one that does not
+		// is left out whole, and a long pointer stays whole.
+		{"noteFits", enumOf(380), `{"x":9007199254740993}`,
+			"/x: value must be one of 9007199254740993, '" + strings.Repeat("a", 380) + "' (sent 9007199254740993, judged as the float64 9007199254740992)"},
+		{"lineFull", enumOf(440), `{"x":9007199254740993}`,
+			"/x: value must be one of 9007199254740993, '" + strings.Repeat("a", 440) + "'"},
+		{"longPointer", `{"type":"object","properties":{"` + long + `":{"type":"number","exclusiveMaximum":1}}}`, `{"` + long + `":0.99999999999999999999}`,
+			"/" + long + ": exclusiveMaximum: got 1, want 1"},
 		// Refused as written: the text is the first pass's.
 		{"asWritten", `{"type":"object","properties":{"id":{"maximum":9223372036854775807}}}`, `{"id":9223372036854775808}`,
 			"/id: maximum: got 9.223372036854776×10¹⁸, want 9.223372036854776×10¹⁸"},
@@ -2643,4 +2675,17 @@ func TestInputValidationFloatPassNamesTheNumber(t *testing.T) {
 			assert.Equal(t, leg.line, seen[0].Message)
 		})
 	}
+}
+
+// A failure of a number's type in the second pass carries no note: the
+// float64 did not change the number's type, though the same number's other
+// failure there names it. Mutant it catches: a type failure given the note.
+func TestInputValidationFloatPassLeavesTypeUnnoted(t *testing.T) {
+	srv := NewMCPServer("test", "1.0.0", WithToolCapabilities(false), WithInputSchemaValidation())
+	srv.AddTools(ServerTool{Tool: mcp.NewToolWithRawSchema("t", "", json.RawMessage(`{"type":"object","properties":{"x":{"oneOf":[{"type":"number","exclusiveMaximum":1},{"type":"string"}]}}}`)), Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ran"), nil
+	}})
+	text, isError := hookAnswer(t, hookCall(t, srv, `{"x":0.99999999999999999999}`, false))
+	assert.True(t, isError, text)
+	assert.Equal(t, "input schema validation failed: /x: exclusiveMaximum: got 1, want 1 (sent 0.99999999999999999999, judged as the float64 1); /x: got number, want string", text)
 }

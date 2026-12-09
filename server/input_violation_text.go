@@ -3,7 +3,6 @@ package server
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"math"
 	"math/big"
 	"slices"
@@ -354,74 +353,85 @@ func writeQuoted(w *cappedWriter, s string) bool {
 	return w.WriteString("'")
 }
 
-// writeFloated writes, after the reason of a failure of the second pass at at,
-// the number as sent at at, or the first below it in pointer order, whose
-// float64 is another value (numberAsFloat), and that float64, as
-// " (sent 0.99999999999999999999, judged as the float64 1)", with the
-// number's pointer when it is below at. It writes nothing when at holds no
-// such number.
-func writeFloated(w *cappedWriter, sent, floats any, at []string) {
-	var below []string
-	literal, f, ok := firstFloated(valueAt(sent, at), valueAt(floats, at), &below)
-	if !ok || pastLine(w) {
-		return
+// floatNote is the note a line of the second pass at leaf's place ends with
+// when the number sent there was judged as a float64 of another value: the
+// number as sent and that float64, as
+// " (sent 0.99999999999999999999, judged as the float64 1)". For uniqueItems
+// it names the equal items so judged, each with its pointer; for any other
+// failure of an object or an array, or a failure of a type, it is "",
+// whatever numbers they hold.
+// sent is the arguments as sent and floats the tree the pass read, which
+// holds a float64 only where it changed a number (floatArguments). A literal
+// is cut at maxShownNumber; a note longer than a line is "".
+func floatNote(sent, floats any, leaf *jsonschema.ValidationError) string {
+	if _, isType := leaf.ErrorKind.(*kind.Type); isType {
+		// The float64 is a number as its literal is: it changed no type.
+		return ""
 	}
+	at := leaf.InstanceLocation
+	var text [maxValidationMessageBytes]byte
+	w := cappedWriter{buf: text[:0], limit: maxValidationMessageBytes}
+	var judged float64
+	named := false
 	w.WriteString(" (")
-	if len(below) > 0 {
-		writePointer(w, append(slices.Clip(at), below...))
-		w.WriteString(" ")
+	if unique, ok := leaf.ErrorKind.(*kind.UniqueItems); ok {
+		items, _ := valueAt(sent, at).([]any)
+		floatItems, _ := valueAt(floats, at).([]any)
+		for _, i := range unique.Duplicates {
+			if i < 0 || i >= len(items) || i >= len(floatItems) {
+				continue
+			}
+			literal, f, ok := floatedNumber(items[i], floatItems[i])
+			if !ok {
+				continue
+			}
+			if named {
+				w.WriteString(", ")
+			}
+			writePointer(&w, at)
+			var index [24]byte
+			w.WriteString(string(strconv.AppendInt(append(index[:0], '/'), int64(i), 10)))
+			w.WriteString(" ")
+			writeSentNumber(&w, literal)
+			judged, named = f, true
+		}
+	} else if literal, f, ok := floatedNumber(valueAt(sent, at), valueAt(floats, at)); ok {
+		writeSentNumber(&w, literal)
+		judged, named = f, true
 	}
+	if !named {
+		return ""
+	}
+	w.WriteString(", judged as the float64 ")
+	var shown [32]byte
+	w.WriteString(string(appendJSONFloat(shown[:0], judged)))
+	w.WriteString(")")
+	if w.Cut() {
+		return ""
+	}
+	return string(w.buf)
+}
+
+// floatedNumber is the literal of sent and the float64 floats holds for it,
+// when sent is a number the second pass read as a float64 of another value.
+func floatedNumber(sent, floats any) (string, float64, bool) {
+	literal, isNumber := sent.(json.Number)
+	f, isFloat := floats.(float64)
+	if !isNumber || !isFloat {
+		return "", 0, false
+	}
+	return string(literal), f, true
+}
+
+// writeSentNumber writes "sent " and literal, cut at maxShownNumber.
+func writeSentNumber(w *cappedWriter, literal string) {
 	w.WriteString("sent ")
 	if len(literal) > maxShownNumber {
 		w.WriteString(literal[:maxShownNumber])
 		w.WriteString("...")
-	} else {
-		w.WriteString(literal)
+		return
 	}
-	w.WriteString(", judged as the float64 ")
-	var buf [32]byte
-	w.WriteString(string(appendJSONFloat(buf[:0], f)))
-	w.WriteString(")")
-}
-
-// firstFloated finds in sent, a validator tree, the first number, members in
-// byte order and items in order, that floats, the tree the second pass read,
-// holds as a float64 of another value, and appends its place below sent to
-// below.
-func firstFloated(sent, floats any, below *[]string) (literal string, f float64, ok bool) {
-	try := func(segment string, sent, floats any) bool {
-		*below = append(*below, segment)
-		if literal, f, ok = firstFloated(sent, floats, below); ok {
-			return true
-		}
-		*below = (*below)[:len(*below)-1]
-		return false
-	}
-	switch s := sent.(type) {
-	case json.Number:
-		f, ok = floats.(float64)
-		if _, exact := numberAsFloat(string(s)); !ok || exact {
-			return "", 0, false
-		}
-		return string(s), f, true
-	case []any:
-		if items, isArray := floats.([]any); isArray && len(items) == len(s) {
-			for i := range s {
-				if try(strconv.Itoa(i), s[i], items[i]) {
-					return literal, f, true
-				}
-			}
-		}
-	case map[string]any:
-		if members, isObject := floats.(map[string]any); isObject {
-			for _, name := range slices.Sorted(maps.Keys(s)) {
-				if try(name, s[name], members[name]) {
-					return literal, f, true
-				}
-			}
-		}
-	}
-	return "", 0, false
+	w.WriteString(literal)
 }
 
 // writeDisplay writes v as kind.go's display does: a string quoted, a

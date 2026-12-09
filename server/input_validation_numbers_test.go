@@ -5,9 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"math/rand/v2"
 	"reflect"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -156,9 +159,10 @@ type numbersTally struct {
 // read before it read either the decoded Arguments or raw in one pass:
 // jsonschema.UnmarshalJSON's, and, once that passes, a number the schema
 // does not restrict to integer, the items numbersSchema leaves untyped among
-// them, as the float64 it binds (floatArguments), the refusal then naming the
-// number as sent and its float64.
-func validatedAsBefore(t testing.TB, compiled *jsonschema.Schema, raw []byte) string {
+// them, as the float64 it binds (floatArguments). Its lines carry no note
+// (checkFloatNotes judges those); floated reports that the second pass
+// refused, and value is the tree as sent.
+func validatedAsBefore(t testing.TB, compiled *jsonschema.Schema, raw []byte) (outcome string, floated bool, value any) {
 	t.Helper()
 	value, err := jsonschema.UnmarshalJSON(bytes.NewReader(raw))
 	require.NoError(t, err, "%s", raw)
@@ -168,16 +172,156 @@ func validatedAsBefore(t testing.TB, compiled *jsonschema.Schema, raw []byte) st
 		}
 	}()
 	if err := validateTree(compiled, value); err != nil {
-		return validationOutcome(true, formatValidationError(err))
+		return validationOutcome(true, formatValidationError(err)), false, value
 	}
 	if floats, inexact := floatArguments(&cachedToolSchema{compiled: compiled}, value); inexact {
 		if err := validateRead(compiled, floats); err != nil {
-			inv := invalidInput(&cachedToolSchema{compiled: compiled}, floats, err)
-			inv.sent = value
-			return validationOutcome(true, inv)
+			return validationOutcome(true, formatValidationError(err)), true, value
 		}
 	}
-	return validationOutcome(true, nil)
+	return validationOutcome(true, nil), false, value
+}
+
+// floatNoteText matches the note a line of the second pass ends with: the
+// number at the line's own place, or the equal items of uniqueItems, each
+// with its pointer.
+var floatNoteText = regexp.MustCompile(` \([^()]*judged as the float64 [^ ()]+\)$`)
+
+// equalItems matches the reason of a uniqueItems failure.
+var equalItems = regexp.MustCompile(`^items at (\d+) and (\d+) are equal`)
+
+// withoutNotes is outcome, a validationOutcome, with each line's note taken
+// off and the lines sorted again.
+func withoutNotes(outcome string) string {
+	ran, rest, _ := strings.Cut(outcome, " ")
+	if rest == "ok" {
+		return outcome
+	}
+	lines := strings.Split(rest, "; ")
+	for i, line := range lines {
+		lines[i] = floatNoteText.ReplaceAllString(line, "")
+	}
+	slices.Sort(lines)
+	return ran + " " + strings.Join(lines, "; ")
+}
+
+// checkFloatNotes fails t unless each line of outcome, a validationOutcome
+// of args, carries the note expectedFloatNote works out for it when the
+// second pass refused them (floated), and none otherwise.
+func checkFloatNotes(t testing.TB, args, outcome string, floated bool, value any) {
+	t.Helper()
+	_, rest, _ := strings.Cut(outcome, " ")
+	if rest == "ok" {
+		return
+	}
+	for line := range strings.SplitSeq(rest, "; ") {
+		place, reason, ok := strings.Cut(line, ": ")
+		if !ok || strings.HasPrefix(line, "and ") {
+			continue
+		}
+		want := ""
+		if floated {
+			want = expectedFloatNote(value, place, reason)
+		}
+		if got := floatNoteText.FindString(line); got != want || want == "" && strings.Contains(line, "judged as") {
+			t.Fatalf("arguments %s: line %q carries the note %q, want %q", args, line, got, want)
+		}
+	}
+}
+
+// expectedFloatNote is the note a line of the second pass at place, an RFC
+// 6901 pointer or <root>, giving reason, ends with: for a number there as
+// sent, in value, that is not the float64 nearest it, which encoding/json
+// writes, the literal and that float64; for uniqueItems, the items the
+// reason names that are so, each with its pointer; none for a type failure.
+// It is worked out from the literals alone, by exact fractions.
+func expectedFloatNote(value any, place, reason string) string {
+	at := valueAtPlace(value, place)
+	if strings.HasPrefix(reason, "got ") {
+		return ""
+	}
+	if m := equalItems.FindStringSubmatch(reason); m != nil {
+		items, _ := at.([]any)
+		var named []string
+		shown := ""
+		for _, index := range m[1:] {
+			i, err := strconv.Atoi(index)
+			if err != nil || i >= len(items) {
+				return ""
+			}
+			if written, f, ok := judgedAsAnother(items[i]); ok {
+				pointer := place
+				if pointer == "<root>" {
+					pointer = ""
+				}
+				named = append(named, pointer+"/"+index+" sent "+written)
+				shown = f
+			}
+		}
+		if len(named) == 0 {
+			return ""
+		}
+		return " (" + strings.Join(named, ", ") + ", judged as the float64 " + shown + ")"
+	}
+	written, f, ok := judgedAsAnother(at)
+	if !ok {
+		return ""
+	}
+	return " (sent " + written + ", judged as the float64 " + f + ")"
+}
+
+// valueAtPlace is the value at place, an RFC 6901 pointer or <root>, in
+// value, nil when there is none.
+func valueAtPlace(value any, place string) any {
+	if place == "<root>" {
+		return value
+	}
+	for _, segment := range strings.Split(place, "/")[1:] {
+		segment = strings.ReplaceAll(strings.ReplaceAll(segment, "~1", "/"), "~0", "~")
+		switch v := value.(type) {
+		case map[string]any:
+			value = v[segment]
+		case []any:
+			i, err := strconv.Atoi(segment)
+			if err != nil || i >= len(v) {
+				return nil
+			}
+			value = v[i]
+		default:
+			return nil
+		}
+	}
+	return value
+}
+
+// judgedAsAnother reports whether value is a number whose float64, which
+// encoding/json writes as f, is another value, with its literal as a note
+// writes it: cut at 64 bytes.
+func judgedAsAnother(value any) (written, f string, ok bool) {
+	literal, isNumber := value.(json.Number)
+	if !isNumber {
+		return "", "", false
+	}
+	parsed, err := strconv.ParseFloat(string(literal), 64)
+	if err != nil {
+		return "", "", false
+	}
+	shown, err := json.Marshal(parsed)
+	if err != nil {
+		return "", "", false
+	}
+	var exact, nearest big.Rat
+	if _, ok := exact.SetString(string(literal)); !ok {
+		return "", "", false
+	}
+	if _, ok := nearest.SetString(string(shown)); !ok || exact.Cmp(&nearest) == 0 {
+		return "", "", false
+	}
+	written = string(literal)
+	if len(written) > 64 {
+		written = written[:64] + "..."
+	}
+	return written, string(shown), true
 }
 
 // checkNumbers validates args against compiled as a call does, from its
@@ -194,10 +338,12 @@ func checkNumbers(t testing.TB, compiled *jsonschema.Schema, args string, tally 
 	require.NoError(t, json.Unmarshal(p.RawArguments, &before))
 	now := validated(t, compiled, callArguments{raw: p.RawArguments, decoded: p.Arguments})
 	sent := validated(t, compiled, callArguments{raw: p.RawArguments})
-	asBefore := validatedAsBefore(t, compiled, p.RawArguments)
-	if now != asBefore || sent != asBefore {
+	asBefore, floated, value := validatedAsBefore(t, compiled, p.RawArguments)
+	if withoutNotes(now) != asBefore || withoutNotes(sent) != asBefore {
 		t.Fatalf("arguments %s:\n validated now  %s\n as sent now    %s\n as sent before %s", args, now, sent, asBefore)
 	}
+	checkFloatNotes(t, args, now, floated, value)
+	checkFloatNotes(t, args, sent, floated, value)
 	if !reflect.DeepEqual(p.Arguments, before) {
 		t.Fatalf("arguments %s: validation changed them to %#v", args, p.Arguments)
 	}
@@ -210,7 +356,7 @@ func checkNumbers(t testing.TB, compiled *jsonschema.Schema, args string, tally 
 		if err != nil {
 			err = formatValidationError(err)
 		}
-		if validationOutcome(true, err) != sent {
+		if validationOutcome(true, err) != withoutNotes(sent) {
 			tally.unguarded++
 		}
 		return
@@ -262,7 +408,7 @@ var numbersLiterals = []string{
 	`1234567890123456`, `9007199254740992`, `9007199254740993`, `-9007199254740993`,
 	`12345678901234567`, `0.00000000000001`, `0.000000000000001`, `99999999999999.9`,
 	`0.100000000000000`, `1e3`, `1E3`, `1e-7`, `2.5E+2`, `9.007199254740993e15`,
-	`3e-324`, `4.9e-324`, `1e-400`, `1e308`, `0.1e1`, `-0e0`,
+	`3e-324`, `4.9e-324`, `1e-400`, `1e308`, `0.1e1`, `-0e0`, `5.00000000000000000001`,
 	`0e10000000000000000000`, `1e-1000001`, `0e1000000`, `-0.0e-9223372036854775808`,
 }
 
@@ -377,6 +523,8 @@ func FuzzInputValidationOfTheDecodedArguments(f *testing.F) {
 	f.Add("0e10000000000000000000", "1", uint8(0), uint8(0))
 	f.Add("1e-1000001", "1", uint8(1), uint8(3))
 	f.Add("0", "0e10000000000000000000", uint8('t'), uint8(1))
+	// Judged as 5 beside 5: the items' note.
+	f.Add("5.00000000000000000001", "9007199254740992", uint8(0), uint8(1))
 	keywords := []string{"maximum", "minimum", "exclusiveMaximum", "exclusiveMinimum", "multipleOf", "const", "enum"}
 	f.Fuzz(func(t *testing.T, n, bound string, kw, at uint8) {
 		if !json.Valid([]byte(n)) || !json.Valid([]byte(bound)) {

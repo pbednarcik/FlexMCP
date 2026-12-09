@@ -169,9 +169,21 @@ type inputInvalid struct {
 	// sent, set on a failure of the second pass, is the arguments as sent,
 	// instance holding the float64 each number is judged as there
 	// (floatArguments): a line names the number and its float64
-	// (writeFloated).
+	// (floatNote).
 	sent any
+	// notes holds the note of each leaf of the failure once worked out, for
+	// the text and the handler's view alike.
+	notes []leafNote
 }
+
+// leafNote is the note of a leaf of a failure of the second pass.
+type leafNote struct {
+	leaf *jsonschema.ValidationError
+	note string
+}
+
+// minFloatNote is the length of the shortest note floatNote writes.
+const minFloatNote = len(" (sent 0, judged as the float64 0)")
 
 // Error returns the text of the default refusal, built on its first read: a
 // handler that answers the failure itself never needs it. The text is never
@@ -179,7 +191,8 @@ type inputInvalid struct {
 // is given what projectFailure makes of e, never e.
 func (e *inputInvalid) Error() string {
 	if e.text == "" && e.sent != nil {
-		e.text = reasonsText(e.reasons())
+		reasons, _, rest := e.reasons()
+		e.text = reasonsText(reasons, rest)
 	}
 	if e.text == "" {
 		e.text = validationText(e.cause)
@@ -194,51 +207,87 @@ func (e *inputInvalid) Error() string {
 // call: e's reasons, then each of also's e does not give, at most
 // maxValidationMessages, and how many more there are.
 func (e *inputInvalid) joinedText() string {
-	var reasons []string
+	var reasons, kept []string
 	rest := 0
 	for _, part := range [...]*inputInvalid{e, e.also} {
-		given, more := part.reasons()
+		given, bare, more := part.reasons()
 		rest += more
-		for _, reason := range given {
+		for i, reason := range given {
+			// A reason is the same as another without its note: a number
+			// the bytes sent beside the float64 the map holds.
+			key := reason
+			if bare != nil {
+				key = reason[:bare[i]]
+			}
 			switch {
-			case slices.Contains(reasons, reason):
+			case slices.Contains(kept, key):
 			case len(reasons) == maxValidationMessages:
 				rest++
 			default:
 				reasons = append(reasons, reason)
+				kept = append(kept, key)
 			}
 		}
 	}
 	return reasonsText(reasons, rest)
 }
 
-// reasons are the reasons e's own text gives, and how many it leaves out.
-func (e *inputInvalid) reasons() ([]string, int) {
+// reasons are the reasons e's own text gives and how many it leaves out;
+// bare, nil when no reason carries a note, is the length of each without its
+// note.
+func (e *inputInvalid) reasons() (reasons []string, bare []int, rest int) {
 	if e.unencodable {
-		return []string{e.text}, 0
+		return []string{e.text}, nil, 0
 	}
 	if verr, ok := errors.AsType[*jsonschema.ValidationError](e.cause); ok && e.sent != nil {
-		var reasons []string
-		rest := collectValidationLines(verr, &reasons, func(leaf *jsonschema.ValidationError) string {
-			return cappedValidationLine(leaf.InstanceLocation, func(w *cappedWriter) { e.leafText(leaf, w) })
+		rest = collectValidationLines(verr, &reasons, func(leaf *jsonschema.ValidationError) string {
+			noted := 0
+			line := cappedValidationLine(leaf.InstanceLocation, func(w *cappedWriter) { noted = e.leafText(leaf, w) })
+			bare = append(bare, len(line)-noted)
+			return line
 		})
 		if len(reasons) > 0 {
-			return reasons, rest
+			return reasons, bare, rest
 		}
 	}
-	reasons, rest, _ := validationReasons(e.cause)
-	return reasons, rest
+	reasons, rest, _ = validationReasons(e.cause)
+	return reasons, nil, rest
 }
 
 // leafText writes the reason of leaf, a node of e's failure, as kindText
-// does, and on a failure of the second pass the number as sent at leaf's
-// place, or the first below it, that is judged as another float64, and that
-// float64.
-func (e *inputInvalid) leafText(leaf *jsonschema.ValidationError, w *cappedWriter) {
+// does, and on a failure of the second pass its note (floatNote), whole,
+// when the line has room for it after the whole pointer and the reason. It
+// returns the note's length, 0 for none.
+func (e *inputInvalid) leafText(leaf *jsonschema.ValidationError, w *cappedWriter) int {
 	kindText(leaf.ErrorKind, w)
-	if e.sent != nil {
-		writeFloated(w, e.sent, e.instance, leaf.InstanceLocation)
+	if e.sent == nil || w.Cut() || !noteFits(leaf.InstanceLocation, len(w.buf), minFloatNote) {
+		return 0
 	}
+	note := e.note(leaf)
+	if note == "" || !noteFits(leaf.InstanceLocation, len(w.buf), len(note)) {
+		return 0
+	}
+	w.WriteString(note)
+	return len(note)
+}
+
+// noteFits reports whether a line at at whose reason takes reason bytes has
+// room for a note of note bytes with its pointer whole (validationLine).
+func noteFits(at []string, reason, note int) bool {
+	room := maxValidationMessageBytes - len(": ") - reason - note
+	return room >= 0 && !pointerLonger(at, room)
+}
+
+// note is the note of leaf, worked out on its first read.
+func (e *inputInvalid) note(leaf *jsonschema.ValidationError) string {
+	for _, known := range e.notes {
+		if known.leaf == leaf {
+			return known.note
+		}
+	}
+	note := floatNote(e.sent, e.instance, leaf)
+	e.notes = append(e.notes, leafNote{leaf: leaf, note: note})
+	return note
 }
 
 // Unwrap returns the failure validation returned.

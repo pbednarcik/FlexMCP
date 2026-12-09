@@ -1225,8 +1225,8 @@ func collectValidationMessages(verr *jsonschema.ValidationError, out *[]string) 
 	return collectValidationLines(verr, out, formatLeafMessage)
 }
 
-// collectValidationLines is collectValidationMessages, line writing each
-// leaf's line.
+// collectValidationLines is collectValidationMessages with line writing
+// each leaf's line.
 func collectValidationLines(verr *jsonschema.ValidationError, out *[]string, line func(*jsonschema.ValidationError) string) int {
 	if verr == nil {
 		return 0
