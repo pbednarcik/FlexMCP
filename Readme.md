@@ -65,9 +65,13 @@ if err == nil && result.Task != nil {
 }
 ```
 
+## Tool input validation
+
+With `WithInputSchemaValidation`, a call whose arguments fail the tool's input schema is refused before the handler runs, and `WithInputValidationHandler` lets the server answer the failure itself. A number is judged both as written and as the `float64` the handler will bind, and is refused if it fails either way; a number the schema requires to be an integer is judged exactly, past 2^53 too. With `WithInputValidationInsideMiddleware`, validation runs as the chain's innermost link and judges what a hook or middleware hands down, task-augmented calls included, so the handler binds what was judged. See [Argument Validation](www/docs/pages/servers/tools.mdx#argument-validation).
+
 ## Coming from mcp-go
 
-Most code carries over unchanged, but some client APIs and behaviours changed. Before upgrading, read [Client changes](www/docs/pages/protocol-2026-07-28.mdx#client-changes) and [Request ids and progress tokens](www/docs/pages/protocol-2026-07-28.mdx#request-ids-and-progress-tokens).
+Most code carries over unchanged, but some client APIs and behaviours changed. Before upgrading, read [Client changes](www/docs/pages/protocol-2026-07-28.mdx#client-changes) and [Request ids and progress tokens](www/docs/pages/protocol-2026-07-28.mdx#request-ids-and-progress-tokens). One change is silent: `BindArguments` binds a member only under its name as spelled, where mcp-go's `encoding/json` matched names case-insensitively, so a field tagged `json:"user"` no longer takes `User`, and an untagged field binds under its Go name only. Tag each field with the schema's name; `json:"name,case:ignore"` gives that field the old matching back ([details](www/docs/pages/servers/tools.mdx#parameter-extraction-methods)).
 
 ## Install
 
