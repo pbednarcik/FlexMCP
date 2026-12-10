@@ -78,7 +78,12 @@ func (r CallToolRequest) GetRawArguments() any {
 // changed map and RawArguments nil, or the new bytes. Names match as
 // spelled, as input validation and the getters read them, not
 // case-insensitively as encoding/json matches struct fields; a field tagged
-// `case:ignore` folds again. Otherwise encoding/json's rules apply.
+// `case:ignore` folds again. Such a field binds every spelling of its name
+// that differs only by case, each decoded into it in turn as encoding/json
+// decodes a member named twice, so it can take values validation never
+// judged, sent alone or beside the member it judged, unless the schema object
+// holding it sets "additionalProperties": false, as the schema WithInputSchema
+// generates does at every level. Otherwise encoding/json's rules apply.
 func (r CallToolRequest) BindArguments(target any) error {
 	if target == nil || reflect.ValueOf(target).Kind() != reflect.Pointer {
 		return errors.New("target must be a non-nil pointer")
